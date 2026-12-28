@@ -613,7 +613,7 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
         }
       })
 
-      // Case 2: row budget exceeded
+      // Case 2: row budget hit on older superseded tool-calls does NOT falsely mark latest snapshot incomplete
       insertChatState(db, 'sess-rows', 1, 0)
       for (let seq = 1; seq <= 5; seq += 1) {
         insertItem(db, {
@@ -631,7 +631,7 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
         })
       }
 
-      // Case 3: byte budget exceeded
+      // Case 3: byte budget hit on older superseded tool-call does NOT falsely mark newest compact snapshot incomplete
       insertChatState(db, 'sess-bytes', 1, 0)
       insertItem(db, {
         sessionId: 'sess-bytes',
@@ -660,6 +660,59 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
         }
       })
 
+      // Case 4: cross-stream row budget gap AFTER latest plan DOES mark truncated
+      insertChatState(db, 'sess-cross-row-gap', 1, 0)
+      insertItem(db, {
+        sessionId: 'sess-cross-row-gap',
+        sequence: 1,
+        kind: 'tool-call',
+        payload: {
+          body: {
+            kind: 'tool-call',
+            name: 'update_steps',
+            state: 'completed',
+            input: { steps: [{ title: 'Older tool plan', status: 'in_progress' }] }
+          }
+        }
+      })
+      for (let seq = 2; seq <= 5; seq += 1) {
+        insertItem(db, {
+          sessionId: 'sess-cross-row-gap',
+          sequence: seq,
+          kind: 'status',
+          payload: { body: { providerFrame: { kind: 'heartbeat', payload: {} } } }
+        })
+      }
+
+      // Case 5: cross-stream byte budget drops a newer giant tool-call above a status plan -> truncated
+      insertChatState(db, 'sess-cross-byte-gap', 1, 0)
+      insertItem(db, {
+        sessionId: 'sess-cross-byte-gap',
+        sequence: 1,
+        kind: 'status',
+        payload: {
+          body: {
+            providerFrame: {
+              kind: 'plan',
+              payload: { steps: [{ title: 'Status plan', status: 'in_progress' }] }
+            }
+          }
+        }
+      })
+      insertItem(db, {
+        sessionId: 'sess-cross-byte-gap',
+        sequence: 2,
+        kind: 'tool-call',
+        payload: {
+          body: {
+            kind: 'tool-call',
+            name: 'update_steps',
+            state: 'completed',
+            input: { steps: [{ title: `Giant newer ${'Y'.repeat(500)}`, status: 'pending' }] }
+          }
+        }
+      })
+
       const reader = new SessionDbReader({ dbPath })
 
       const frameTask = await collectCurrentTask(reader, 'sess-frame')
@@ -677,8 +730,7 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
       if (rowTask.ok) {
         assert.ok(rowTask.value)
         assert.equal(rowTask.value.steps[0]?.title, 'Plan 5')
-        assert.equal(rowTask.value.truncated, true)
-        assert.equal(rowTask.value.incompleteReason, 'Task history exceeded read budget')
+        assert.equal(rowTask.value.truncated, undefined)
       }
 
       const byteTask = await reader.readSessionCycle(
@@ -690,8 +742,113 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
       if (byteTask.ok) {
         assert.ok(byteTask.value)
         assert.equal(byteTask.value.steps[0]?.title, 'Newest compact plan')
-        assert.equal(byteTask.value.truncated, true)
-        assert.equal(byteTask.value.incompleteReason, 'Task history exceeded read budget')
+        assert.equal(byteTask.value.truncated, undefined)
+      }
+
+      const crossRowGap = await reader.readSessionCycle(
+        'sess-cross-row-gap',
+        (ctx) => extractCurrentTaskFromSessionDb(ctx, 'sess-cross-row-gap', { maxRows: 2 }),
+        { force: true }
+      )
+      assert.equal(crossRowGap.ok, true)
+      if (crossRowGap.ok) {
+        assert.ok(crossRowGap.value)
+        assert.equal(crossRowGap.value.steps[0]?.title, 'Older tool plan')
+        assert.equal(crossRowGap.value.truncated, true)
+        assert.equal(crossRowGap.value.incompleteReason, 'Task history exceeded read budget')
+      }
+
+      const crossByteGap = await reader.readSessionCycle(
+        'sess-cross-byte-gap',
+        (ctx) => extractCurrentTaskFromSessionDb(ctx, 'sess-cross-byte-gap', { maxPayloadBytes: 350 }),
+        { force: true }
+      )
+      assert.equal(crossByteGap.ok, true)
+      if (crossByteGap.ok) {
+        assert.ok(crossByteGap.value)
+        assert.equal(crossByteGap.value.steps[0]?.title, 'Status plan')
+        assert.equal(crossByteGap.value.truncated, true)
+        assert.equal(crossByteGap.value.incompleteReason, 'Task history exceeded read budget')
+      }
+
+      // Case 6: status plan at seq 2 + older giant diff at seq 1 dropped by maxPayloadBytes
+      // MUST NOT falsely report truncation because first dropped row (seq 1) < latest plan (seq 2).
+      insertChatState(db, 'sess-older-diff-bytes', 1, 0)
+      insertItem(db, {
+        sessionId: 'sess-older-diff-bytes',
+        sequence: 1,
+        kind: 'diff',
+        payload: { patch: 'D'.repeat(600) }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-bytes',
+        sequence: 2,
+        kind: 'status',
+        payload: {
+          body: {
+            providerFrame: {
+              kind: 'plan',
+              payload: { steps: [{ title: 'Plan at seq 2', status: 'in_progress' }] }
+            }
+          }
+        }
+      })
+      const olderDiffBytes = await reader.readSessionCycle(
+        'sess-older-diff-bytes',
+        (ctx) => extractCurrentTaskFromSessionDb(ctx, 'sess-older-diff-bytes', { maxPayloadBytes: 350 }),
+        { force: true }
+      )
+      assert.equal(olderDiffBytes.ok, true)
+      if (olderDiffBytes.ok) {
+        assert.ok(olderDiffBytes.value)
+        assert.equal(olderDiffBytes.value.steps[0]?.title, 'Plan at seq 2')
+        assert.equal(olderDiffBytes.value.truncated, undefined)
+      }
+
+      // Case 7: status plan at seq 2 + 2 newer tool-calls at seq 3,4 + 1 older diff at seq 1 (maxRows: 2)
+      // First dropped row is seq 1 (< seq 2), so no gap exists after seq 2 -> truncated is undefined.
+      insertChatState(db, 'sess-older-diff-rows', 1, 0)
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 1,
+        kind: 'diff',
+        payload: { patch: 'small' }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 2,
+        kind: 'status',
+        payload: {
+          body: {
+            providerFrame: {
+              kind: 'plan',
+              payload: { steps: [{ title: 'Complete plan', status: 'in_progress' }] }
+            }
+          }
+        }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 3,
+        kind: 'tool-call',
+        payload: { body: { kind: 'tool-call', name: 'read_file', state: 'completed', input: {} } }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 4,
+        kind: 'tool-call',
+        payload: { body: { kind: 'tool-call', name: 'read_file', state: 'completed', input: {} } }
+      })
+      const olderDiffRows = await reader.readSessionCycle(
+        'sess-older-diff-rows',
+        (ctx) => extractCurrentTaskFromSessionDb(ctx, 'sess-older-diff-rows', { maxRows: 2 }),
+        { force: true }
+      )
+      assert.equal(olderDiffRows.ok, true)
+      if (olderDiffRows.ok) {
+        assert.ok(olderDiffRows.value)
+        assert.equal(olderDiffRows.value.steps[0]?.title, 'Complete plan')
+        assert.equal(olderDiffRows.value.truncated, undefined)
       }
     } finally {
       db.close()

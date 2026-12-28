@@ -412,7 +412,13 @@ function normalizeRows(
   return normalized
 }
 
-function compareChronological(a: NormalizedJournalRow, b: NormalizedJournalRow): number {
+interface RowPosition {
+  readonly sequence: number
+  readonly sequenceIndex: number
+  readonly ordinal: number
+}
+
+function comparePosition(a: RowPosition, b: RowPosition): number {
   if (a.sequence !== b.sequence) {
     return a.sequence - b.sequence
   }
@@ -420,6 +426,69 @@ function compareChronological(a: NormalizedJournalRow, b: NormalizedJournalRow):
     return a.sequenceIndex - b.sequenceIndex
   }
   return a.ordinal - b.ordinal
+}
+
+function extractOldestRawPosition(rows: readonly RawJournalItemRow[]): RowPosition | null {
+  let oldest: RowPosition | null = null
+  for (const row of rows) {
+    const pos: RowPosition = {
+      sequence: toFiniteNumber(row.sequence),
+      sequenceIndex: toFiniteNumber(row.sequence_index),
+      ordinal: toFiniteNumber(row.ordinal)
+    }
+    if (oldest === null || comparePosition(pos, oldest) < 0) {
+      oldest = pos
+    }
+  }
+  return oldest
+}
+
+const CURRENT_TASK_TOOL_CALL_POS_PEEK_SQL = `
+SELECT sequence, sequence_index, ordinal
+FROM journal_items
+WHERE session_id = ? AND epoch = ? AND hidden = 0 AND root = 1
+  AND kind IN ('tool-call', 'diff') AND sequence > ?
+ORDER BY sequence DESC, sequence_index DESC, ordinal DESC
+LIMIT 1 OFFSET ?
+`.trim()
+
+const CURRENT_TASK_STATUS_POS_PEEK_SQL = `
+SELECT sequence, sequence_index, ordinal
+FROM journal_items
+WHERE session_id = ? AND epoch = ? AND hidden = 0 AND root = 1
+  AND kind = 'status' AND sequence > ?
+ORDER BY sequence DESC, sequence_index DESC, ordinal DESC
+LIMIT 1 OFFSET ?
+`.trim()
+
+function peekFirstDroppedPosition(
+  ctx: SessionDbContext,
+  sql: string,
+  params: readonly [string, string | number, number],
+  offset: number
+): RowPosition | null {
+  try {
+    const res = queryBoundedRows<{
+      sequence?: unknown
+      sequence_index?: unknown
+      ordinal?: unknown
+    }>(ctx.db, sql, [...params, offset], { maxRows: 1, maxPayloadBytes: 1024 })
+    const row = res.rows[0]
+    if (!row) {
+      return null
+    }
+    return {
+      sequence: toFiniteNumber(row.sequence),
+      sequenceIndex: toFiniteNumber(row.sequence_index),
+      ordinal: toFiniteNumber(row.ordinal)
+    }
+  } catch {
+    return null
+  }
+}
+
+function compareChronological(a: NormalizedJournalRow, b: NormalizedJournalRow): number {
+  return comparePosition(a, b)
 }
 
 function buildIncompleteReason(
@@ -491,7 +560,12 @@ export function extractCurrentTaskFromSessionDb(
 
   const activePlansById = new Map<
     string,
-    { readonly steps: readonly CurrentTaskStep[]; readonly stepsClamped: boolean }
+    {
+      readonly steps: readonly CurrentTaskStep[]
+      readonly stepsClamped: boolean
+      readonly kind: 'tool-call' | 'status'
+      readonly position: RowPosition
+    }
   >()
   let frameTruncated = false
 
@@ -512,7 +586,13 @@ export function extractCurrentTaskFromSessionDb(
       activePlansById.delete(event.planId)
       activePlansById.set(event.planId, {
         steps: event.steps,
-        stepsClamped: event.stepsClamped
+        stepsClamped: event.stepsClamped,
+        kind: row.kind,
+        position: {
+          sequence: row.sequence,
+          sequenceIndex: row.sequenceIndex,
+          ordinal: row.ordinal
+        }
       })
       frameTruncated = false
     } else if (event.type === 'clear') {
@@ -527,7 +607,12 @@ export function extractCurrentTaskFromSessionDb(
     }
   }
 
-  let latestPlan: { readonly steps: readonly CurrentTaskStep[]; readonly stepsClamped: boolean } | null = null
+  let latestPlan: {
+    readonly steps: readonly CurrentTaskStep[]
+    readonly stepsClamped: boolean
+    readonly kind: 'tool-call' | 'status'
+    readonly position: RowPosition
+  } | null = null
   for (const entry of activePlansById.values()) {
     latestPlan = entry
   }
@@ -546,7 +631,44 @@ export function extractCurrentTaskFromSessionDb(
     activeSteps.find((step) => step.status === 'pending')?.title ??
     null
 
-  const budgetTruncated = toolResult.truncated || statusResult.truncated
+  // Because both queries read newest-first (ORDER BY DESC), a truncated opposing stream only
+  // threatens completeness when the FIRST dropped row in that stream sits at or after
+  // `latestPlan.position` (meaning a newer update or `plan_removed` could have been dropped).
+  // When the opposing stream was truncated, peek the first dropped row's sort tuple via the
+  // covering partial index (zero payload bytes read) to avoid false positives when all dropped
+  // rows are strictly older than `latestPlan.position`.
+  let toolGapAfterLatest = false
+  if (latestPlan.kind === 'status' && toolResult.truncated) {
+    const oldestToolPos = extractOldestRawPosition(toolResult.rows)
+    if (oldestToolPos === null || comparePosition(oldestToolPos, latestPlan.position) >= 0) {
+      const firstDropped = peekFirstDroppedPosition(
+        ctx,
+        CURRENT_TASK_TOOL_CALL_POS_PEEK_SQL,
+        params,
+        toolResult.rows.length
+      )
+      toolGapAfterLatest =
+        firstDropped === null || comparePosition(firstDropped, latestPlan.position) >= 0
+    }
+  }
+
+  let statusGapAfterLatest = false
+  if (latestPlan.kind === 'tool-call' && statusResult.truncated) {
+    const oldestStatusPos = extractOldestRawPosition(statusResult.rows)
+    if (oldestStatusPos === null || comparePosition(oldestStatusPos, latestPlan.position) >= 0) {
+      const firstDropped = peekFirstDroppedPosition(
+        ctx,
+        CURRENT_TASK_STATUS_POS_PEEK_SQL,
+        params,
+        statusResult.rows.length
+      )
+      statusGapAfterLatest =
+        firstDropped === null || comparePosition(firstDropped, latestPlan.position) >= 0
+    }
+  }
+
+  const budgetTruncated = toolGapAfterLatest || statusGapAfterLatest
+
   const truncated = frameTruncated || budgetTruncated || stepsClamped
   const incompleteReason = buildIncompleteReason(frameTruncated, budgetTruncated, stepsClamped)
 

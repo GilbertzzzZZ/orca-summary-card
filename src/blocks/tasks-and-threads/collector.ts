@@ -19,7 +19,9 @@ import {
   collectLineageSessionIds,
   extractThreadTreeFromSessionDb,
   findLineageExcludedSessionIds,
-  ForkReverseIndexCache
+  ForkReverseIndexCache,
+  resolveAgentNativeSessions,
+  type ResolvedNativeSession
 } from './thread-tree-collector.ts'
 import type {
   AgentListEntry,
@@ -57,6 +59,7 @@ interface SharedDbCycleOutput {
   readonly threadTree: ThreadTreeData | null
   readonly threadTreeError: string | null
   readonly lineageExcludedIds: readonly string[]
+  readonly resolvedNativeSessions: readonly ResolvedNativeSession[]
 }
 
 const MAX_COMBINED_DATA_BYTES = MAX_BLOCK_SNAPSHOT_BYTES - 4_096
@@ -136,7 +139,8 @@ function buildDegradedReason(
 }
 
 function buildSessionStateMap(
-  rawAgents: readonly AgentListEntry[] | null
+  rawAgents: readonly AgentListEntry[] | null,
+  resolvedByNativeId?: ReadonlyMap<string, readonly ResolvedNativeSession[]>
 ): ReadonlyMap<string, SideChatState> {
   const map = new Map<string, SideChatState>()
   if (!rawAgents) {
@@ -147,9 +151,47 @@ function buildSessionStateMap(
     if (!sid) {
       continue
     }
-    map.set(sid, normalizeSideChatState(entry.state))
+    const normalized = normalizeSideChatState(entry.state)
+    map.set(sid, normalized)
+    const matches = resolvedByNativeId?.get(sid)
+    if (matches) {
+      for (const resolved of matches) {
+        map.set(resolved.orcaSessionId, normalized)
+      }
+    }
   }
   return map
+}
+
+function enrichRawAgentsWithTitles(
+  rawAgents: readonly AgentListEntry[],
+  resolvedByNativeId: ReadonlyMap<string, readonly ResolvedNativeSession[]>
+): readonly AgentListEntry[] {
+  if (resolvedByNativeId.size === 0) {
+    return rawAgents
+  }
+  return rawAgents.map((entry) => {
+    const existingTitle = typeof entry.title === 'string' ? entry.title.trim() : ''
+    if (existingTitle.length > 0) {
+      return entry
+    }
+    const sid = typeof entry.sessionId === 'string' ? entry.sessionId.trim() : ''
+    if (!sid) {
+      return entry
+    }
+    const matches = resolvedByNativeId.get(sid)
+    if (!matches || matches.length === 0) {
+      return entry
+    }
+    const firstWithTitle = matches.find((m) => m.title !== null && m.title.length > 0)
+    if (!firstWithTitle?.title) {
+      return entry
+    }
+    return {
+      ...entry,
+      title: firstWithTitle.title
+    }
+  })
 }
 
 function overlayStatesOnNode(
@@ -228,6 +270,7 @@ export function createTasksAndThreadsCollector(
       let currentTask: CurrentTaskData | null = null
       let threadTree: ThreadTreeData | null = null
       let dbLineageExcludedIds: ReadonlySet<string> | null = null
+      const resolvedByNativeId = new Map<string, ResolvedNativeSession[]>()
 
       if (useSharedDb && options.sessionDbReader) {
         const reader = options.sessionDbReader
@@ -276,12 +319,55 @@ export function createTasksAndThreadsCollector(
                     ttErr = safeTruncateErrorMessage(err)
                   }
 
-                  const excluded = new Set<string>(collectLineageSessionIds(tt))
+                  const resolvedNativeSessions: ResolvedNativeSession[] = [
+                    ...resolveAgentNativeSessions(dbCtx, candidateSessionIds)
+                  ]
+                  // Also include historical/pre-rotation native IDs already cached in the bounded fork index
+                  // so forked children with rotated provider handles still resolve cleanly without extra scans.
+                  const forkSnapshot = forkIndexCache.getOrRefresh(dbCtx, { force: false })
+                  const seenResolvedPairs = new Set<string>(
+                    resolvedNativeSessions.map((r) => `${r.nativeId}\0${r.orcaSessionId}`)
+                  )
+                  const treeLineageIds = collectLineageSessionIds(tt)
+                  for (const [forkedSid, nativeIds] of forkSnapshot.nativeIdsBySession) {
+                    for (const nid of nativeIds) {
+                      const pairKey = `${nid}\0${forkedSid}`
+                      if (!seenResolvedPairs.has(pairKey)) {
+                        seenResolvedPairs.add(pairKey)
+                        resolvedNativeSessions.push({
+                          nativeId: nid,
+                          orcaSessionId: forkedSid,
+                          title: null
+                        })
+                      }
+                    }
+                  }
+
+                  const nativeToOrca = new Map<string, string[]>()
+                  for (const item of resolvedNativeSessions) {
+                    const list = nativeToOrca.get(item.nativeId) ?? []
+                    if (!list.includes(item.orcaSessionId)) {
+                      list.push(item.orcaSessionId)
+                    }
+                    nativeToOrca.set(item.nativeId, list)
+                  }
+
+                  const excluded = new Set<string>(treeLineageIds)
+                  for (const sid of treeLineageIds) {
+                    const historicalNativeIds = forkSnapshot.nativeIdsBySession.get(sid)
+                    if (historicalNativeIds) {
+                      for (const nid of historicalNativeIds) {
+                        excluded.add(nid)
+                      }
+                    }
+                  }
                   try {
                     for (const id of findLineageExcludedSessionIds(
                       dbCtx,
                       sessionId,
-                      candidateSessionIds
+                      candidateSessionIds,
+                      undefined,
+                      nativeToOrca
                     )) {
                       excluded.add(id)
                     }
@@ -294,7 +380,8 @@ export function createTasksAndThreadsCollector(
                     currentTaskError: ctErr,
                     threadTree: tt,
                     threadTreeError: ttErr,
-                    lineageExcludedIds: Array.from(excluded)
+                    lineageExcludedIds: Array.from(excluded),
+                    resolvedNativeSessions
                   }
                 },
                 { cacheTag: `combined:${candidateSig}`, force: ctx.manual }
@@ -307,7 +394,8 @@ export function createTasksAndThreadsCollector(
                     currentTaskError: null,
                     threadTree: null,
                     threadTreeError: null,
-                    lineageExcludedIds: []
+                    lineageExcludedIds: [],
+                    resolvedNativeSessions: []
                   }
                 }
                 return {
@@ -315,7 +403,8 @@ export function createTasksAndThreadsCollector(
                   currentTaskError: cycle.reason,
                   threadTree: null,
                   threadTreeError: cycle.reason,
-                  lineageExcludedIds: []
+                  lineageExcludedIds: [],
+                  resolvedNativeSessions: []
                 }
               }
 
@@ -337,6 +426,11 @@ export function createTasksAndThreadsCollector(
           currentTask = dbResult.currentTask
           threadTree = dbResult.threadTree
           dbLineageExcludedIds = new Set(dbResult.lineageExcludedIds)
+          for (const item of dbResult.resolvedNativeSessions) {
+            const list = resolvedByNativeId.get(item.nativeId) ?? []
+            list.push(item)
+            resolvedByNativeId.set(item.nativeId, list)
+          }
           if (dbResult.currentTaskError) {
             subErrors.currentTask = dbResult.currentTaskError
           }
@@ -375,7 +469,7 @@ export function createTasksAndThreadsCollector(
       }
 
       // Overlay live states from `agents.list` onto forked session nodes in Thread Tree.
-      const sessionStates = buildSessionStateMap(rawAgents)
+      const sessionStates = buildSessionStateMap(rawAgents, resolvedByNativeId)
       threadTree = overlayStatesOnTree(threadTree, sessionStates)
 
       // Strict sibling filtering: combine PK-walked lineage exclusion with display-tree lineage.
@@ -388,8 +482,9 @@ export function createTasksAndThreadsCollector(
       let sideChats = null
       if (!subErrors.sideChats && rawAgents !== null) {
         try {
+          const enrichedAgents = enrichRawAgentsWithTitles(rawAgents, resolvedByNativeId)
           sideChats = await collectSideChats(options.sideChatsHost, ctx.scope, {
-            rawAgents,
+            rawAgents: enrichedAgents,
             ...(lineageIds.size > 0 ? { excludeSessionIds: lineageIds } : {})
           })
         } catch (err) {
