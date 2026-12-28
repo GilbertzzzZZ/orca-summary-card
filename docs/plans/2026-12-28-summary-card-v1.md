@@ -159,7 +159,7 @@ orca-summary-card/
 
 | 批次 / PR | 目标与定位 | 包含内容 | 细节实施 Plan |
 | --- | --- | --- | --- |
-| 批次 1 / PR 1 | 模块化积木底座与零构建框架 | `orca-plugin.json`、权威上下文与只读总线、故障隔离壳、`ui.presence` 休眠、`sqlite-readonly.ts`、`meter-bar.ts`、薄面板容器 | [批次 1：底座与模块化框架](2026-12-28-batch-1-foundation.md) |
+| 批次 1 / PR 1 | 模块化积木底座与零构建框架 | `orca-plugin.json`、权威上下文与只读总线、故障隔离壳、`ui.presence` 休眠、`sqlite-readonly.ts`、`meter-bar.ts`、薄面板容器 | [批次 1：底座与模块化框架（已完成）](_archive/2026-12-28-batch-1-foundation.md) |
 | 批次 2 / PR 2 | 最快可用的纯原生呈现版 | 区块 1（Context）、区块 5（Quota 异步缓存与闲置退避）、区块 7（Status Bar）、区块 4 的同工作区对话 `Side chats` | [批次 2：原生快速落地区块](2026-12-28-batch-2-native-blocks.md) |
 | 批次 3 / PR 3 | 本机低耗时补充开发区块 | 区块 2（Workspace Repos 本地只读 Git 状态）、区块 6（Machine 本机资源指标） | [批次 3：多仓库与本机资源](2026-12-28-batch-3-repos-and-machine.md) |
 | 批次 4 / PR 4 | 外部网络接口与缓存复用区块 | 区块 3（Issues & PRs 批量 GraphQL + 新评论记录 + Panel 同步开外链）、区块 2 分支 PR 联动 | [批次 4：关联事项与分支 PR](2026-12-28-batch-4-issues-and-prs.md) |
@@ -176,7 +176,7 @@ Stage 1 (底座、总线、sqlite-readonly、meter-bar)
            └──► Stage 5 批 5.1–5.2 采集器开发 ─────────────────────────────┴──► Stage 5 批 5.3 全量 7 区块验收与发布
 ```
 
-1. **Stage 1（串行前置）**：执行 [批次 1：底座与模块化框架](2026-12-28-batch-1-foundation.md)，通过 `orca plugin validate`、`orca plugin test` 与故障注入测试后合入 PR 1。
+1. **Stage 1（串行前置，已完成）**：执行 [批次 1：底座与模块化框架](_archive/2026-12-28-batch-1-foundation.md)，通过 `orca plugin validate`、`orca plugin test` 与故障注入测试后合入 PR 1。
 2. **Stage 2（依赖 Stage 1）**：确认批次 2 待决项后执行 [批次 2：原生快速落地区块](2026-12-28-batch-2-native-blocks.md)（内部 4 块并行），实机验证后合入 PR 2。
 3. **Stage 3（依赖 Stage 1 与 Stage 2 作用域契约）**：确认批次 3 待决项后执行 [批次 3：多仓库与本机资源](2026-12-28-batch-3-repos-and-machine.md)（区块 2 与区块 6 并行），实机验证本地耗时达标后合入 PR 3。
 4. **Stage 4（依赖 Stage 2 与 Stage 3）**：确认批次 4 待决项后执行 [批次 4：关联事项与分支 PR](2026-12-28-batch-4-issues-and-prs.md)（批 4.2 双路并行），合入 PR 4。

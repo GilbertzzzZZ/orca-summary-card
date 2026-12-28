@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # 批次 1 实施 Plan：底座与模块化积木框架（PR 1）
 
-Design: ../designs/summary-card.md
+Design: ../../designs/summary-card.md
 
 ## 目标与范围
 
