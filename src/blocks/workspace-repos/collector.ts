@@ -22,7 +22,7 @@ import {
   type ExpandedByWorkspaceMap
 } from './expanded-state.ts'
 import { inspectLocalGitRepo } from './git-inspector.ts'
-import { discoverWorkspaceRepos } from './repo-discovery.ts'
+import { discoverWorkspaceRepos, isDiscoveredRepoStillValid } from './repo-discovery.ts'
 import type {
   BranchPrInfo,
   DiscoveredRepo,
@@ -53,6 +53,7 @@ export interface WorkspaceReposCollectorOptions {
   ) => Promise<RepoEntryStatus>
   readonly isAdditionalExpanded?: (workspaceId: string) => boolean
   readonly lookupBranchPr?: (repoPath: string, branch: string) => BranchPrInfo | null
+  readonly validateCachedRepo?: (repo: DiscoveredRepo) => boolean
   readonly pollIntervalMs?: number
   readonly timeoutMs?: number
   readonly discoveryCacheTtlMs?: number
@@ -151,6 +152,9 @@ export function createWorkspaceReposCollector(
       inspectLocalGitRepo(repo, inspectOpts))
   const discoveryCacheTtlMs = options.discoveryCacheTtlMs ?? DEFAULT_DISCOVERY_CACHE_TTL_MS
   const now = options.now ?? Date.now
+  const validateCachedRepo =
+    options.validateCachedRepo ??
+    (options.discoverRepos ? () => true : (repo: DiscoveredRepo) => isDiscoveredRepoStillValid(repo))
   let discoveryCache: DiscoveryCacheEntry | null = null
 
   return {
@@ -183,15 +187,17 @@ export function createWorkspaceReposCollector(
       const cacheKey = `${scope.workspaceId}::${scope.workspacePath}`
       const currentMs = now()
       let repos: readonly DiscoveredRepo[]
-      if (
+      const canUseCache =
         !manual &&
         discoveryCacheTtlMs > 0 &&
         discoveryCache !== null &&
         discoveryCache.key === cacheKey &&
-        currentMs - discoveryCache.cachedAt < discoveryCacheTtlMs
-      ) {
+        currentMs - discoveryCache.cachedAt < discoveryCacheTtlMs &&
+        discoveryCache.repos.every((repo) => validateCachedRepo(repo))
+      if (canUseCache && discoveryCache !== null) {
         repos = discoveryCache.repos
       } else {
+        discoveryCache = null
         repos = await discoverRepos(scope, { signal })
         if (!signal.aborted && discoveryCacheTtlMs > 0) {
           discoveryCache = {

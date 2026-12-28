@@ -284,12 +284,12 @@ function cliWorktreeMatchesScope(
       return wtId === expectedId
     }
   } else if (wsId.length > 0 && !wsId.startsWith('folder:')) {
-    if (wtId && wtId === wsId) {
-      return true
+    if (wtId) {
+      return wtId === wsId
     }
   }
 
-  // Fallback path match when selector was folder: or identity key was omitted in mock/older CLI.
+  // Fallback path match only when selector was folder: or the matching CLI identity field is absent.
   if (scope.workspacePath) {
     const scopeKey = normalizePathForCompare(scope.workspacePath, realpathFn)
     const wtPath = readNonEmptyString(worktree.path)
@@ -375,38 +375,46 @@ async function tryDiscoverFromOrcaCli(
 
     if (explicitRoot) {
       const realRoot = tryResolveRealPath(explicitRoot, realpathFn)
-      if (realRoot) {
-        allowedRootKeys.push(canonicalizeCompareKey(realRoot))
-        baseDir = realRoot
+      if (!realRoot) {
+        return null
       }
-    }
-
-    for (const candidate of [worktreePath, scope.workspacePath]) {
-      if (!candidate) {
-        continue
+      const rootKey = canonicalizeCompareKey(realRoot)
+      // When an explicit task folder root is declared, verify the active workspace stays
+      // inside that root and use ONLY the verified task root as the containment boundary.
+      if (scope.workspacePath) {
+        const realWs = tryResolveRealPath(scope.workspacePath, realpathFn)
+        if (!realWs || !isPathInsideDir(canonicalizeCompareKey(realWs), rootKey)) {
+          return null
+        }
       }
-      const realCandidate = tryResolveRealPath(candidate, realpathFn)
-      if (!realCandidate) {
-        continue
-      }
-      const compareKey = canonicalizeCompareKey(realCandidate)
-      if (!allowedRootKeys.includes(compareKey)) {
-        allowedRootKeys.push(compareKey)
-      }
-      if (!baseDir) {
-        baseDir = realCandidate
-      }
-      // If a parent directory holds `.orca-task-folder.json` and owns this worktree,
-      // allow sibling members inside that task folder root.
-      const parentDir = path.dirname(realCandidate)
-      if (parentDir !== realCandidate && exists(path.join(parentDir, '.orca-task-folder.json'))) {
-        const realParent = tryResolveRealPath(parentDir, realpathFn)
-        if (realParent) {
-          const parentKey = canonicalizeCompareKey(realParent)
-          if (!allowedRootKeys.includes(parentKey)) {
-            allowedRootKeys.push(parentKey)
-          }
-          if (!explicitRoot) {
+      allowedRootKeys.push(rootKey)
+      baseDir = realRoot
+    } else {
+      for (const candidate of [worktreePath, scope.workspacePath]) {
+        if (!candidate) {
+          continue
+        }
+        const realCandidate = tryResolveRealPath(candidate, realpathFn)
+        if (!realCandidate) {
+          continue
+        }
+        const compareKey = canonicalizeCompareKey(realCandidate)
+        if (!allowedRootKeys.includes(compareKey)) {
+          allowedRootKeys.push(compareKey)
+        }
+        if (!baseDir) {
+          baseDir = realCandidate
+        }
+        // If a parent directory holds `.orca-task-folder.json` and owns this worktree,
+        // allow sibling members inside that task folder root.
+        const parentDir = path.dirname(realCandidate)
+        if (parentDir !== realCandidate && exists(path.join(parentDir, '.orca-task-folder.json'))) {
+          const realParent = tryResolveRealPath(parentDir, realpathFn)
+          if (realParent) {
+            const parentKey = canonicalizeCompareKey(realParent)
+            if (!allowedRootKeys.includes(parentKey)) {
+              allowedRootKeys.push(parentKey)
+            }
             baseDir = realParent
           }
         }
@@ -559,6 +567,25 @@ function tryDiscoverSingleGitRepo(
       isPrimary: true
     }
   ]
+}
+
+export function isDiscoveredRepoStillValid(
+  repo: DiscoveredRepo,
+  options: {
+    readonly existsSync?: (targetPath: string) => boolean
+    readonly realpathSync?: (targetPath: string) => string
+  } = {}
+): boolean {
+  const exists = options.existsSync ?? fsExistsSync
+  const realpathFn = options.realpathSync ?? defaultRealpath
+  const realNow = tryResolveRealPath(repo.path, realpathFn)
+  if (!realNow) {
+    return false
+  }
+  if (canonicalizeCompareKey(realNow) !== canonicalizeCompareKey(path.resolve(repo.path))) {
+    return false
+  }
+  return hasGitRoot(realNow, exists)
 }
 
 export async function discoverWorkspaceRepos(

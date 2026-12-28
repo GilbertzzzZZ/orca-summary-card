@@ -513,9 +513,9 @@ describe('Block 2: workspace-repos discovery', () => {
     assert.equal(repos[1]?.name, 'acme-docs')
     assert.equal(repos[1]?.isPrimary, false)
 
-    // Mismatched CLI worktree identity is rejected and falls back cleanly.
+    // Mismatched CLI worktree identity (both id:-prefixed and raw workspaceId) is rejected.
     const mismatched = await discoverWorkspaceRepos(
-      makeScope({ workspaceId: 'id:ws-expected', workspacePath: notesPath }),
+      makeScope({ workspaceId: 'ws-expected', workspacePath: wsPath }),
       {
         runOrcaJson: async <T>(): Promise<T> =>
           ({
@@ -526,14 +526,39 @@ describe('Block 2: workspace-repos discovery', () => {
                 path: wsPath,
                 taskFolderRoot: taskRoot,
                 taskFolderMembers: [
-                  { memberId: 'm-app', displayName: 'acme-app', kind: 'git', checkoutPath: wsPath }
+                  { memberId: 'm-docs', displayName: 'acme-docs', kind: 'git', checkoutPath: docsPath }
                 ]
               }
             }
           }) as T
       }
     )
-    assert.deepEqual(mismatched, [])
+    // CLI response was rejected; single-repo fallback still finds wsPath itself (NOT docsPath).
+    assert.equal(mismatched.length, 1)
+    assert.equal(mismatched[0]?.name, 'acme-app')
+
+    // Symlinked worktree.path escaping explicit taskFolderRoot is rejected (not added to allowedRoots).
+    const escapedPrimary = await discoverWorkspaceRepos(
+      makeScope({ workspaceId: 'ws-escape-primary', workspacePath: escapeLink }),
+      {
+        runOrcaJson: async <T>(): Promise<T> =>
+          ({
+            ok: true,
+            result: {
+              worktree: {
+                id: 'ws-escape-primary',
+                path: escapeLink,
+                taskFolderRoot: taskRoot,
+                taskFolderMembers: [
+                  { memberId: 'm-escape', displayName: 'escape-repo', kind: 'git', checkoutPath: escapeLink },
+                  { memberId: 'm-docs', displayName: 'acme-docs', kind: 'git', checkoutPath: docsPath }
+                ]
+              }
+            }
+          }) as T
+      }
+    )
+    assert.equal(escapedPrimary.some((r) => r.name === 'acme-docs'), false)
   })
 
   it('discovers .orca-task-folder.json from task folder root and parent dir while blocking non-git folders and escaping symlinks', async () => {
@@ -817,6 +842,68 @@ describe('Block 2: workspace-repos collector & view', () => {
     await collector.collect({ ...makeCollectContext(scope), manual: true })
     assert.equal(discoveryCalls, 2)
     collector.dispose?.()
+
+    // Cached additional repo replaced by an external symlink is invalidated on the next 8s tick.
+    const realTaskRoot = makeTempDir('ws-cache-reval-')
+    const realPrimary = path.join(realTaskRoot, 'acme-app')
+    const realAddl = path.join(realTaskRoot, 'acme-lib')
+    const realExternal = makeTempDir('ws-cache-ext-')
+    mkdirSync(path.join(realPrimary, '.git'), { recursive: true })
+    mkdirSync(path.join(realAddl, '.git'), { recursive: true })
+    mkdirSync(path.join(realExternal, '.git'), { recursive: true })
+    writeFileSync(
+      path.join(realTaskRoot, '.orca-task-folder.json'),
+      JSON.stringify({
+        taskRootPath: realTaskRoot,
+        members: [
+          { memberId: 'm1', displayName: 'acme-app', kind: 'git', checkoutPath: realPrimary },
+          { memberId: 'm2', displayName: 'acme-lib', kind: 'git', checkoutPath: realAddl }
+        ]
+      }),
+      'utf8'
+    )
+
+    let revalNow = 10_000
+    const inspectedPaths: string[] = []
+    const realCollector = createWorkspaceReposCollector({
+      now: () => revalNow,
+      discoveryCacheTtlMs: 60_000,
+      isAdditionalExpanded: () => true,
+      inspectRepo: async (repo) => {
+        inspectedPaths.push(repo.path)
+        return {
+          repoId: repo.id,
+          name: repo.name,
+          isPrimary: repo.isPrimary,
+          collected: true,
+          branchLabel: 'main',
+          branchFull: 'main',
+          isDetached: false,
+          isDefaultBranch: true,
+          baseRef: 'origin/main',
+          ahead: 0,
+          behind: 0,
+          additions: 0,
+          deletions: 0,
+          changedFiles: 0,
+          diffBaselineLabel: 'uncommitted'
+        }
+      }
+    })
+    const realScope = makeScope({ workspaceId: 'ws-reval-real', workspacePath: realPrimary })
+    const firstReal = await realCollector.collect(makeCollectContext(realScope))
+    assert.equal(firstReal.data?.totalCount, 2)
+
+    // Replace additional repo directory with a symlink pointing outside task root.
+    rmSync(realAddl, { recursive: true, force: true })
+    symlinkSync(realExternal, realAddl)
+
+    inspectedPaths.length = 0
+    revalNow += 8_000
+    const afterSwap = await realCollector.collect(makeCollectContext(realScope))
+    assert.equal(afterSwap.data?.totalCount, 1)
+    assert.deepEqual(inspectedPaths, [realPrimary])
+    realCollector.dispose?.()
   })
 
   it('renders 2-row layout safely via textContent, opens PR synchronously, preserves banner, and persists toggle', async () => {
