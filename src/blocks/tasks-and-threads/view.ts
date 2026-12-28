@@ -23,7 +23,8 @@ const STEP_STATUS_MARKERS: Record<CurrentTaskStep['status'], string> = {
   done: '[x]',
   in_progress: '[>]',
   pending: '[ ]',
-  skipped: '[-]'
+  skipped: '[-]',
+  failed: '[!]'
 }
 
 interface ViewUiState {
