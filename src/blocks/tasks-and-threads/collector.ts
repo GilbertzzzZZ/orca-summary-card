@@ -28,12 +28,52 @@ const SUB_SECTION_LABELS: Record<TasksAndThreadsSubSection, string> = {
   threadTree: 'Thread Tree'
 }
 
-function runSubCollector<T>(fn: () => Promise<T | null>): Promise<T | null> {
-  try {
-    return Promise.resolve(fn()).then((value) => (value === undefined ? null : value))
-  } catch (err) {
-    return Promise.reject(err)
-  }
+const SUB_COLLECTOR_TIMEOUT_MS = Math.max(500, DEFAULT_BLOCK_TIMEOUT_MS - 500)
+
+function runSubCollector<T>(
+  fn: () => Promise<T | null>,
+  label: string,
+  timeoutMs: number = SUB_COLLECTOR_TIMEOUT_MS
+): Promise<T | null> {
+  return new Promise<T | null>((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) {
+        return
+      }
+      settled = true
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref?.()
+
+    try {
+      Promise.resolve(fn()).then(
+        (value) => {
+          if (settled) {
+            return
+          }
+          settled = true
+          clearTimeout(timer)
+          resolve(value === undefined ? null : value)
+        },
+        (err) => {
+          if (settled) {
+            return
+          }
+          settled = true
+          clearTimeout(timer)
+          reject(err)
+        }
+      )
+    } catch (err) {
+      if (settled) {
+        return
+      }
+      settled = true
+      clearTimeout(timer)
+      reject(err)
+    }
+  })
 }
 
 function buildDegradedReason(
@@ -58,12 +98,12 @@ export function createTasksAndThreadsCollector(
     timeoutMs: DEFAULT_BLOCK_TIMEOUT_MS,
     async collect(ctx: BlockCollectContext): Promise<BlockCollectResult<TasksAndThreadsData>> {
       const [sideChatsResult, currentTaskResult, threadTreeResult] = await Promise.allSettled([
-        runSubCollector(() => collectSideChats(options.sideChatsHost, ctx.scope)),
+        runSubCollector(() => collectSideChats(options.sideChatsHost, ctx.scope), 'Side chats'),
         options.collectCurrentTask
-          ? runSubCollector(() => options.collectCurrentTask!(ctx))
+          ? runSubCollector(() => options.collectCurrentTask!(ctx), 'Current Task')
           : Promise.resolve(null),
         options.collectThreadTree
-          ? runSubCollector(() => options.collectThreadTree!(ctx))
+          ? runSubCollector(() => options.collectThreadTree!(ctx), 'Thread Tree')
           : Promise.resolve(null)
       ])
 
@@ -88,10 +128,18 @@ export function createTasksAndThreadsCollector(
       }
 
       const hasSubErrors = Object.keys(subErrors).length > 0
-      if (currentTask === null && sideChats === null && threadTree === null && !hasSubErrors) {
+      const hasAnyData = currentTask !== null || sideChats !== null || threadTree !== null
+      if (!hasAnyData && !hasSubErrors) {
         return {
           status: 'hidden',
           data: null
+        }
+      }
+      if (!hasAnyData && hasSubErrors) {
+        return {
+          status: 'error',
+          data: null,
+          errorMessage: buildDegradedReason(subErrors)
         }
       }
 

@@ -178,6 +178,20 @@ export function createContextCollector(
           }
         }
 
+        const clearStaleIdentity = (): void => {
+          const hasStaleIdentity =
+            scope.sessionId !== null || scope.sessionTitle !== null || scope.agent !== null
+          if (hasStaleIdentity && !signal.aborted) {
+            bus.updateThreadIdentity(scope.workspaceId, scope.generation, {
+              sessionId: null,
+              sessionTitle: null,
+              agent: null
+            })
+          }
+        }
+
+        clearStaleIdentity()
+
         return {
           status: 'ready',
           data: {
@@ -194,6 +208,18 @@ export function createContextCollector(
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
+        if (
+          isConfirmedLocal &&
+          scope.workspaceId &&
+          !signal.aborted &&
+          (scope.sessionId !== null || scope.sessionTitle !== null || scope.agent !== null)
+        ) {
+          bus.updateThreadIdentity(scope.workspaceId, scope.generation, {
+            sessionId: null,
+            sessionTitle: null,
+            agent: null
+          })
+        }
         return {
           status: 'degraded',
           degradedReason: message,

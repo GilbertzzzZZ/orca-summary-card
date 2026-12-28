@@ -66,6 +66,7 @@ export interface StatusBarControllerOptions {
 
 export interface StatusBarController {
   readonly collector: BlockCollector<StatusBarBlockData>
+  attachListeners(): void
   start(): Promise<void>
   dispose(): void
   getLastPayload(): StatusBarPayload | null
@@ -194,6 +195,7 @@ export function createStatusBarController(
   let listTruncated = false
   let statusTruncated = false
   let missingWorkspaceIdEvent = false
+  let missingWorkspaceIdSeq = 0
   let baselineFailed = false
   let baselineInitialized = false
   let inFlightBaseline: Promise<void> | null = null
@@ -201,7 +203,9 @@ export function createStatusBarController(
 
   let hostUpdateDisabled = false
   let lastPayload: StatusBarPayload | null = null
-  let lastAttemptedPayload: StatusBarPayload | null = null
+  let inFlightPayload: StatusBarPayload | null = null
+  let pendingPayload: StatusBarPayload | null = null
+  let publishDrainPromise: Promise<void> | null = null
   let disposed = false
 
   const bumpWorkspaceRevision = (workspaceId: string): number => {
@@ -308,6 +312,28 @@ export function createStatusBarController(
     }
   }
 
+  const drainPublishQueue = async (): Promise<void> => {
+    while (!disposed && !hostUpdateDisabled && pendingPayload !== null) {
+      const next = pendingPayload
+      pendingPayload = null
+      if (payloadsEqual(lastPayload, next)) {
+        continue
+      }
+      inFlightPayload = next
+      try {
+        await host.updateStatusBar(next)
+        if (!disposed) {
+          lastPayload = next
+        }
+      } catch {
+        hostUpdateDisabled = true
+        pendingPayload = null
+      } finally {
+        inFlightPayload = null
+      }
+    }
+  }
+
   const publish = async (data: StatusBarBlockData = buildData()): Promise<void> => {
     if (disposed || hostUpdateDisabled) {
       return
@@ -319,19 +345,23 @@ export function createStatusBarController(
       tone: data.tone,
       visible: true
     }
-    if (payloadsEqual(lastPayload, payload) || payloadsEqual(lastAttemptedPayload, payload)) {
+    const effectiveTarget = pendingPayload ?? inFlightPayload ?? lastPayload
+    if (payloadsEqual(effectiveTarget, payload)) {
+      if (publishDrainPromise) {
+        await publishDrainPromise
+      }
       return
     }
-    lastAttemptedPayload = payload
-    try {
-      await host.updateStatusBar(payload)
-      if (!disposed && lastAttemptedPayload === payload) {
-        lastPayload = payload
-      }
-    } catch {
-      hostUpdateDisabled = true
-      lastAttemptedPayload = null
+    pendingPayload = payload
+    if (!publishDrainPromise) {
+      const drain = drainPublishQueue().finally(() => {
+        if (publishDrainPromise === drain) {
+          publishDrainPromise = null
+        }
+      })
+      publishDrainPromise = drain
     }
+    await publishDrainPromise
   }
 
   const applyWorkspaceAgents = (
@@ -395,6 +425,7 @@ export function createStatusBarController(
       return
     }
     const mySeq = ++baselineSeq
+    const missingSeqAtStart = missingWorkspaceIdSeq
     const preRevisions = new Map<string, number>(workspaceRevisions)
     const getPreRev = (id: string) => preRevisions.get(id) ?? 0
 
@@ -464,6 +495,11 @@ export function createStatusBarController(
 
     if (disposed || mySeq !== baselineSeq) {
       return
+    }
+    // Clear sticky missing-workspaceId uncertainty once a complete non-truncated baseline succeeds
+    // without any new missing-ID events arriving during the sync.
+    if (!listTruncated && !statusTruncated && missingWorkspaceIdSeq === missingSeqAtStart) {
+      missingWorkspaceIdEvent = false
     }
     await publish()
   }
@@ -547,11 +583,10 @@ export function createStatusBarController(
     }
   }
 
-  const start = async (): Promise<void> => {
+  const attachListeners = (): void => {
     cleanupSubscriptions()
     clearTimers()
     disposed = false
-    missingWorkspaceIdEvent = false
 
     unsubscribes.push(
       bus.onQuotaSummaryChange(() => {
@@ -571,6 +606,7 @@ export function createStatusBarController(
           scheduleWorkspaceRefresh(wsId)
         } else {
           missingWorkspaceIdEvent = true
+          missingWorkspaceIdSeq += 1
           scheduleMissingWorkspaceResync()
         }
       })
@@ -601,7 +637,11 @@ export function createStatusBarController(
         void publish()
       })
     )
+  }
 
+  const start = async (): Promise<void> => {
+    missingWorkspaceIdEvent = false
+    attachListeners()
     await syncBaseline()
   }
 
@@ -611,6 +651,7 @@ export function createStatusBarController(
     }
     disposed = true
     baselineSeq += 1
+    pendingPayload = null
     clearTimers()
     cleanupSubscriptions()
   }
@@ -633,6 +674,7 @@ export function createStatusBarController(
 
   return {
     collector,
+    attachListeners,
     start,
     dispose,
     getLastPayload: () => lastPayload

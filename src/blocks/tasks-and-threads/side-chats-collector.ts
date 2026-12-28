@@ -102,12 +102,12 @@ export async function collectSideChats(
       continue
     }
 
+    if (!isIdentifiableEntry(entry)) {
+      continue
+    }
+
     const entrySessionId = nonEmptyTrimmed(entry.sessionId)
-    if (activeSessionId !== null) {
-      if (entrySessionId === activeSessionId) {
-        continue
-      }
-    } else if (!isIdentifiableEntry(entry)) {
+    if (activeSessionId !== null && entrySessionId === activeSessionId) {
       continue
     }
 

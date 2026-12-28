@@ -139,7 +139,29 @@ export async function createWorkerRuntime(
 
   let disposed = false
   let sideChatsRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  let sideChatsInFlight = false
+  let sideChatsNeedsTrailingRefresh = false
   let statusBarController: StatusBarController | null = null
+
+  const triggerSideChatsRefresh = (): void => {
+    if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('tasks-and-threads')) {
+      return
+    }
+    if (sideChatsInFlight) {
+      sideChatsNeedsTrailingRefresh = true
+      return
+    }
+    sideChatsInFlight = true
+    void isolator.collect('tasks-and-threads').finally(() => {
+      sideChatsInFlight = false
+      if (sideChatsNeedsTrailingRefresh && !disposed && scheduler.isPanelActive()) {
+        sideChatsNeedsTrailingRefresh = false
+        triggerSideChatsRefresh()
+      } else {
+        sideChatsNeedsTrailingRefresh = false
+      }
+    })
+  }
 
   const useDefaultCollectors = options.collectors === undefined
   const collectors: readonly BlockCollector[] = useDefaultCollectors
@@ -161,7 +183,8 @@ export async function createWorkerRuntime(
               }))
             },
             onCacheUpdated: () => {
-              if (!disposed && scheduler.isPanelActive()) {
+              // Refresh isolator snapshot even when panel is closed so reopening immediately serves fresh quota.
+              if (!disposed) {
                 void isolator.collect('quota')
               }
             }
@@ -204,17 +227,21 @@ export async function createWorkerRuntime(
   disposables.push({ dispose: unsubScope })
 
   disposables.push(
-    orca.events.on('agent.status.changed', () => {
+    orca.events.on('agent.status.changed', (payload) => {
       scheduler.recordActivity()
       if (!disposed && scheduler.isPanelActive() && isolator.getCollector('tasks-and-threads')) {
+        const activeWsId = bus.getScope().workspaceId
+        const eventWsId = payload?.workspaceListId || payload?.workspaceId || null
+        // Skip unrelated workspace churn; refresh when event matches active workspace or lacks workspaceId.
+        if (eventWsId && activeWsId && eventWsId !== activeWsId) {
+          return
+        }
         if (sideChatsRefreshTimer !== null) {
           clearTimeout(sideChatsRefreshTimer)
         }
         sideChatsRefreshTimer = setTimeout(() => {
           sideChatsRefreshTimer = null
-          if (!disposed && scheduler.isPanelActive()) {
-            void isolator.collect('tasks-and-threads')
-          }
+          triggerSideChatsRefresh()
         }, 250)
       }
     })
@@ -255,7 +282,13 @@ export async function createWorkerRuntime(
       if (!parsed) {
         throw makeInvalidParamsError('Invalid block.refresh request payload')
       }
-      const snapshot = await isolator.retry(parsed.blockId)
+      const genBefore = bus.getScope().generation
+      let snapshot = await isolator.retry(parsed.blockId)
+      // If the block itself advanced scope generation (e.g. Context discovering a new active thread),
+      // re-collect once on the fresh generation instead of reporting ok: false.
+      if (snapshot === null && !disposed && bus.getScope().generation !== genBefore) {
+        snapshot = await isolator.collect(parsed.blockId, { manual: true })
+      }
       const response: BlockRefreshResponse = {
         ok: snapshot !== null,
         runtimeId: bus.runtimeId,
@@ -267,7 +300,8 @@ export async function createWorkerRuntime(
 
   await bus.start(createHostAdapter(orca))
   if (statusBarController) {
-    await statusBarController.start()
+    // Attach listeners synchronously; let scheduler.start() drive initial baseline under FaultIsolator timeout.
+    statusBarController.attachListeners()
   } else {
     // Softly initialize status bar text for custom test runtimes without StatusBarController.
     try {

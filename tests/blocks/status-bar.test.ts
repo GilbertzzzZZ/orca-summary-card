@@ -566,4 +566,78 @@ describe('Status Bar block', () => {
 
     controller.dispose()
   })
+
+  it('serializes concurrent publish updates so A -> B -> A reverts are never dropped and clears sticky missingWorkspaceId on clean baseline', async () => {
+    const { bus } = createFakeBus(makeScope({ workspaceId: 'ws-1', workspaceName: 'alpha' }))
+    let releaseFirstUpdate: (() => void) | null = null
+    const deliveredTexts: string[] = []
+    let updateCallCount = 0
+
+    const fakeHost = createFakeHost({
+      workspaces: {
+        truncated: false,
+        workspaces: []
+      },
+      onUpdate(payload) {
+        updateCallCount += 1
+        deliveredTexts.push(payload.text)
+        if (updateCallCount === 2) {
+          return new Promise<void>((resolve) => {
+            releaseFirstUpdate = resolve
+          })
+        }
+        return undefined
+      }
+    })
+
+    const controller = createStatusBarController({ bus, host: fakeHost.host, debounceMs: 10 })
+    await controller.start()
+    assert.equal(controller.getLastPayload()?.text, 'Waiting 0')
+
+    // Start update B (Quota 50%) which pauses in flight, then immediately revert to A (quota unavailable -> Waiting 0).
+    bus.setQuotaSummary({
+      available: true,
+      provider: 'claude',
+      windowLabel: '5h',
+      remainingPercent: 50,
+      resetsAt: null,
+      stale: false,
+      updatedAt: 1_000
+    })
+    await wait(5)
+    assert.ok(releaseFirstUpdate !== null)
+
+    bus.setQuotaSummary({
+      available: false,
+      provider: null,
+      windowLabel: null,
+      remainingPercent: null,
+      resetsAt: null,
+      stale: false,
+      updatedAt: 2_000
+    })
+    const release = releaseFirstUpdate as (() => void) | null
+    assert.ok(release !== null)
+    release()
+    await wait(20)
+
+    assert.equal(controller.getLastPayload()?.text, 'Waiting 0')
+    assert.deepEqual(deliveredTexts, ['Waiting 0', 'Quota 50% · Waiting 0', 'Waiting 0'])
+
+    // Missing workspaceId sets uncertain '+', then a clean non-truncated manual baseline sync clears it.
+    fakeHost.emitAgentStatusChanged({ workspaceId: null, state: 'done' })
+    await wait(30)
+    assert.equal(controller.getLastPayload()?.text, 'Waiting 0+')
+
+    const afterManual = await controller.collector.collect({
+      scope: bus.getScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: true
+    })
+    assert.equal(afterManual.data?.waitingCountUncertain, false)
+    assert.equal(controller.getLastPayload()?.text, 'Waiting 0')
+
+    controller.dispose()
+  })
 })

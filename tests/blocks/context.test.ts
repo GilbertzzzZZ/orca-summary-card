@@ -611,4 +611,76 @@ describe('Block 1: Context', () => {
     collector.dispose?.()
     bus.dispose()
   })
+
+  it('clears stale bus thread identity on unmatched DB and resolves alias beyond 500 historical rows', async () => {
+    const dir = makeTempDir('ctx-over500-')
+    const dbPath = path.join(dir, 'profile-state.db')
+    const db = createSplitPartsDb(dbPath, false)
+
+    // Seed 520 historical aliases plus target alias #521.
+    const insert = db.prepare(
+      'INSERT INTO profile_state_document_parts (domain, part_key, ordinal, payload, content_hash) VALUES (?, ?, ?, ?, ?)'
+    )
+    for (let i = 1; i <= 520; i += 1) {
+      insert.run(
+        'worktreeIdentityAliases',
+        JSON.stringify([`local|repo-${i}::/tmp/ws-${i}`]),
+        i,
+        JSON.stringify([`wt2:local:old-${i}`]),
+        'h'
+      )
+    }
+    const targetKey = 'repo-521::/tmp/ws-521'
+    insert.run(
+      'worktreeIdentityAliases',
+      JSON.stringify([`local|${targetKey}`]),
+      521,
+      JSON.stringify(['wt2:local:newest-521']),
+      'h'
+    )
+    upsertPart(db, 'workspaceSession', JSON.stringify(['activeTabIdByWorktree', targetKey]), 'tab-521')
+    upsertPart(db, 'workspaceSession', JSON.stringify(['unifiedTabs', targetKey]), [
+      {
+        id: 'tab-521',
+        entityId: 'sess-521',
+        contentType: 'agent-session',
+        agentSessionAgent: 'codex',
+        label: 'Newest thread 521'
+      }
+    ])
+
+    const bus = await createStartedBus({
+      workspaceId: 'identity:wt2:local:newest-521',
+      workspaceName: 'ws-521',
+      workspacePath: '/tmp/ws-521'
+    })
+    const collector = createContextCollector({ dbPath, localHostname: 'dev-box' })
+
+    const matched = await collector.collect({
+      scope: bus.getScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(matched.data?.mode, 'thread')
+    assert.equal(bus.getScope().sessionId, 'sess-521')
+    assert.equal(bus.getScope().agent, 'codex')
+
+    // Prune workspace session rows so DB becomes unmatched; bus MUST clear stale sessionId & agent.
+    db.exec("DELETE FROM profile_state_document_parts WHERE domain = 'workspaceSession'")
+    db.close()
+
+    const unmatched = await collector.collect({
+      scope: bus.getScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: true
+    })
+    assert.equal(unmatched.data?.mode, 'workspace-local')
+    assert.equal(bus.getScope().sessionId, null)
+    assert.equal(bus.getScope().agent, null)
+
+    collector.dispose?.()
+    bus.dispose()
+  })
 })

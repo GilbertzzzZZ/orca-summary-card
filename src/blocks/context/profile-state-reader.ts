@@ -8,6 +8,7 @@ import {
   DEFAULT_BUSY_TIMEOUT_MS,
   DEFAULT_FORCE_RECHECK_MS,
   SqliteReadCache,
+  computeSqliteFingerprint,
   queryBoundedRows,
   resolveActiveProfileStateDb,
   resolveOrcaUserDataDir,
@@ -322,13 +323,14 @@ function resolveAliasFromMap(
 
 function querySplitPartAlias(db: SqliteDatabaseLike, identityToken: string): string | null {
   try {
+    // Filter in SQL via instr(payload, ?) so mature profiles with >500 aliases never truncate newer worktrees.
     const result = queryBoundedRows(
       db,
       `SELECT part_key, ordinal, payload
        FROM profile_state_document_parts
-       WHERE domain = ?
+       WHERE domain = ? AND instr(payload, ?) > 0
        ORDER BY ordinal ASC`,
-      [DOMAIN_WORKTREE_IDENTITY_ALIASES],
+      [DOMAIN_WORKTREE_IDENTITY_ALIASES, identityToken],
       { maxRows: MAX_ALIAS_ROWS, maxPayloadBytes: MAX_ALIAS_BYTES }
     )
     const grouped = groupPartPayloads(result.rows)
@@ -342,6 +344,7 @@ function querySplitPartAlias(db: SqliteDatabaseLike, identityToken: string): str
 }
 
 function querySplitPartPathCandidates(db: SqliteDatabaseLike, workspacePath: string): string[] {
+  const normalizedNeedle = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '')
   const result = queryBoundedRows(
     db,
     `SELECT DISTINCT part_key
@@ -351,8 +354,9 @@ function querySplitPartPathCandidates(db: SqliteDatabaseLike, workspacePath: str
          part_key LIKE '["unifiedTabs",%'
          OR part_key LIKE '["tabGroups",%'
          OR part_key LIKE '["activeTabIdByWorktree",%'
-       )`,
-    [DOMAIN_WORKSPACE_SESSION],
+       )
+       AND (instr(part_key, ?) > 0 OR instr(part_key, ?) > 0)`,
+    [DOMAIN_WORKSPACE_SESSION, workspacePath, normalizedNeedle],
     { maxRows: MAX_PATH_SCAN_ROWS, maxPayloadBytes: MAX_PATH_SCAN_BYTES }
   )
   const seen = new Set<string>()
@@ -700,6 +704,10 @@ export class ProfileStateReader {
       return cached.value
     }
 
+    // Capture the .db + -wal fingerprint BEFORE reading so any concurrent WAL commit
+    // during the query invalidates the cache on the very next check.
+    const preFingerprint = computeSqliteFingerprint(dbPath)
+
     const dbResult = await withReadOnlyDatabase<ActiveThreadResolution>(
       dbPath,
       (db) => {
@@ -738,7 +746,7 @@ export class ProfileStateReader {
     }
 
     if (dbResult.value.status !== 'unavailable') {
-      cache.set(dbPath, dbResult.value)
+      cache.set(dbPath, dbResult.value, preFingerprint)
     }
     return dbResult.value
   }

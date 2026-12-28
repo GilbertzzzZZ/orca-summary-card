@@ -27,6 +27,8 @@ export const DEFAULT_QUOTA_CACHE_TTL_MS = 105_000
 export const DEFAULT_QUOTA_FETCH_TIMEOUT_MS = 10_000
 export const DEFAULT_QUOTA_COLLECTOR_TIMEOUT_MS = 12_000
 export const DEFAULT_QUOTA_IDLE_POLL_INTERVAL_MS = 5 * 60_000
+export const DEFAULT_QUOTA_ERROR_BACKOFF_MS = 15_000
+export const DEFAULT_QUOTA_MAX_ERROR_BACKOFF_MS = 120_000
 
 const SCOPE_HONESTY_LOCAL = 'Local active account'
 const SCOPE_HONESTY_REMOTE = 'Unavailable for remote account'
@@ -43,6 +45,8 @@ export interface QuotaCollectorOptions {
   readonly cacheTtlMs?: number
   readonly fetchTimeoutMs?: number
   readonly idlePollIntervalMs?: number
+  readonly errorBackoffMs?: number
+  readonly maxErrorBackoffMs?: number
   readonly now?: () => number
 }
 
@@ -146,6 +150,8 @@ export function createQuotaCollector(
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_QUOTA_CACHE_TTL_MS
   const fetchTimeoutMs = options.fetchTimeoutMs ?? DEFAULT_QUOTA_FETCH_TIMEOUT_MS
   const idlePollIntervalMs = options.idlePollIntervalMs ?? DEFAULT_QUOTA_IDLE_POLL_INTERVAL_MS
+  const errorBackoffMs = options.errorBackoffMs ?? DEFAULT_QUOTA_ERROR_BACKOFF_MS
+  const maxErrorBackoffMs = options.maxErrorBackoffMs ?? DEFAULT_QUOTA_MAX_ERROR_BACKOFF_MS
   const now = options.now ?? (() => Date.now())
   const fetchAccountList =
     options.fetchAccountList ??
@@ -159,6 +165,8 @@ export function createQuotaCollector(
   let cache: QuotaCacheEntry | null = null
   let inFlightFetch: Promise<FetchOutcome> | null = null
   let lastError: string | null = null
+  let consecutiveFetchErrors = 0
+  let nextRetryAllowedAt = 0
   let disposed = false
 
   const startFetch = (bus: SharedReadBus): Promise<FetchOutcome> => {
@@ -199,6 +207,8 @@ export function createQuotaCollector(
         const parsed = parseAccountListRateLimits(raw, fetchedAt)
         cache = { parsed, fetchedAt }
         lastError = null
+        consecutiveFetchErrors = 0
+        nextRetryAllowedAt = 0
         bus.setQuotaSummary(parsed.tightestSummary)
         try {
           options.onCacheUpdated?.()
@@ -210,11 +220,22 @@ export function createQuotaCollector(
         const message = formatErrorMessage(err)
         if (!disposed) {
           lastError = message
+          consecutiveFetchErrors += 1
+          const backoff = Math.min(
+            maxErrorBackoffMs,
+            errorBackoffMs * 2 ** (consecutiveFetchErrors - 1)
+          )
+          nextRetryAllowedAt = now() + backoff
           if (cache) {
             bus.setQuotaSummary({
               ...cache.parsed.tightestSummary,
               stale: true
             })
+            try {
+              options.onCacheUpdated?.()
+            } catch {
+              // Never let notification errors break error propagation.
+            }
           }
         }
         return { ok: false, errorMessage: message }
@@ -337,10 +358,11 @@ export function createQuotaCollector(
     async collect(ctx: BlockCollectContext): Promise<BlockCollectResult<QuotaBlockData>> {
       const currentTime = now()
       const cacheExpired = cache === null || currentTime - cache.fetchedAt >= cacheTtlMs
+      const canRetryNow = ctx.manual || currentTime >= nextRetryAllowedAt
 
       // Never expose local active account quota for a remote workspace; return in 0 ms.
       if (ctx.scope.isRemote) {
-        if (ctx.manual || cacheExpired) {
+        if ((ctx.manual || cacheExpired) && canRetryNow) {
           void startFetch(ctx.bus)
         }
         return {
@@ -357,6 +379,9 @@ export function createQuotaCollector(
       }
 
       if (cache === null || ctx.manual) {
+        if (ctx.manual) {
+          nextRetryAllowedAt = 0
+        }
         const outcome = await startFetch(ctx.bus)
         if (!cache) {
           return {
@@ -371,12 +396,13 @@ export function createQuotaCollector(
       }
 
       // Non-blocking return from in-memory cache (0 ms on scope switch).
-      const stale = cacheExpired || lastError !== null
-      if (cacheExpired) {
+      // Healthy periodic refreshes stay 'ready' without flashing a degraded warning banner;
+      // degraded/stale is reserved for actual refresh failures.
+      if (cacheExpired && canRetryNow) {
         void startFetch(ctx.bus)
       }
-      const reason = lastError ?? (cacheExpired ? 'Refreshing stale quota cache' : null)
-      return resolveFromCache(ctx, cache, stale, reason)
+      const stale = lastError !== null
+      return resolveFromCache(ctx, cache, stale, lastError)
     },
 
     dispose(): void {

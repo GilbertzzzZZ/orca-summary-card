@@ -306,6 +306,15 @@ describe('collectSideChats', () => {
     assert.equal(result.items[0]?.id, 't-only')
     assert.equal(result.items[0]?.state, 'waiting')
     assert.ok(result.scopeNote)
+
+    // Unidentifiable entry must also be skipped when scope.sessionId IS non-null.
+    const threadMode = await collectSideChats(
+      adapter,
+      makeScope({ sessionId: 'sess-active' })
+    )
+    assert.ok(threadMode)
+    assert.equal(threadMode.totalCount, 1)
+    assert.equal(threadMode.items[0]?.id, 't-only')
   })
 
   it('caps stored items to 20 and marks truncated when hitting the 50-item host cap', async () => {
@@ -390,6 +399,18 @@ describe('createTasksAndThreadsCollector', () => {
     assert.equal(result.data.sideChats?.items.length, 1)
     assert.equal(result.data.sideChats?.items[0]?.state, 'waiting')
     assert.equal(result.data.subErrors?.currentTask, 'sqlite schema mismatch')
+
+    // When all subsections fail with no data, return status: 'error' so FaultIsolator trips circuit breaker.
+    const allFailCollector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        async listAgents() {
+          throw new Error('host unavailable')
+        }
+      }
+    })
+    const failRes = await allFailCollector.collect(makeContext(makeScope()))
+    assert.equal(failRes.status, 'error')
+    assert.equal(failRes.data, null)
   })
 
   it('merges future currentTask and threadTree slots cleanly without errors', async () => {

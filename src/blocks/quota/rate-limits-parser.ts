@@ -540,24 +540,32 @@ export function parseAccountListRateLimits(
   fetchedAt: number = Date.now()
 ): ParsedQuotaCache {
   const providers: Record<string, QuotaProviderQuota> = {}
-  if (!isRecord(raw) || raw.ok === false) {
-    return {
-      providers,
-      tightestSummary: computeTightestSummary(providers, fetchedAt)
-    }
+  if (!isRecord(raw)) {
+    throw new Error('Invalid quota payload: expected JSON object')
+  }
+  if (raw.ok === false) {
+    const errRec = isRecord(raw.error) ? raw.error : null
+    const errMsg =
+      (errRec && readNonEmptyString(errRec.message)) ||
+      readNonEmptyString(raw.error) ||
+      'orca account list returned ok: false'
+    throw new Error(errMsg)
   }
 
   const result = isRecord(raw.result) ? raw.result : raw
   const rateLimits = isRecord(result.rateLimits) ? result.rateLimits : null
   if (!rateLimits) {
-    return {
-      providers,
-      tightestSummary: computeTightestSummary(providers, fetchedAt)
-    }
+    throw new Error('Invalid quota payload: missing rateLimits object')
   }
 
+  const canonicalSet = new Set<string>(CANONICAL_PROVIDER_KEYS)
   for (const [rawKey, entry] of Object.entries(rateLimits)) {
     if (!isRecord(entry)) {
+      continue
+    }
+    // Ignore non-provider metadata objects (e.g. claudeTarget, codexTarget, antigravityTarget).
+    const hasProviderField = typeof entry.provider === 'string' && entry.provider.trim().length > 0
+    if (!hasProviderField && !canonicalSet.has(rawKey)) {
       continue
     }
     const parsed = parseProviderEntry(result, rawKey, entry)

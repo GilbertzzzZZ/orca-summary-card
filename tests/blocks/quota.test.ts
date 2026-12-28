@@ -632,6 +632,94 @@ describe('Block 5: Quota collector', () => {
     assert.equal(staleResult.data?.activeProvider?.providerKey, 'claude')
     assert.equal(bus.getQuotaSummary()?.stale, true)
 
+    // Non-manual scope switch inside failure backoff window must not hammer CLI.
+    const countBeforeBackoff = fetchCount
+    await collector.collect({
+      scope: makeScope({ agent: 'codex', generation: 4 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(fetchCount, countBeforeBackoff)
+
+    // Invalid { ok: false } envelope must fail and preserve stale cache instead of wiping providers.
+    const badEnvelopeCollector = createQuotaCollector({
+      now: () => clock,
+      cacheTtlMs: 100_000,
+      fetchAccountList: async () =>
+        fetchCount === countBeforeBackoff
+          ? ((fetchCount += 1), createSampleAccountListPayload(clock))
+          : { ok: false, error: 'daemon offline' }
+    })
+    const goodFirst = await badEnvelopeCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 1 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(goodFirst.status, 'ready')
+
+    // Healthy periodic expiry starts background refresh WITHOUT flashing status: 'degraded'.
+    let releaseBg!: (v: unknown) => void
+    let bgCalls = 0
+    const healthyRefreshCollector = createQuotaCollector({
+      now: () => clock,
+      cacheTtlMs: 100_000,
+      fetchAccountList: async () => {
+        bgCalls += 1
+        if (bgCalls === 1) {
+          return createSampleAccountListPayload(clock)
+        }
+        return new Promise((resolve) => {
+          releaseBg = resolve
+        })
+      }
+    })
+    await healthyRefreshCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 1 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    clock += 105_000
+    const duringBg = await healthyRefreshCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 2 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(duringBg.status, 'ready')
+    assert.equal(duringBg.data?.stale, false)
+    releaseBg(createSampleAccountListPayload(clock))
+    await Promise.resolve()
+
+    const afterBadEnvelope = await badEnvelopeCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 2 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: true
+    })
+    assert.equal(afterBadEnvelope.status, 'degraded')
+    assert.equal(afterBadEnvelope.data?.activeProvider?.providerKey, 'claude')
+
+    // Metadata keys like claudeTarget inside rateLimits must be ignored by parser.
+    const withMeta = parseAccountListRateLimits(
+      {
+        ok: true,
+        result: {
+          rateLimits: {
+            claude: { provider: 'claude', status: 'ok', session: { usedPercent: 10, windowMinutes: 300 } },
+            claudeTarget: { runtime: 'host', wslDistro: null },
+            codexTarget: { runtime: 'host', wslDistro: null }
+          }
+        }
+      },
+      clock
+    )
+    assert.deepEqual(Object.keys(withMeta.providers), ['claude'])
+
+    healthyRefreshCollector.dispose?.()
+    badEnvelopeCollector.dispose?.()
     collector.dispose?.()
   })
 })
