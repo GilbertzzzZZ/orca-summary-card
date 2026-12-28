@@ -1,0 +1,673 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, it } from 'node:test'
+import {
+  buildScopeKey,
+  PANEL_BLOCK_IDS,
+  type ActiveScope,
+  type BlockCollectContext,
+  type BlockCollector,
+  type BlockId,
+  type BlockSnapshot,
+  type SharedReadBus
+} from '../../src/core/block-contract.ts'
+import { ContextBus } from '../../src/core/context-bus.ts'
+import { FaultIsolator } from '../../src/core/fault-isolator.ts'
+import { createTasksAndThreadsCollector } from '../../src/blocks/tasks-and-threads/collector.ts'
+import { SessionDbReader } from '../../src/blocks/tasks-and-threads/session-db.ts'
+import { ForkReverseIndexCache } from '../../src/blocks/tasks-and-threads/thread-tree-collector.ts'
+import type {
+  AgentListEntry,
+  TasksAndThreadsData
+} from '../../src/blocks/tasks-and-threads/types.ts'
+import { createTasksAndThreadsView } from '../../src/blocks/tasks-and-threads/view.ts'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+class FakeElement {
+  readonly tagName: string
+  className = ''
+  children: FakeElement[] = []
+  private _textContent = ''
+  private attrs = new Map<string, string>()
+  private listeners = new Map<string, Array<() => void>>()
+
+  constructor(tagName: string) {
+    this.tagName = tagName.toUpperCase()
+  }
+
+  get firstChild(): FakeElement | null {
+    return this.children[0] ?? null
+  }
+
+  get textContent(): string {
+    if (this.children.length === 0) {
+      return this._textContent
+    }
+    return this._textContent + this.children.map((c) => c.textContent).join('')
+  }
+
+  set textContent(value: string) {
+    this.children = []
+    this._textContent = String(value)
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, String(value))
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null
+  }
+
+  appendChild(child: FakeElement): FakeElement {
+    this.children.push(child)
+    return child
+  }
+
+  removeChild(child: FakeElement): FakeElement {
+    const idx = this.children.indexOf(child)
+    if (idx !== -1) {
+      this.children.splice(idx, 1)
+    }
+    return child
+  }
+
+  addEventListener(type: string, listener: () => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(listener)
+    this.listeners.set(type, list)
+  }
+
+  click(): void {
+    for (const listener of this.listeners.get('click') ?? []) {
+      listener()
+    }
+  }
+
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const results: FakeElement[] = []
+    const walk = (node: FakeElement): void => {
+      if (predicate(node)) {
+        results.push(node)
+      }
+      for (const child of node.children) {
+        walk(child)
+      }
+    }
+    walk(this)
+    return results
+  }
+
+  findOne(predicate: (el: FakeElement) => boolean): FakeElement | null {
+    return this.findAll(predicate)[0] ?? null
+  }
+}
+
+function makeFakeDocument(): Document {
+  return {
+    createElement: (tag: string) => new FakeElement(tag) as unknown as HTMLElement
+  } as unknown as Document
+}
+
+function makeScope(overrides: Partial<ActiveScope> = {}): ActiveScope {
+  const hostId = overrides.hostId ?? 'local'
+  const workspaceId = overrides.workspaceId === undefined ? 'ws-1' : overrides.workspaceId
+  const sessionId = overrides.sessionId === undefined ? 'sess-cur' : overrides.sessionId
+  return {
+    runtimeId: 'rt-test',
+    workspaceId,
+    workspaceName: 'acme-app',
+    workspacePath: '/tmp/acme-app',
+    branch: 'main',
+    hostId,
+    hostLabel: 'local',
+    isRemote: false,
+    hostConfirmedLocal: true,
+    sessionId,
+    sessionTitle: 'Current chat',
+    agent: 'antigravity',
+    scopeKey: buildScopeKey({ hostId, workspaceId, sessionId }),
+    generation: 1,
+    ...overrides
+  }
+}
+
+function makeFakeBus(scope: ActiveScope): SharedReadBus {
+  return {
+    getScope: () => scope,
+    onScopeChange: () => () => {},
+    updateThreadIdentity: () => false,
+    getQuotaSummary: () => null,
+    setQuotaSummary: () => {},
+    onQuotaSummaryChange: () => () => {}
+  }
+}
+
+function makeCtx(scope: ActiveScope, manual = false): BlockCollectContext {
+  return {
+    scope,
+    signal: new AbortController().signal,
+    bus: makeFakeBus(scope),
+    manual
+  }
+}
+
+function createFullSessionDb(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE journal_chat_state (
+      session_id TEXT PRIMARY KEY,
+      workspace_id TEXT,
+      epoch TEXT,
+      last_sequence INTEGER,
+      context_boundary INTEGER
+    );
+    CREATE TABLE journal_items (
+      session_id TEXT NOT NULL,
+      epoch TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      sequence INTEGER NOT NULL,
+      sequence_index INTEGER NOT NULL,
+      hidden INTEGER NOT NULL DEFAULT 0,
+      root INTEGER NOT NULL DEFAULT 1,
+      kind TEXT,
+      producer_agent_id TEXT,
+      producer_parent_ref TEXT,
+      lifecycle_state TEXT,
+      payload_json TEXT NOT NULL
+    );
+    CREATE INDEX journal_items_status_tool
+      ON journal_items(session_id, epoch, sequence, sequence_index, ordinal)
+      WHERE hidden = 0 AND root = 1 AND kind IN ('tool-call', 'diff');
+    CREATE INDEX journal_items_root_position
+      ON journal_items(session_id, epoch, sequence, sequence_index, ordinal)
+      WHERE hidden = 0 AND root = 1;
+    CREATE TABLE agent_session_records (
+      session_id TEXT PRIMARY KEY,
+      record_json TEXT NOT NULL
+    );
+    CREATE TABLE journal_item_subagent_names (
+      session_id TEXT NOT NULL,
+      epoch TEXT NOT NULL,
+      subagent_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL,
+      sequence_index INTEGER NOT NULL,
+      ordinal INTEGER NOT NULL,
+      hidden INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX journal_item_subagent_names_visible
+      ON journal_item_subagent_names(session_id, epoch, subagent_id, sequence, sequence_index, ordinal)
+      WHERE hidden = 0;
+  `)
+  return db
+}
+
+describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault injection', () => {
+  it('shares one SessionDbReader cycle, filters lineage from Side chats for strict siblings, overlays live states, and skips DB on remote workspaces', async () => {
+    const dir = makeTempDir('tt-integrated-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createFullSessionDb(dbPath)
+    try {
+      writer
+        .prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+        .run('sess-cur', 'ws-1', 'epoch-uuid-1', 10, 0)
+      writer
+        .prepare(
+          'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, sequence, sequence_index, hidden, root, kind, payload_json) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)'
+        )
+        .run(
+          'sess-cur',
+          'epoch-uuid-1',
+          'item-1',
+          1,
+          2,
+          0,
+          'tool-call',
+          JSON.stringify({
+            body: {
+              kind: 'tool-call',
+              name: 'update_steps',
+              state: 'completed',
+              input: {
+                steps: [
+                  { title: 'Build session DB adapter', status: 'done' },
+                  { title: 'Wire Thread Tree & Side chats', status: 'in_progress' }
+                ]
+              }
+            }
+          })
+        )
+      writer
+        .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+        .run('sess-root', JSON.stringify({ sessionId: 'sess-root', conversationName: 'Root Leader' }))
+      writer
+        .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+        .run(
+          'sess-cur',
+          JSON.stringify({
+            sessionId: 'sess-cur',
+            conversationName: 'Current Worker',
+            forkedFrom: { sessionId: 'sess-root', plainName: 'Root Leader' }
+          })
+        )
+      writer
+        .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+        .run(
+          'sess-child',
+          JSON.stringify({
+            sessionId: 'sess-child',
+            conversationName: 'Child Subworker',
+            forkedFrom: { sessionId: 'sess-cur', plainName: 'Current Worker' }
+          })
+        )
+
+      const agents: AgentListEntry[] = [
+        { terminalId: 't-root', title: 'Root Leader', agent: 'antigravity', state: 'waiting', stateStartedAt: 100, sessionId: 'sess-root' },
+        { terminalId: 't-cur', title: 'Current Worker', agent: 'antigravity', state: 'working', stateStartedAt: 200, sessionId: 'sess-cur' },
+        { terminalId: 't-child', title: 'Child Subworker', agent: 'antigravity', state: 'working', stateStartedAt: 300, sessionId: 'sess-child' },
+        { terminalId: 't-sib', title: 'Sibling Docs Chat', agent: 'codex', state: 'done', stateStartedAt: 400, sessionId: 'sess-sibling' }
+      ]
+
+      let fingerprintChecks = 0
+      const sessionDbReader = new SessionDbReader({
+        dbPath,
+        fingerprintFn: () => {
+          fingerprintChecks += 1
+          return 'stable-fp'
+        }
+      })
+      const forkIndexCache = new ForkReverseIndexCache()
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: { listAgents: async () => agents },
+        sessionDbReader,
+        forkIndexCache
+      })
+
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-cur' })))
+      assert.equal(res.status, 'ready')
+      // Only 1 fingerprint check for BOTH Current Task & Thread Tree in one shared cycle!
+      assert.equal(fingerprintChecks, 1)
+      assert.equal(res.data?.currentTask?.completed, 1)
+      assert.equal(res.data?.currentTask?.total, 2)
+      assert.equal(res.data?.currentTask?.currentStepTitle, 'Wire Thread Tree & Side chats')
+
+      // Thread tree has root ancestor + child session with overlaid live state ('working').
+      assert.equal(res.data?.threadTree?.depth, 2)
+      assert.equal(res.data?.threadTree?.ancestors[0]?.sessionId, 'sess-root')
+      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'sess-child')
+      assert.equal(res.data?.threadTree?.current.children[0]?.state, 'working')
+
+      // Strict sibling filtering: Side chats contains ONLY 'sess-sibling' (excludes root, current, and child!).
+      assert.deepEqual(
+        res.data?.sideChats?.items.map((item) => item.sessionId),
+        ['sess-sibling']
+      )
+
+      // Remote workspace skips local DB completely (no extra fingerprint check) and still shows Side chats.
+      fingerprintChecks = 0
+      const remoteRes = await collector.collect(
+        makeCtx(makeScope({ isRemote: true, hostConfirmedLocal: false, sessionId: 'sess-cur' }))
+      )
+      assert.equal(fingerprintChecks, 0)
+      assert.equal(remoteRes.status, 'ready')
+      assert.equal(remoteRes.data?.currentTask, null)
+      assert.equal(remoteRes.data?.threadTree, null)
+      assert.ok((remoteRes.data?.sideChats?.items.length ?? 0) >= 1)
+
+      collector.dispose?.()
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('isolates failures independently across currentTask, sideChats, and threadTree', async () => {
+    const collector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        listAgents: async () => [
+          { terminalId: 't-1', title: 'Sibling Chat', agent: 'codex', state: 'working', stateStartedAt: 100, sessionId: 'sess-sib' }
+        ]
+      },
+      collectCurrentTask: async () => {
+        throw new Error('current task failed')
+      },
+      collectThreadTree: async () => ({
+        depth: 2,
+        ancestors: [{ sessionId: 'root', title: 'Root' }],
+        current: {
+          sessionId: 'sess-cur',
+          title: 'Current',
+          state: 'working',
+          isCurrent: true,
+          kind: 'session',
+          children: []
+        }
+      })
+    })
+
+    const res = await collector.collect(makeCtx(makeScope()))
+    assert.equal(res.status, 'degraded')
+    assert.equal(res.degradedReason, 'Current Task unavailable')
+    assert.equal(res.data?.currentTask, null)
+    assert.equal(res.data?.sideChats?.items.length, 1)
+    assert.equal(res.data?.threadTree?.depth, 2)
+  })
+
+  it('renders divider only when both groups exist, expands Current Task, folds L5 ancestors per Plan A, and preserves PanelShell banners', () => {
+    const doc = makeFakeDocument()
+    const view = createTasksAndThreadsView(doc)
+    const container = new FakeElement('div')
+
+    const shellBanner = new FakeElement('div')
+    shellBanner.className = 'sc-block-degraded'
+    shellBanner.textContent = 'Partial warning'
+    container.appendChild(shellBanner)
+
+    const l5Data: TasksAndThreadsData = {
+      currentTask: {
+        completed: 1,
+        total: 3,
+        currentStepTitle: 'Verify fault isolation',
+        steps: [
+          { title: 'Step 1', status: 'done' },
+          { title: 'Verify fault isolation', status: 'in_progress' },
+          { title: 'Failed check', status: 'failed' }
+        ]
+      },
+      sideChats: {
+        items: [
+          {
+            id: 'sib-1',
+            title: 'docs-sync',
+            agent: 'codex',
+            state: 'done',
+            stateStartedAt: 10,
+            sessionId: 'sib-1',
+            terminalId: 't1'
+          }
+        ],
+        totalCount: 1,
+        truncated: false
+      },
+      threadTree: {
+        depth: 5,
+        ancestors: [
+          { sessionId: 'l1', title: 'L1 Root' },
+          { sessionId: 'l2', title: 'L2 Mid A' },
+          { sessionId: 'l3', title: 'L3 Mid B' },
+          { sessionId: 'l4', title: 'L4 Parent' }
+        ],
+        current: {
+          sessionId: 'l5',
+          title: 'L5 Current',
+          state: 'working',
+          isCurrent: true,
+          kind: 'session',
+          children: [
+            {
+              sessionId: 'sub-1',
+              title: 'research-agent',
+              state: 'waiting',
+              kind: 'subagent',
+              children: []
+            }
+          ]
+        }
+      }
+    }
+
+    const snap: BlockSnapshot<TasksAndThreadsData> = {
+      blockId: 'tasks-and-threads',
+      status: 'degraded',
+      scopeKey: 'local::ws-1::l5',
+      generation: 1,
+      version: 1,
+      updatedAt: Date.now(),
+      data: l5Data,
+      degradedReason: 'Partial warning'
+    }
+
+    const helpers = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    }
+
+    view.render(container as unknown as HTMLElement, snap, helpers)
+
+    // PanelShell banner preserved and divider rendered between upper & lower groups.
+    assert.ok(container.findOne((el) => el.className.includes('sc-block-degraded')))
+    assert.ok(container.findOne((el) => el.className === 'sc-divider'))
+
+    // Plan A folding on L5: shows L1 Root, folded toggle "... (2 ancestors, click to expand)", and L4 Parent.
+    const foldBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-ancestors')
+    assert.ok(foldBtn)
+    assert.equal(foldBtn.textContent, '... (2 ancestors, click to expand)')
+    assert.equal(container.findAll((el) => el.className === 'sc-tree-ancestor-row').length, 2)
+
+    // Clicking expand unfolds all 4 ancestors.
+    foldBtn.click()
+    assert.equal(container.findAll((el) => el.className === 'sc-tree-ancestor-row').length, 4)
+
+    // Clicking Current Task header expands all 3 steps including failed marker [!].
+    const taskToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
+    assert.ok(taskToggle)
+    taskToggle.click()
+    const steps = container.findAll(
+      (el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')
+    )
+    assert.equal(steps.length, 3)
+    assert.ok(steps[2]?.textContent.includes('[!]'))
+
+    // When only lower group (Thread Tree) exists, divider is omitted.
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        ...snap,
+        version: 2,
+        data: { currentTask: null, sideChats: null, threadTree: l5Data.threadTree }
+      },
+      helpers
+    )
+    assert.equal(container.findOne((el) => el.className === 'sc-divider'), null)
+    // Re-render replaced only our own root and still preserved PanelShell banner.
+    assert.equal(container.findAll((el) => el.getAttribute('data-tasks-and-threads-root') === 'true').length, 1)
+    assert.ok(container.findOne((el) => el.className.includes('sc-block-degraded')))
+  })
+
+  it('7-block fault-injection: throwing, timing-out, or oversized block never degrades sibling blocks', async () => {
+    const bus = new ContextBus('rt-7block')
+    const isolator = new FaultIsolator(bus)
+    const allSevenIds: readonly BlockId[] = [...PANEL_BLOCK_IDS, 'status-bar']
+    assert.equal(allSevenIds.length, 7)
+
+    // Fault inject 3 different failure modes across 3 blocks while keeping 4 blocks healthy.
+    for (const id of allSevenIds) {
+      const collector: BlockCollector = {
+        id,
+        timeoutMs: id === 'machine' ? 30 : 1_000,
+        async collect() {
+          if (id === 'issues-and-prs') {
+            throw new Error('injected throw')
+          }
+          if (id === 'machine') {
+            await new Promise((resolve) => setTimeout(resolve, 150))
+            return { status: 'ready', data: { late: true } }
+          }
+          if (id === 'workspace-repos') {
+            return { status: 'ready', data: { giant: 'x'.repeat(40_000) } }
+          }
+          return { status: 'ready', data: { ok: id } }
+        }
+      }
+      isolator.register(collector)
+    }
+
+    await Promise.all(allSevenIds.map((id) => isolator.collect(id)))
+
+    assert.equal(isolator.getSnapshot('issues-and-prs')?.status, 'error')
+    assert.equal(isolator.getSnapshot('machine')?.status, 'error')
+    assert.equal(isolator.getSnapshot('workspace-repos')?.status, 'degraded')
+    assert.equal(isolator.getSnapshot('workspace-repos')?.truncated, true)
+
+    // All 4 remaining blocks remain completely healthy and unaffected.
+    for (const healthyId of ['context', 'tasks-and-threads', 'quota', 'status-bar'] as const) {
+      const snap = isolator.getSnapshot(healthyId)
+      assert.equal(snap?.status, 'ready', `Expected ${healthyId} to remain ready`)
+      assert.deepEqual(snap?.data, { ok: healthyId })
+    }
+
+    isolator.dispose()
+    bus.dispose()
+  })
+
+  it('excludes deep/out-of-window descendants from Side chats via PK walk, isolates oversized Thread Tree before IPC, and avoids All done on truncated tasks', async () => {
+    const dir = makeTempDir('tt-pk-lineage-ipc-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createFullSessionDb(dbPath)
+    try {
+      // Create a 16-level deep descendant chain under sess-cur AND push sess-old-child out of ForkReverseIndexCache(maxForkRows=2).
+      writer
+        .prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+        .run('sess-cur', 'ws-1', 'epoch-deep', 5, 0)
+      writer
+        .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+        .run('sess-cur', JSON.stringify({ conversationName: 'Root Current' }))
+      writer
+        .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+        .run(
+          'sess-old-child',
+          JSON.stringify({
+            conversationName: 'Old Forked Child',
+            forkedFrom: { sessionId: 'sess-cur' }
+          })
+        )
+      let prev = 'sess-cur'
+      for (let d = 1; d <= 15; d += 1) {
+        const sid = `sess-depth-${d}`
+        writer
+          .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+          .run(sid, JSON.stringify({ conversationName: `Depth ${d}`, forkedFrom: { sessionId: prev } }))
+        prev = sid
+      }
+
+      const reader = new SessionDbReader({ dbPath })
+      // Fork index capped at 2 rows so sess-old-child is NOT in the display tree!
+      const tinyForkCache = new ForkReverseIndexCache({ maxForkRows: 2 })
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: 't-old', title: 'Old Forked Child', agent: 'codex', state: 'working', stateStartedAt: 10, sessionId: 'sess-old-child' },
+            { terminalId: 't-deep', title: 'Depth 15', agent: 'codex', state: 'working', stateStartedAt: 20, sessionId: 'sess-depth-15' },
+            { terminalId: 't-sib', title: 'True Sibling', agent: 'codex', state: 'done', stateStartedAt: 30, sessionId: 'sess-true-sibling' }
+          ]
+        },
+        sessionDbReader: reader,
+        forkIndexCache: tinyForkCache
+      })
+
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-cur' })))
+      assert.equal(res.status, 'ready')
+      // Even though sess-old-child fell outside maxForkRows=2 and sess-depth-15 exceeded nesting depth 10,
+      // PK-walked lineage exclusion removes BOTH from Side chats!
+      assert.deepEqual(
+        res.data?.sideChats?.items.map((i) => i.sessionId),
+        ['sess-true-sibling']
+      )
+      collector.dispose?.()
+    } finally {
+      writer.close()
+    }
+
+    // Truncated Current Task with all visible steps done must display "Summary incomplete", NOT "All done".
+    const doc = makeFakeDocument()
+    const view = createTasksAndThreadsView(doc)
+    const container = new FakeElement('div')
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'tasks-and-threads',
+        status: 'ready',
+        scopeKey: 'local::ws-1::trunc',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          currentTask: {
+            completed: 1,
+            total: 1,
+            currentStepTitle: null,
+            steps: [{ title: 'Done step', status: 'done' }],
+            truncated: true,
+            incompleteReason: 'Task history exceeded read budget'
+          },
+          sideChats: null,
+          threadTree: null
+        }
+      },
+      {
+        openExternal: async () => ({ opened: true }),
+        requestRefresh: async () => {},
+        getStorage: async () => null,
+        setStorage: async () => {}
+      }
+    )
+    assert.equal(
+      container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
+      'Summary incomplete'
+    )
+
+    // Pre-IPC selective eviction: oversized Current Task is dropped while small healthy Thread Tree survives!
+    const selectiveCollector = createTasksAndThreadsCollector({
+      sideChatsHost: { listAgents: async () => [] },
+      collectCurrentTask: async () => ({
+        completed: 0,
+        total: 30,
+        currentStepTitle: 'Huge task',
+        steps: Array.from({ length: 30 }, (_, idx) => ({
+          title: `Step ${idx}: ${'Z'.repeat(1_200)}`,
+          status: 'pending' as const
+        }))
+      }),
+      collectThreadTree: async () => ({
+        depth: 2,
+        ancestors: [{ sessionId: 'root', title: 'Root' }],
+        current: {
+          sessionId: 'cur',
+          title: 'Small Healthy Tree',
+          state: 'working',
+          isCurrent: true,
+          kind: 'session',
+          children: []
+        }
+      })
+    })
+    const selectiveRes = await selectiveCollector.collect(makeCtx(makeScope()))
+    assert.equal(selectiveRes.status, 'degraded')
+    assert.equal(selectiveRes.data?.currentTask, null)
+    assert.equal(selectiveRes.data?.threadTree?.current.title, 'Small Healthy Tree')
+  })
+})

@@ -80,20 +80,29 @@ function compareSideChatItems(a: SideChatItem, b: SideChatItem): number {
   return a.title.localeCompare(b.title)
 }
 
+export interface CollectSideChatsOptions {
+  readonly excludeSessionIds?: ReadonlySet<string>
+  readonly rawAgents?: readonly AgentListEntry[]
+}
+
 /**
  * Collects other identifiable chats in the active workspace via `agents.list`.
+ * When `excludeSessionIds` is provided (from Batch 5 Thread Tree lineage),
+ * strictly excludes ancestor/current/descendant sessions so only sibling chats remain.
  * Returns `null` when no workspace is active or no other chats remain after filtering.
  */
 export async function collectSideChats(
   adapter: SideChatsHostAdapter,
-  scope: ActiveScope
+  scope: ActiveScope,
+  options: CollectSideChatsOptions = {}
 ): Promise<SideChatsData | null> {
   if (!scope.workspaceId) {
     return null
   }
 
-  const rawAgents = await adapter.listAgents(scope.workspaceId)
+  const rawAgents = options.rawAgents ?? (await adapter.listAgents(scope.workspaceId))
   const activeSessionId = nonEmptyTrimmed(scope.sessionId)
+  const excludeSessionIds = options.excludeSessionIds
 
   const filtered: SideChatItem[] = []
   for (let i = 0; i < rawAgents.length; i += 1) {
@@ -108,6 +117,13 @@ export async function collectSideChats(
 
     const entrySessionId = nonEmptyTrimmed(entry.sessionId)
     if (activeSessionId !== null && entrySessionId === activeSessionId) {
+      continue
+    }
+    if (
+      entrySessionId !== null &&
+      excludeSessionIds !== undefined &&
+      excludeSessionIds.has(entrySessionId)
+    ) {
       continue
     }
 

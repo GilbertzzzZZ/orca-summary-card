@@ -37,7 +37,7 @@ export interface SideChatsData {
 
 export interface CurrentTaskStep {
   readonly title: string
-  readonly status: 'done' | 'in_progress' | 'pending' | 'skipped'
+  readonly status: 'done' | 'in_progress' | 'pending' | 'skipped' | 'failed'
 }
 
 export interface CurrentTaskData {
@@ -46,6 +46,7 @@ export interface CurrentTaskData {
   readonly currentStepTitle: string | null
   readonly steps: readonly CurrentTaskStep[]
   readonly truncated?: boolean
+  readonly incompleteReason?: string
 }
 
 export interface ThreadTreeNode {
@@ -62,6 +63,7 @@ export interface ThreadTreeData {
   readonly ancestors: readonly { readonly sessionId: string; readonly title: string }[]
   readonly current: ThreadTreeNode
   readonly truncated?: boolean
+  readonly incompleteReason?: string
 }
 
 export type TasksAndThreadsSubSection = 'currentTask' | 'sideChats' | 'threadTree'

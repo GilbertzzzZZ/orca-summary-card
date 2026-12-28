@@ -1,0 +1,334 @@
+/**
+ * Shared read-only adapter for Orca's local `agent-session-domain.db`.
+ * Both `current-task-collector.ts` and `thread-tree-collector.ts` share a single
+ * `.db` + `-wal` dual-fingerprint check, schema probe, and read-only SQLite open/close
+ * cycle via `src/core/sqlite-readonly.ts`.
+ *
+ * Guarantees:
+ * - Strictly `readOnly: true` with `timeout: 250` ms; never creates write locks or WAL files.
+ * - Captures `.db` + `-wal` fingerprint BEFORE opening the database.
+ * - Soft-degrades (`ok: false, unavailable: true`) when `node:sqlite`, the DB file,
+ *   or expected tables/columns are missing.
+ */
+
+import { existsSync as defaultExistsSync } from 'node:fs'
+import {
+  computeSqliteFingerprint,
+  DEFAULT_BUSY_TIMEOUT_MS,
+  queryBoundedRows,
+  resolveOrcaUserDataDir,
+  resolveSessionDomainDb,
+  withReadOnlyDatabase,
+  type SqliteDatabaseLike,
+  type SqliteDriverLoader
+} from '../../core/sqlite-readonly.ts'
+
+export const SESSION_DB_POLL_INTERVAL_MS = 2_500
+export const SESSION_DB_FORCE_RECHECK_MS = 30_000
+
+export interface SessionDbSchema {
+  readonly hasChatState: boolean
+  readonly hasJournalItems: boolean
+  readonly hasSessionRecords: boolean
+  readonly hasSubagentNames: boolean
+  readonly hasProducerParent: boolean
+}
+
+export type SessionEpoch = string | number
+
+export interface JournalChatStateRow {
+  readonly sessionId: string
+  readonly workspaceId: string | null
+  readonly epoch: SessionEpoch | null
+  readonly lastSequence: number
+  readonly contextBoundary: number
+}
+
+export interface SessionDbContext {
+  readonly db: SqliteDatabaseLike
+  readonly dbPath: string
+  readonly fingerprint: string
+  readonly schema: SessionDbSchema
+  readonly chatState: JournalChatStateRow | null
+}
+
+export type SessionDbOpenResult<T> =
+  | { readonly ok: true; readonly value: T; readonly fingerprint: string; readonly fromCache: boolean }
+  | { readonly ok: false; readonly reason: string; readonly unavailable: boolean }
+
+export interface SessionDbReaderOptions {
+  readonly dbPath?: string
+  readonly userDataDir?: string
+  readonly timeoutMs?: number
+  readonly forceRecheckMs?: number
+  readonly loader?: SqliteDriverLoader
+  readonly existsSync?: (targetPath: string) => boolean
+  readonly fingerprintFn?: (dbPath: string) => string
+  readonly now?: () => number
+}
+
+const REQUIRED_CHAT_STATE_COLS = ['session_id', 'epoch', 'context_boundary'] as const
+const REQUIRED_JOURNAL_ITEMS_COLS = [
+  'session_id',
+  'epoch',
+  'item_id',
+  'sequence',
+  'sequence_index',
+  'ordinal',
+  'hidden',
+  'root',
+  'kind',
+  'payload_json'
+] as const
+const REQUIRED_SESSION_RECORDS_COLS = ['session_id', 'record_json'] as const
+const REQUIRED_SUBAGENT_NAMES_COLS = [
+  'session_id',
+  'epoch',
+  'subagent_id',
+  'item_id',
+  'sequence',
+  'sequence_index',
+  'ordinal',
+  'hidden'
+] as const
+const REQUIRED_PRODUCER_COLS = ['producer_agent_id', 'producer_parent_ref', 'lifecycle_state'] as const
+
+function readTableColumns(db: SqliteDatabaseLike, tableName: string): Set<string> {
+  const cols = new Set<string>()
+  try {
+    const res = queryBoundedRows<{ name?: unknown }>(
+      db,
+      `PRAGMA table_info(${tableName})`,
+      [],
+      { maxRows: 200, maxPayloadBytes: 64 * 1024 }
+    )
+    for (const row of res.rows) {
+      if (typeof row.name === 'string' && row.name.length > 0) {
+        cols.add(row.name)
+      }
+    }
+  } catch {
+    return cols
+  }
+  return cols
+}
+
+function hasAllColumns(actual: ReadonlySet<string>, required: readonly string[]): boolean {
+  return required.every((col) => actual.has(col))
+}
+
+/**
+ * Probes table and column availability in `agent-session-domain.db` so schema
+ * changes in future Orca versions degrade cleanly instead of throwing SQL errors.
+ */
+export function probeSessionDbSchema(db: SqliteDatabaseLike): SessionDbSchema {
+  const chatStateCols = readTableColumns(db, 'journal_chat_state')
+  const journalItemsCols = readTableColumns(db, 'journal_items')
+  const sessionRecordsCols = readTableColumns(db, 'agent_session_records')
+  const subagentNamesCols = readTableColumns(db, 'journal_item_subagent_names')
+
+  const hasJournalItems = hasAllColumns(journalItemsCols, REQUIRED_JOURNAL_ITEMS_COLS)
+  return {
+    hasChatState: hasAllColumns(chatStateCols, REQUIRED_CHAT_STATE_COLS),
+    hasJournalItems,
+    hasSessionRecords: hasAllColumns(sessionRecordsCols, REQUIRED_SESSION_RECORDS_COLS),
+    hasSubagentNames: hasAllColumns(subagentNamesCols, REQUIRED_SUBAGENT_NAMES_COLS),
+    hasProducerParent: hasJournalItems && hasAllColumns(journalItemsCols, REQUIRED_PRODUCER_COLS)
+  }
+}
+
+function toEpochOrNull(value: unknown): SessionEpoch | null {
+  if (typeof value === 'string') {
+    return value.length > 0 ? value : null
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value
+  }
+  if (typeof value === 'bigint') {
+    return Number(value)
+  }
+  return null
+}
+
+function toFiniteNumberOrNull(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value
+  }
+  if (typeof value === 'bigint') {
+    return Number(value)
+  }
+  return null
+}
+
+/**
+ * Primary-key lookup on `journal_chat_state` for the active session's current `epoch`
+ * and `/clear` boundary (`context_boundary`).
+ */
+export function readJournalChatState(
+  db: SqliteDatabaseLike,
+  sessionId: string
+): JournalChatStateRow | null {
+  if (!sessionId) {
+    return null
+  }
+  try {
+    const result = queryBoundedRows<{
+      session_id?: unknown
+      workspace_id?: unknown
+      epoch?: unknown
+      last_sequence?: unknown
+      context_boundary?: unknown
+    }>(
+      db,
+      'SELECT session_id, workspace_id, epoch, last_sequence, context_boundary FROM journal_chat_state WHERE session_id = ?',
+      [sessionId],
+      { maxRows: 1, maxPayloadBytes: 16 * 1024 }
+    )
+    const row = result.rows[0]
+    if (!row || typeof row.session_id !== 'string') {
+      return null
+    }
+    return {
+      sessionId: row.session_id,
+      workspaceId: typeof row.workspace_id === 'string' ? row.workspace_id : null,
+      epoch: toEpochOrNull(row.epoch),
+      lastSequence: toFiniteNumberOrNull(row.last_sequence) ?? 0,
+      contextBoundary: toFiniteNumberOrNull(row.context_boundary) ?? 0
+    }
+  } catch {
+    return null
+  }
+}
+
+interface CycleCacheEntry {
+  readonly dbPath: string
+  readonly sessionId: string
+  readonly fingerprint: string
+  readonly checkedAt: number
+  readonly value: unknown
+}
+
+/**
+ * Shared fingerprint-cached reader for `agent-session-domain.db`.
+ * Both `Current Task` and `Thread Tree` share one cycle read per active session,
+ * avoiding duplicate DB opens and redundant WAL checks.
+ */
+export class SessionDbReader {
+  private readonly explicitDbPath?: string
+  private readonly userDataDir?: string
+  private readonly timeoutMs: number
+  private readonly forceRecheckMs: number
+  private readonly loader?: SqliteDriverLoader
+  private readonly existsSyncFn: (targetPath: string) => boolean
+  private readonly fingerprintFn: (dbPath: string) => string
+  private readonly nowFn: () => number
+  private cachedCycle: CycleCacheEntry | null = null
+
+  constructor(options: SessionDbReaderOptions = {}) {
+    this.explicitDbPath = options.dbPath
+    this.userDataDir = options.userDataDir
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS
+    this.forceRecheckMs = options.forceRecheckMs ?? SESSION_DB_FORCE_RECHECK_MS
+    this.loader = options.loader
+    this.existsSyncFn = options.existsSync ?? defaultExistsSync
+    this.fingerprintFn = options.fingerprintFn ?? computeSqliteFingerprint
+    this.nowFn = options.now ?? Date.now
+  }
+
+  resolveDbPath(): string {
+    if (this.explicitDbPath) {
+      return this.explicitDbPath
+    }
+    const baseDir = this.userDataDir ?? resolveOrcaUserDataDir()
+    return resolveSessionDomainDb(baseDir)
+  }
+
+  invalidate(): void {
+    this.cachedCycle = null
+  }
+
+  /**
+   * Executes a single read-only DB open for `sessionId` with `.db` + `-wal` dual-fingerprint
+   * caching. When `cacheKey` matches the previous read and the dual fingerprint is unchanged
+   * within `forceRecheckMs`, returns the cached value in 0 ms without reopening SQLite.
+   */
+  async readSessionCycle<T>(
+    sessionId: string,
+    reader: (ctx: SessionDbContext) => T,
+    options: { readonly force?: boolean; readonly cacheTag?: string } = {}
+  ): Promise<SessionDbOpenResult<T>> {
+    const dbPath = this.resolveDbPath()
+    if (!this.existsSyncFn(dbPath)) {
+      this.cachedCycle = null
+      return {
+        ok: false,
+        reason: 'Orca session database not found',
+        unavailable: true
+      }
+    }
+
+    // Capture combined `.db` + `-wal` fingerprint BEFORE opening the read-only DB so
+    // concurrent WAL commits during read cannot poison the cache under an old stamp.
+    const preFingerprint = this.fingerprintFn(dbPath)
+    const now = this.nowFn()
+    const effectiveSessionKey = options.cacheTag ? `${sessionId}::${options.cacheTag}` : sessionId
+
+    if (
+      !options.force &&
+      this.cachedCycle !== null &&
+      this.cachedCycle.dbPath === dbPath &&
+      this.cachedCycle.sessionId === effectiveSessionKey &&
+      this.cachedCycle.fingerprint === preFingerprint &&
+      now - this.cachedCycle.checkedAt < this.forceRecheckMs
+    ) {
+      return {
+        ok: true,
+        value: this.cachedCycle.value as T,
+        fingerprint: preFingerprint,
+        fromCache: true
+      }
+    }
+
+    const dbResult = await withReadOnlyDatabase(
+      dbPath,
+      (db) => {
+        const schema = probeSessionDbSchema(db)
+        const chatState = schema.hasChatState ? readJournalChatState(db, sessionId) : null
+        return reader({
+          db,
+          dbPath,
+          fingerprint: preFingerprint,
+          schema,
+          chatState
+        })
+      },
+      {
+        timeoutMs: this.timeoutMs,
+        loader: this.loader
+      }
+    )
+
+    if (!dbResult.ok) {
+      return {
+        ok: false,
+        reason: dbResult.reason,
+        unavailable: dbResult.unavailable === true
+      }
+    }
+
+    this.cachedCycle = {
+      dbPath,
+      sessionId: effectiveSessionKey,
+      fingerprint: preFingerprint,
+      checkedAt: this.nowFn(),
+      value: dbResult.value
+    }
+
+    return {
+      ok: true,
+      value: dbResult.value,
+      fingerprint: preFingerprint,
+      fromCache: false
+    }
+  }
+}

@@ -1,0 +1,701 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { performance } from 'node:perf_hooks'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, describe, it } from 'node:test'
+import { SessionDbReader } from '../../src/blocks/tasks-and-threads/session-db.ts'
+import {
+  collectLineageSessionIds,
+  collectThreadTree,
+  extractThreadTreeFromSessionDb,
+  ForkReverseIndexCache,
+  MAX_LINEAGE_DEPTH
+} from '../../src/blocks/tasks-and-threads/thread-tree-collector.ts'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+function createSyntheticSessionDb(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE journal_chat_state (
+      session_id TEXT PRIMARY KEY,
+      workspace_id TEXT,
+      epoch TEXT,
+      last_sequence INTEGER,
+      context_boundary INTEGER
+    );
+    CREATE TABLE journal_items (
+      session_id TEXT NOT NULL,
+      epoch TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      sequence INTEGER NOT NULL,
+      sequence_index INTEGER NOT NULL,
+      hidden INTEGER NOT NULL DEFAULT 0,
+      root INTEGER NOT NULL DEFAULT 1,
+      kind TEXT,
+      producer_agent_id TEXT,
+      producer_parent_ref TEXT,
+      lifecycle_state TEXT,
+      payload_json TEXT NOT NULL,
+      PRIMARY KEY (session_id, epoch, item_id)
+    );
+    CREATE INDEX journal_items_producer_parent
+      ON journal_items (session_id, epoch, producer_parent_ref)
+      WHERE hidden = 0 AND producer_parent_ref IS NOT NULL;
+    CREATE TABLE agent_session_records (
+      session_id TEXT PRIMARY KEY,
+      record_json TEXT NOT NULL
+    );
+    CREATE TABLE journal_item_subagent_names (
+      session_id TEXT NOT NULL,
+      epoch TEXT NOT NULL,
+      subagent_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL,
+      sequence_index INTEGER NOT NULL,
+      ordinal INTEGER NOT NULL,
+      hidden INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX journal_item_subagent_names_visible
+      ON journal_item_subagent_names (session_id, epoch, subagent_id, sequence, sequence_index, ordinal)
+      WHERE hidden = 0;
+  `)
+  return db
+}
+
+function insertSessionRecord(
+  db: DatabaseSync,
+  sessionId: string,
+  record: Record<string, unknown>
+): void {
+  db.prepare('INSERT INTO agent_session_records(session_id, record_json) VALUES (?, ?)').run(
+    sessionId,
+    JSON.stringify(record)
+  )
+}
+
+function insertChatState(
+  db: DatabaseSync,
+  sessionId: string,
+  epoch: string | number,
+  lastSequence = 10,
+  contextBoundary = 0
+): void {
+  db.prepare(
+    'INSERT INTO journal_chat_state(session_id, workspace_id, epoch, last_sequence, context_boundary) VALUES (?, ?, ?, ?, ?)'
+  ).run(sessionId, 'ws-demo', epoch, lastSequence, contextBoundary)
+}
+
+function insertJournalItem(
+  db: DatabaseSync,
+  params: {
+    sessionId: string
+    epoch: number
+    itemId: string
+    sequence: number
+    sequenceIndex?: number
+    ordinal?: number
+    hidden?: number
+    kind?: string
+    producerAgentId?: string | null
+    producerParentRef?: string | null
+    lifecycleState?: string | null
+    payload: Record<string, unknown>
+  }
+): void {
+  db.prepare(
+    `INSERT INTO journal_items (
+      session_id, epoch, item_id, ordinal, sequence, sequence_index,
+      hidden, root, kind, producer_agent_id, producer_parent_ref, lifecycle_state, payload_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
+  ).run(
+    params.sessionId,
+    params.epoch,
+    params.itemId,
+    params.ordinal ?? 0,
+    params.sequence,
+    params.sequenceIndex ?? 0,
+    params.hidden ?? 0,
+    params.kind ?? 'message',
+    params.producerAgentId ?? null,
+    params.producerParentRef ?? null,
+    params.lifecycleState ?? null,
+    JSON.stringify(params.payload)
+  )
+}
+
+function insertSubagentName(
+  db: DatabaseSync,
+  params: {
+    sessionId: string
+    epoch: number
+    subagentId: string
+    itemId: string
+    sequence: number
+    sequenceIndex?: number
+    ordinal?: number
+    hidden?: number
+  }
+): void {
+  db.prepare(
+    `INSERT INTO journal_item_subagent_names (
+      session_id, epoch, subagent_id, item_id, sequence, sequence_index, ordinal, hidden
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    params.sessionId,
+    params.epoch,
+    params.subagentId,
+    params.itemId,
+    params.sequence,
+    params.sequenceIndex ?? 0,
+    params.ordinal ?? 0,
+    params.hidden ?? 0
+  )
+}
+
+describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
+  it('walks record.forkedFrom.sessionId accurately across L1, L2, L3, and L5 and falls back to plainName when parent is missing', async () => {
+    const dir = makeTempDir('thread-tree-depth-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    try {
+      insertSessionRecord(writer, 'sess-isolated', { conversationName: 'Isolated Root' })
+      insertSessionRecord(writer, 'sess-l1', { conversationName: 'Root Leader' })
+      insertSessionRecord(writer, 'sess-l2', {
+        conversationName: 'Worker L2',
+        forkedFrom: { sessionId: 'sess-l1', plainName: 'Root Leader' }
+      })
+      insertSessionRecord(writer, 'sess-l3', {
+        conversationName: 'Worker L3',
+        forkedFrom: { sessionId: 'sess-l2', plainName: 'Worker L2' }
+      })
+      insertSessionRecord(writer, 'sess-l4', {
+        title: 'Worker L4',
+        forkedFrom: { sessionId: 'sess-l3' }
+      })
+      insertSessionRecord(writer, 'sess-l5', {
+        name: 'Worker L5',
+        forkedFrom: { sessionId: 'sess-l4' }
+      })
+      insertSessionRecord(writer, 'sess-orphan', {
+        conversationName: 'Orphan Child',
+        forkedFrom: { sessionId: 'sess-missing', plainName: 'Archived Parent' }
+      })
+
+      const reader = new SessionDbReader({ dbPath })
+
+      const isolated = await collectThreadTree(reader, 'sess-isolated')
+      assert.equal(isolated, null)
+
+      const l1 = await collectThreadTree(reader, 'sess-l1')
+      assert.ok(l1)
+      assert.equal(l1.depth, 1)
+      assert.equal(l1.ancestors.length, 0)
+      assert.equal(l1.current.isCurrent, true)
+      assert.equal(l1.current.children.length, 1)
+      assert.equal(l1.current.children[0]?.sessionId, 'sess-l2')
+
+      const l2 = await collectThreadTree(reader, 'sess-l2')
+      assert.ok(l2)
+      assert.equal(l2.depth, 2)
+      assert.deepEqual(l2.ancestors, [{ sessionId: 'sess-l1', title: 'Root Leader' }])
+
+      const l3 = await collectThreadTree(reader, 'sess-l3')
+      assert.ok(l3)
+      assert.equal(l3.depth, 3)
+      assert.equal(l3.ancestors.length, 2)
+      assert.deepEqual(l3.ancestors, [
+        { sessionId: 'sess-l1', title: 'Root Leader' },
+        { sessionId: 'sess-l2', title: 'Worker L2' }
+      ])
+
+      const l5 = await collectThreadTree(reader, 'sess-l5')
+      assert.ok(l5)
+      assert.equal(l5.depth, 5)
+      assert.equal(l5.ancestors.length, 4)
+      assert.deepEqual(
+        l5.ancestors.map((a) => a.sessionId),
+        ['sess-l1', 'sess-l2', 'sess-l3', 'sess-l4']
+      )
+      assert.equal(l5.current.title, 'Worker L5')
+      assert.equal(l5.truncated, undefined)
+
+      const orphan = await collectThreadTree(reader, 'sess-orphan')
+      assert.ok(orphan)
+      assert.equal(orphan.depth, 2)
+      assert.deepEqual(orphan.ancestors, [
+        { sessionId: 'sess-missing', title: 'Archived Parent' }
+      ])
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('guards against A -> B -> A cycles, A -> A self-loops, and chains deeper than MAX_LINEAGE_DEPTH', async () => {
+    const dir = makeTempDir('thread-tree-cycles-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    try {
+      insertSessionRecord(writer, 'cycle-a', {
+        conversationName: 'Cycle A',
+        forkedFrom: { sessionId: 'cycle-b' }
+      })
+      insertSessionRecord(writer, 'cycle-b', {
+        conversationName: 'Cycle B',
+        forkedFrom: { sessionId: 'cycle-a' }
+      })
+      insertSessionRecord(writer, 'self-a', {
+        conversationName: 'Self Loop',
+        forkedFrom: { sessionId: 'self-a' }
+      })
+
+      for (let i = 1; i <= 20; i += 1) {
+        const record: Record<string, unknown> = { conversationName: `Node ${i}` }
+        if (i > 1) {
+          record.forkedFrom = { sessionId: `deep-${i - 1}` }
+        }
+        insertSessionRecord(writer, `deep-${i}`, record)
+      }
+
+      const reader = new SessionDbReader({ dbPath })
+
+      const abCycle = await collectThreadTree(reader, 'cycle-a')
+      assert.ok(abCycle)
+      assert.equal(abCycle.truncated, true)
+      assert.ok(abCycle.depth <= MAX_LINEAGE_DEPTH)
+      assert.deepEqual(abCycle.ancestors, [{ sessionId: 'cycle-b', title: 'Cycle B' }])
+      assert.match(abCycle.incompleteReason ?? '', /cycle/i)
+
+      const selfCycle = await collectThreadTree(reader, 'self-a')
+      assert.ok(selfCycle)
+      assert.equal(selfCycle.truncated, true)
+      assert.equal(selfCycle.depth, 1)
+      assert.equal(selfCycle.ancestors.length, 0)
+      assert.equal(selfCycle.current.children.length, 0)
+      assert.match(selfCycle.incompleteReason ?? '', /cycle/i)
+
+      const deep = await collectThreadTree(reader, 'deep-20')
+      assert.ok(deep)
+      assert.equal(deep.depth, MAX_LINEAGE_DEPTH)
+      assert.equal(deep.ancestors.length, MAX_LINEAGE_DEPTH - 1)
+      assert.equal(deep.truncated, true)
+      assert.match(deep.incompleteReason ?? '', /depth/i)
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('bounds ForkReverseIndexCache to maxForkRows, reports truncation, and reuses cache across thread switches', async () => {
+    const dir = makeTempDir('thread-tree-fork-cache-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    try {
+      insertSessionRecord(writer, 'root', { conversationName: 'Root' })
+      for (let i = 1; i <= 5; i += 1) {
+        insertSessionRecord(writer, `child-${i}`, {
+          conversationName: `Child ${i}`,
+          forkedFrom: { sessionId: 'root' }
+        })
+      }
+
+      let nowMs = 1_000
+      const cache = new ForkReverseIndexCache({
+        maxForkRows: 3,
+        refreshIntervalMs: 30_000,
+        now: () => nowMs
+      })
+      const reader = new SessionDbReader({ dbPath, now: () => nowMs })
+
+      const rootTree = await collectThreadTree(reader, 'root', { forkIndexCache: cache })
+      assert.ok(rootTree)
+      assert.equal(rootTree.truncated, true)
+      assert.match(rootTree.incompleteReason ?? '', /fork index truncated/i)
+      assert.equal(rootTree.current.children.length, 3)
+      assert.deepEqual(
+        rootTree.current.children.map((c) => c.sessionId),
+        ['child-5', 'child-4', 'child-3']
+      )
+      assert.equal(cache.refreshCount, 1)
+
+      // Switching threads with unchanged DB reuses the cached reverse index without rescanning.
+      nowMs += 1_000
+      const child5Tree = await collectThreadTree(reader, 'child-5', { forkIndexCache: cache })
+      assert.ok(child5Tree)
+      assert.equal(child5Tree.truncated, true)
+      assert.equal(cache.refreshCount, 1)
+
+      // Even after a DB write, refresh is throttled until refreshIntervalMs has elapsed.
+      insertSessionRecord(writer, 'child-6', {
+        conversationName: 'Child 6',
+        forkedFrom: { sessionId: 'root' }
+      })
+      nowMs += 5_000
+      const throttledTree = await collectThreadTree(reader, 'root', { forkIndexCache: cache })
+      assert.ok(throttledTree)
+      assert.equal(cache.refreshCount, 1)
+      assert.deepEqual(
+        throttledTree.current.children.map((c) => c.sessionId),
+        ['child-5', 'child-4', 'child-3']
+      )
+
+      // After refreshIntervalMs passes, a changed fingerprint refreshes the bounded index.
+      nowMs += 30_000
+      const refreshedTree = await collectThreadTree(reader, 'root', { forkIndexCache: cache })
+      assert.ok(refreshedTree)
+      assert.equal(cache.refreshCount, 2)
+      assert.deepEqual(
+        refreshedTree.current.children.map((c) => c.sessionId),
+        ['child-6', 'child-5', 'child-4']
+      )
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('resolves multiple in-session subagents in the same row independently without conflating row-level live_work', async () => {
+    const dir = makeTempDir('thread-tree-subagents-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    try {
+      insertSessionRecord(writer, 'sess-main', { conversationName: 'Main Session' })
+      insertChatState(writer, 'sess-main', 3, 20, 0)
+
+      // One message row with 4 sibling subagent blocks whose states differ from row-level lifecycle_state.
+      insertJournalItem(writer, {
+        sessionId: 'sess-main',
+        epoch: 3,
+        itemId: 'item-1',
+        sequence: 5,
+        lifecycleState: 'running',
+        payload: {
+          live_work: true,
+          body: {
+            blocks: [
+              { type: 'subagent', id: 'sub-a', label: 'Analyzer A', state: 'running' },
+              { type: 'subagent', id: 'sub-b', label: 'Reviewer B', state: 'waiting' },
+              { type: 'subagent', id: 'sub-c', agentType: 'builder', state: 'completed' },
+              { type: 'subagent', id: 'sub-d', label: 'Mystery D', state: 'mystery_status' }
+            ]
+          }
+        }
+      })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 3, subagentId: 'sub-a', itemId: 'item-1', sequence: 5, ordinal: 0 })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 3, subagentId: 'sub-b', itemId: 'item-1', sequence: 5, ordinal: 1 })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 3, subagentId: 'sub-c', itemId: 'item-1', sequence: 5, ordinal: 2 })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 3, subagentId: 'sub-d', itemId: 'item-1', sequence: 5, ordinal: 3 })
+
+      // A later message adds a missing-block subagent and a nested child via producer_parent_ref.
+      insertJournalItem(writer, {
+        sessionId: 'sess-main',
+        epoch: 3,
+        itemId: 'item-2',
+        sequence: 8,
+        producerAgentId: 'sub-e',
+        producerParentRef: 'sub-a',
+        payload: {
+          body: {
+            blocks: [{ type: 'subagent', id: 'sub-e', label: 'Nested E', state: 'in_progress' }]
+          }
+        }
+      })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 3, subagentId: 'sub-e', itemId: 'item-2', sequence: 8, ordinal: 0 })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 3, subagentId: 'sub-missing', itemId: 'item-2', sequence: 8, ordinal: 1 })
+
+      // An older epoch row must be ignored.
+      insertJournalItem(writer, {
+        sessionId: 'sess-main',
+        epoch: 2,
+        itemId: 'item-old',
+        sequence: 1,
+        payload: {
+          body: {
+            blocks: [{ type: 'subagent', id: 'sub-old', label: 'Old Epoch', state: 'running' }]
+          }
+        }
+      })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 2, subagentId: 'sub-old', itemId: 'item-old', sequence: 1 })
+
+      // Later chronological update flips sub-b from waiting to done.
+      insertJournalItem(writer, {
+        sessionId: 'sess-main',
+        epoch: 3,
+        itemId: 'item-3',
+        sequence: 10,
+        payload: {
+          body: {
+            blocks: [{ type: 'subagent', id: 'sub-b', label: 'Reviewer B', state: 'failed' }]
+          }
+        }
+      })
+      insertSubagentName(writer, { sessionId: 'sess-main', epoch: 3, subagentId: 'sub-b', itemId: 'item-3', sequence: 10 })
+
+      const reader = new SessionDbReader({ dbPath })
+      const tree = await collectThreadTree(reader, 'sess-main')
+      assert.ok(tree)
+
+      const byId = new Map(tree.current.children.map((node) => [node.sessionId, node]))
+      assert.equal(byId.has('sub-old'), false)
+
+      assert.equal(byId.get('sub-a')?.kind, 'subagent')
+      assert.equal(byId.get('sub-a')?.title, 'Analyzer A')
+      assert.equal(byId.get('sub-a')?.state, 'working')
+      assert.equal(byId.get('sub-a')?.children.length, 1)
+      assert.equal(byId.get('sub-a')?.children[0]?.sessionId, 'sub-e')
+      assert.equal(byId.get('sub-a')?.children[0]?.state, 'working')
+
+      assert.equal(byId.get('sub-b')?.state, 'done')
+      assert.equal(byId.get('sub-c')?.title, 'builder')
+      assert.equal(byId.get('sub-c')?.state, 'done')
+      assert.equal(byId.get('sub-d')?.state, 'unknown')
+      assert.equal(byId.get('sub-missing')?.title, 'sub-missing')
+      assert.equal(byId.get('sub-missing')?.state, 'unknown')
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('collectLineageSessionIds returns exact ancestor, current, and session descendant IDs while excluding subagents', async () => {
+    const dir = makeTempDir('thread-tree-lineage-ids-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    try {
+      insertSessionRecord(writer, 'sess-root', { conversationName: 'Root' })
+      insertSessionRecord(writer, 'sess-parent', {
+        conversationName: 'Parent',
+        forkedFrom: { sessionId: 'sess-root' }
+      })
+      insertSessionRecord(writer, 'sess-current', {
+        conversationName: 'Current',
+        forkedFrom: { sessionId: 'sess-parent' }
+      })
+      insertSessionRecord(writer, 'sess-child', {
+        conversationName: 'Child',
+        forkedFrom: { sessionId: 'sess-current' }
+      })
+      insertSessionRecord(writer, 'sess-grandchild', {
+        conversationName: 'Grandchild',
+        forkedFrom: { sessionId: 'sess-child' }
+      })
+      insertSessionRecord(writer, 'sess-sibling', {
+        conversationName: 'Sibling',
+        forkedFrom: { sessionId: 'sess-parent' }
+      })
+
+      insertChatState(writer, 'sess-current', 1, 5, 0)
+      insertJournalItem(writer, {
+        sessionId: 'sess-current',
+        epoch: 1,
+        itemId: 'item-sub',
+        sequence: 2,
+        payload: {
+          body: {
+            blocks: [{ type: 'subagent', id: 'sub-internal', label: 'Helper', state: 'running' }]
+          }
+        }
+      })
+      insertSubagentName(writer, {
+        sessionId: 'sess-current',
+        epoch: 1,
+        subagentId: 'sub-internal',
+        itemId: 'item-sub',
+        sequence: 2
+      })
+
+      const reader = new SessionDbReader({ dbPath })
+      const states = new Map<'sess-child' | 'sess-grandchild', 'working' | 'done'>([
+        ['sess-child', 'working'],
+        ['sess-grandchild', 'done']
+      ])
+      const tree = await collectThreadTree(reader, 'sess-current', { sessionStates: states })
+      assert.ok(tree)
+
+      const lineageIds = collectLineageSessionIds(tree)
+      assert.deepEqual(
+        [...lineageIds].sort(),
+        ['sess-child', 'sess-current', 'sess-grandchild', 'sess-parent', 'sess-root']
+      )
+      assert.equal(lineageIds.has('sub-internal'), false)
+      assert.equal(lineageIds.has('sess-sibling'), false)
+      assert.equal(collectLineageSessionIds(null).size, 0)
+
+      // Overlay reflects updated live sessionStates without rescanning or mutating cached state.
+      const updatedStates = new Map<string, 'working' | 'waiting' | 'done'>([
+        ['sess-child', 'waiting'],
+        ['sess-grandchild', 'done']
+      ])
+      const updatedTree = await collectThreadTree(reader, 'sess-current', {
+        sessionStates: updatedStates
+      })
+      const updatedChild = updatedTree?.current.children.find((c) => c.sessionId === 'sess-child')
+      assert.equal(updatedChild?.state, 'waiting')
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('keeps primary-key ancestor walk + indexed subagent lookup under 10 ms and hits expected indexes', async () => {
+    const dir = makeTempDir('thread-tree-perf-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    try {
+      for (let i = 1; i <= 10; i += 1) {
+        const record: Record<string, unknown> = { conversationName: `Level ${i}` }
+        if (i > 1) {
+          record.forkedFrom = { sessionId: `p-${i - 1}` }
+        }
+        insertSessionRecord(writer, `p-${i}`, record)
+      }
+      insertChatState(writer, 'p-10', 1, 50, 0)
+      for (let i = 1; i <= 20; i += 1) {
+        const itemId = `item-${i}`
+        const subId = `sub-${i}`
+        insertJournalItem(writer, {
+          sessionId: 'p-10',
+          epoch: 1,
+          itemId,
+          sequence: i,
+          payload: {
+            body: {
+              blocks: [{ type: 'subagent', id: subId, label: `Worker ${i}`, state: i % 2 === 0 ? 'completed' : 'running' }]
+            }
+          }
+        })
+        insertSubagentName(writer, {
+          sessionId: 'p-10',
+          epoch: 1,
+          subagentId: subId,
+          itemId,
+          sequence: i
+        })
+      }
+
+      const reader = new SessionDbReader({ dbPath })
+      const cache = new ForkReverseIndexCache()
+
+      const res = await reader.readSessionCycle(
+        'p-10',
+        (ctx) => {
+          // Verify EXPLAIN QUERY PLAN hits PK and covering index.
+          const pkPlan = ctx.db
+            .prepare('EXPLAIN QUERY PLAN SELECT session_id, record_json FROM agent_session_records WHERE session_id = ?')
+            .iterate('p-10')
+          const pkDetails = Array.from(pkPlan, (row) => String(row.detail ?? '')).join(' ')
+          assert.match(pkDetails, /SEARCH|INDEX|PRIMARY KEY/i)
+
+          const subPlan = ctx.db
+            .prepare(
+              `EXPLAIN QUERY PLAN
+               SELECT subagent_id, item_id, sequence, sequence_index, ordinal
+               FROM journal_item_subagent_names
+               WHERE session_id = ? AND epoch = ? AND hidden = 0
+               ORDER BY sequence ASC, sequence_index ASC, ordinal ASC`
+            )
+            .iterate('p-10', 1)
+          const subDetails = Array.from(subPlan, (row) => String(row.detail ?? '')).join(' ')
+          assert.match(subDetails, /journal_item_subagent_names_visible/i)
+
+          const start = performance.now()
+          const tree = extractThreadTreeFromSessionDb(ctx, 'p-10', { forkIndexCache: cache })
+          const elapsedMs = performance.now() - start
+          return { tree, elapsedMs }
+        },
+        { force: true }
+      )
+
+      assert.equal(res.ok, true)
+      if (res.ok) {
+        assert.ok(res.value.tree)
+        assert.equal(res.value.tree.depth, 10)
+        assert.equal(res.value.tree.current.children.length, 20)
+        assert.ok(
+          res.value.elapsedMs < 10,
+          `expected ancestor walk + subagent query < 10 ms, got ${res.value.elapsedMs.toFixed(2)} ms`
+        )
+      }
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('retains newest subagent states beyond 200 rows, supports TEXT UUID epochs, clamps long titles, and bounds ForkReverseIndexCache scan window', async () => {
+    const dir = makeTempDir('tt-newest-subagents-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    const epochUuid = 'epoch-sub-uuid-999'
+    try {
+      insertSessionRecord(writer, 'sess-big', {
+        conversationName: 'A'.repeat(400)
+      })
+      insertChatState(writer, 'sess-big', epochUuid, 300, 0)
+
+      // Insert 210 subagent rows: earliest row has sub-latest as 'running', newest row (#210) has it 'completed'.
+      writer.exec('BEGIN')
+      const insItem = writer.prepare(
+        'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, sequence, sequence_index, hidden, root, kind, payload_json) VALUES (?, ?, ?, ?, ?, 0, 0, 1, ?, ?)'
+      )
+      const insName = writer.prepare(
+        'INSERT INTO journal_item_subagent_names (session_id, epoch, subagent_id, item_id, sequence, sequence_index, ordinal, hidden) VALUES (?, ?, ?, ?, ?, 0, ?, 0)'
+      )
+      for (let i = 1; i <= 210; i += 1) {
+        const subId = i === 1 || i === 210 ? 'sub-latest' : `sub-noise-${i}`
+        const state = i === 210 ? 'completed' : 'running'
+        const itemId = `item-${i}`
+        insItem.run(
+          'sess-big',
+          epochUuid,
+          itemId,
+          i,
+          i,
+          'message',
+          JSON.stringify({
+            body: {
+              kind: 'message',
+              blocks: [{ type: 'subagent', id: subId, label: i === 210 ? 'B'.repeat(300) : subId, state }]
+            }
+          })
+        )
+        insName.run('sess-big', epochUuid, subId, itemId, i, i)
+      }
+      // Also insert 500 unforked session records so ForkReverseIndexCache(maxForkRows=20) proves bounded window.
+      const insRec = writer.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      for (let j = 0; j < 500; j += 1) {
+        insRec.run(`unforked-${j}`, JSON.stringify({ conversationName: `Plain ${j}` }))
+      }
+      writer.exec('COMMIT')
+
+      const reader = new SessionDbReader({ dbPath })
+      const cache = new ForkReverseIndexCache({ maxForkRows: 20 })
+      const tree = await collectThreadTree(reader, 'sess-big', { forkIndexCache: cache })
+      assert.ok(tree)
+      // Title clamped <= 160 chars.
+      assert.ok(tree.current.title.length <= 160)
+      // Newest subagent update at row 210 ('completed' -> 'done') MUST win over row 1 ('running')!
+      const subLatest = tree.current.children.find((c) => c.sessionId === 'sub-latest')
+      assert.ok(subLatest)
+      assert.equal(subLatest.state, 'done')
+      assert.ok(subLatest.title.length <= 160)
+      assert.equal(tree.truncated, true)
+    } finally {
+      writer.close()
+    }
+  })
+})
