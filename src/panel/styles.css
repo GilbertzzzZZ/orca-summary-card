@@ -625,6 +625,30 @@ body {
   min-width: 0;
 }
 
+.sc-ip-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: -2px;
+}
+
+.sc-ip-refresh {
+  appearance: none;
+  padding: 0 5px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--sc-muted-fg);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.sc-ip-refresh:hover {
+  color: var(--sc-fg);
+  background: var(--sc-surface-hover);
+  border-color: var(--sc-border);
+}
+
 .sc-ip-group-prs {
   padding-top: 4px;
   border-top: 1px solid var(--sc-border);

@@ -82,15 +82,15 @@ function comparePrs(a: PrItemViewModel, b: PrItemViewModel): number {
   if (a.inCurrentThread !== b.inCurrentThread) {
     return a.inCurrentThread ? -1 : 1
   }
-  const aFail = a.ciStatus === 'FAIL'
-  const bFail = b.ciStatus === 'FAIL'
-  if (aFail !== bFail) {
-    return aFail ? -1 : 1
-  }
   const aUnmerged = a.state === 'OPEN' || a.state === 'DRAFT'
   const bUnmerged = b.state === 'OPEN' || b.state === 'DRAFT'
   if (aUnmerged !== bUnmerged) {
     return aUnmerged ? -1 : 1
+  }
+  const aFail = a.ciStatus === 'FAIL'
+  const bFail = b.ciStatus === 'FAIL'
+  if (aFail !== bFail) {
+    return aFail ? -1 : 1
   }
   const timeDiff = parseTimestamp(b.updatedAt) - parseTimestamp(a.updatedAt)
   if (timeDiff !== 0) {
@@ -125,7 +125,7 @@ function toIssueViewModel(
       provider: ref.provider,
       title: meta.title,
       state: meta.state,
-      url: meta.url || ref.url,
+      url: ref.url ? (meta.url || ref.url) : null,
       assignees: meta.assignees,
       commentCount: meta.commentCount,
       unreadCount: readKey ? computeUnreadComments(meta.commentCount, lastReadCount) : 0,
@@ -166,7 +166,7 @@ function toPrViewModel(
       title: meta.title,
       state: meta.state,
       ciStatus: meta.ciStatus,
-      url: meta.url || ref.url,
+      url: ref.url ? (meta.url || ref.url) : null,
       updatedAt: meta.updatedAt,
       inCurrentThread: ref.inCurrentThread,
       githubEnriched: true

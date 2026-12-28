@@ -54,8 +54,11 @@ export function updateReadStateMap(
     return map
   }
 
+  const existingCount = map[key]
+  const nextCount =
+    existingCount !== undefined ? Math.max(existingCount, commentCount) : commentCount
   const entries = Object.entries(map).filter(([existingKey]) => existingKey !== key)
-  entries.push([key, commentCount])
+  entries.push([key, nextCount])
 
   const trimmed = entries.length > cap ? entries.slice(entries.length - cap) : entries
   const next: IssueReadStateMap = {}

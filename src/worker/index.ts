@@ -30,7 +30,7 @@ import {
 } from '../blocks/workspace-repos/expanded-state.ts'
 import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
-import { GitHubCache } from '../core/github-cache.ts'
+import { GitHubCache, makeGitHubCacheScopeKey } from '../core/github-cache.ts'
 import {
   IPC_EVENTS,
   IPC_METHODS,
@@ -165,8 +165,10 @@ export async function createWorkerRuntime(
   let quotaTrailingRunning = false
   let workspaceReposToggleSeq = 0
   let workspaceReposTrailingRunning = false
-  let githubCacheSeq = 0
-  let githubTrailingRunning = false
+  let githubIssuesSeq = 0
+  let githubIssuesTrailingRunning = false
+  let githubReposSeq = 0
+  let githubReposTrailingRunning = false
   let statusBarController: StatusBarController | null = null
   let githubCache: GitHubCache | null = null
   let expandedReposMap: ExpandedByWorkspaceMap = {}
@@ -266,38 +268,79 @@ export async function createWorkerRuntime(
     void runLoop()
   }
 
-  const triggerGitHubCacheRefresh = (updatedScopeKey: string | null): void => {
-    if (disposed || !scheduler.isPanelActive()) {
+  const triggerIssuesTrailingRefresh = (): void => {
+    if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('issues-and-prs')) {
       return
     }
-    if (updatedScopeKey !== null && bus.getScope().scopeKey !== updatedScopeKey) {
+    githubIssuesSeq += 1
+    if (githubIssuesTrailingRunning) {
       return
     }
-    githubCacheSeq += 1
-    if (githubTrailingRunning) {
-      return
-    }
-    githubTrailingRunning = true
+    githubIssuesTrailingRunning = true
     const runLoop = async (): Promise<void> => {
       try {
         let committedSeq = 0
-        while (!disposed && scheduler.isPanelActive() && committedSeq < githubCacheSeq) {
-          const target = githubCacheSeq
-          const tasks: Array<Promise<unknown>> = []
-          if (isolator.getCollector('issues-and-prs')) {
-            tasks.push(isolator.collect('issues-and-prs'))
+        while (!disposed && scheduler.isPanelActive() && committedSeq < githubIssuesSeq) {
+          const target = githubIssuesSeq
+          // Join any pre-update in-flight collect, then run one fresh collect to commit updated cache/read state.
+          await isolator.collect('issues-and-prs')
+          if (!disposed && scheduler.isPanelActive()) {
+            await isolator.collect('issues-and-prs')
           }
-          if (isolator.getCollector('workspace-repos')) {
-            tasks.push(isolator.collect('workspace-repos'))
-          }
-          await Promise.all(tasks)
           committedSeq = target
         }
       } finally {
-        githubTrailingRunning = false
+        githubIssuesTrailingRunning = false
       }
     }
     void runLoop()
+  }
+
+  const triggerReposTrailingRefresh = (): void => {
+    if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('workspace-repos')) {
+      return
+    }
+    githubReposSeq += 1
+    if (githubReposTrailingRunning) {
+      return
+    }
+    githubReposTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let committedSeq = 0
+        while (!disposed && scheduler.isPanelActive() && committedSeq < githubReposSeq) {
+          const target = githubReposSeq
+          await isolator.collect('workspace-repos')
+          if (!disposed && scheduler.isPanelActive()) {
+            await isolator.collect('workspace-repos')
+          }
+          committedSeq = target
+        }
+      } finally {
+        githubReposTrailingRunning = false
+      }
+    }
+    void runLoop()
+  }
+
+  const triggerGitHubCacheRefresh = (
+    updatedCacheScopeKey: string | null,
+    includeWorkspaceRepos: boolean
+  ): void => {
+    if (disposed || !scheduler.isPanelActive()) {
+      return
+    }
+    if (updatedCacheScopeKey !== null) {
+      const currentScope = bus.getScope()
+      const activeCacheKey = makeGitHubCacheScopeKey(currentScope.workspaceId, currentScope.scopeKey)
+      if (activeCacheKey !== updatedCacheScopeKey) {
+        return
+      }
+    }
+    triggerIssuesTrailingRefresh()
+    if (includeWorkspaceRepos) {
+      triggerReposTrailingRefresh()
+    }
   }
 
   const useDefaultCollectors = options.collectors === undefined
@@ -309,8 +352,8 @@ export async function createWorkerRuntime(
           host: createStatusBarHostAdapter(orca)
         })
         githubCache = new GitHubCache({
-          onCacheUpdated: (scopeKey) => {
-            triggerGitHubCacheRefresh(scopeKey)
+          onCacheUpdated: (cacheScopeKey) => {
+            triggerGitHubCacheRefresh(cacheScopeKey, true)
           }
         })
         const sharedGitHubCache = githubCache
@@ -321,7 +364,8 @@ export async function createWorkerRuntime(
             registerBranchTargets: (workspaceId, targets) => {
               sharedGitHubCache.registerBranchTargets(workspaceId, targets)
             },
-            lookupBranchPr: (repoPath, branch) => sharedGitHubCache.lookupBranchPr(repoPath, branch)
+            lookupBranchPr: (repoPath, branch) =>
+              sharedGitHubCache.lookupBranchPr(repoPath, branch, bus.getScope().workspaceId)
           }),
           createIssuesAndPrsCollector({
             githubCache: sharedGitHubCache,
@@ -477,14 +521,16 @@ export async function createWorkerRuntime(
         throw makeInvalidParamsError('Invalid issuesAndPrs.markRead request payload')
       }
       const prev = issueReadStateMap[parsed.readKey]
+      const nextCount = prev !== undefined ? Math.max(prev, parsed.commentCount) : parsed.commentCount
       issueReadStateMap = updateReadStateMap(
         issueReadStateMap,
         parsed.readKey,
-        parsed.commentCount,
+        nextCount,
         MAX_READ_STATE_ENTRIES
       )
-      if (prev !== parsed.commentCount && isolator.getCollector('issues-and-prs')) {
-        triggerGitHubCacheRefresh(null)
+      if (prev !== nextCount && isolator.getCollector('issues-and-prs')) {
+        // Only refresh Issues & PRs; do not run Block 2 Git commands on Issue read-state changes.
+        triggerGitHubCacheRefresh(null, false)
       }
       return { ok: true } as unknown as JsonValue
     })

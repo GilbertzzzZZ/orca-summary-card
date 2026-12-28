@@ -806,8 +806,10 @@ describe('issues-and-prs view', () => {
     // Fixed order: Issues group strictly before PRs group.
     const root = container.findByAttr('data-issues-and-prs-root', 'true')
     assert.ok(root)
-    assert.equal(root.children[0]?.getAttribute('data-group'), 'issues')
-    assert.equal(root.children[1]?.getAttribute('data-group'), 'prs')
+    const groups = root.children
+      .map((child) => child.getAttribute('data-group'))
+      .filter((group): group is string => group !== null)
+    assert.deepEqual(groups, ['issues', 'prs'])
 
     // Default collapsed: 1 issue + 1 PR shown.
     assert.equal(root.findAllByClass('sc-ip-issue').length, 1)
@@ -1004,5 +1006,188 @@ describe('issues-and-prs view', () => {
     assert.ok(!viewSource.includes('reference-reader.ts'))
     assert.ok(!viewSource.includes('orca-cli.ts'))
     assert.ok(!viewSource.includes('github-cache.ts'))
+  })
+
+  it('handles Orca v1.4.324 JSON tuple key, object error, missing-url read-only preservation, PR state priority, refresh button, and monotonic read state', async () => {
+    // 1. Orca v1.4.324 real schema with serialized JSON tuple `key` renders `#203` (not raw JSON).
+    const refs = await readWorkspaceReferences(
+      makeScope({ workspaceId: 'ws-orca', sessionId: 'sess-live' }),
+      {
+        runOrcaJson: async <T>(): Promise<T> =>
+          ({
+            ok: true,
+            result: {
+              references: [
+                {
+                  provider: 'github',
+                  type: 'pr',
+                  number: 203,
+                  url: 'https://github.com/acme/app/pull/203',
+                  origins: [{ kind: 'observed', sessionId: 'sess-live' }],
+                  key: '["github","pr","github.com","/acme/app/pull/203"]',
+                  selected: false
+                }
+              ]
+            }
+          }) as T
+      }
+    )
+    assert.equal(refs.length, 1)
+    assert.equal(refs[0]?.label, '#203')
+    assert.equal(refs[0]?.inCurrentThread, true)
+
+    // 2. Object response.error extracts diagnostic message.
+    await assert.rejects(
+      () =>
+        readWorkspaceReferences(makeScope({ workspaceId: 'ws-err' }), {
+          runOrcaJson: async <T>(): Promise<T> =>
+            ({
+              ok: false,
+              error: { code: 'selector_not_found', message: 'Worktree selector not found' }
+            }) as T
+        }),
+      /Worktree selector not found/
+    )
+
+    // 3. Missing URL stays read-only (url: null) even when GitHub enrichment returns a URL,
+    //    and closed/merged PR with CI:FAIL sorts BELOW active OPEN PR.
+    const collector = createIssuesAndPrsCollector({
+      readReferences: async () => [
+        {
+          id: 'i-nourl',
+          canonicalKey: 'gh:acme/app#issue:55',
+          kind: 'issue',
+          provider: 'github',
+          number: 55,
+          label: '#55',
+          title: null,
+          url: null,
+          inCurrentThread: false,
+          githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 55 }
+        },
+        {
+          id: 'p-closed-fail',
+          canonicalKey: 'gh:acme/app#pr:80',
+          kind: 'pr',
+          provider: 'github',
+          number: 80,
+          label: '#80',
+          title: null,
+          url: 'https://github.com/acme/app/pull/80',
+          inCurrentThread: false,
+          githubRef: { owner: 'acme', repo: 'app', kind: 'pr', number: 80 }
+        },
+        {
+          id: 'p-open-ok',
+          canonicalKey: 'gh:acme/app#pr:81',
+          kind: 'pr',
+          provider: 'github',
+          number: 81,
+          label: '#81',
+          title: null,
+          url: 'https://github.com/acme/app/pull/81',
+          inCurrentThread: false,
+          githubRef: { owner: 'acme', repo: 'app', kind: 'pr', number: 81 }
+        }
+      ],
+      githubCache: {
+        readBatch: async () => ({
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          lastFetchedAt: 1_000,
+          items: new Map([
+            [
+              makeGitHubItemKey('acme', 'app', 'issue', 55),
+              {
+                kind: 'issue',
+                owner: 'acme',
+                repo: 'app',
+                number: 55,
+                title: 'No URL ref',
+                state: 'OPEN',
+                url: 'https://github.com/acme/app/issues/55',
+                updatedAt: '2026-12-28T10:00:00Z',
+                commentCount: 3,
+                assignees: [],
+                fetchedAt: 1_000
+              }
+            ],
+            [
+              makeGitHubItemKey('acme', 'app', 'pr', 80),
+              {
+                kind: 'pr',
+                owner: 'acme',
+                repo: 'app',
+                number: 80,
+                title: 'Old closed failing PR',
+                state: 'CLOSED',
+                ciStatus: 'FAIL',
+                url: 'https://github.com/acme/app/pull/80',
+                updatedAt: '2026-12-28T12:00:00Z',
+                headRefName: 'old',
+                fetchedAt: 1_000
+              }
+            ],
+            [
+              makeGitHubItemKey('acme', 'app', 'pr', 81),
+              {
+                kind: 'pr',
+                owner: 'acme',
+                repo: 'app',
+                number: 81,
+                title: 'Active open PR',
+                state: 'OPEN',
+                ciStatus: 'OK',
+                url: 'https://github.com/acme/app/pull/81',
+                updatedAt: '2026-12-28T11:00:00Z',
+                headRefName: 'feat/active',
+                fetchedAt: 1_000
+              }
+            ]
+          ])
+        })
+      }
+    })
+    const res = await collector.collect(makeCollectContext(makeScope()))
+    assert.equal(res.data?.issues[0]?.url, null)
+    assert.equal(res.data?.prs.map((p) => p.number)[0], 81)
+    assert.equal(res.data?.prs.map((p) => p.number)[1], 80)
+
+    // 4. Monotonic read state: out-of-order updates (7 then 5) never regress below 7.
+    let map = updateReadStateMap({}, 'acme/app#55', 7)
+    map = updateReadStateMap(map, 'acme/app#55', 5)
+    assert.equal(map['acme/app#55'], 7)
+
+    // 5. Ready-state manual refresh button triggers helpers.requestRefresh('issues-and-prs').
+    const doc = makeFakeDocument()
+    const container = new FakeElement('div')
+    const refreshed: string[] = []
+    const view = createIssuesAndPrsView({ documentRef: doc })
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-1::sess-1',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: res.data!
+      },
+      {
+        openExternal: async () => ({ opened: true }),
+        requestRefresh: async (blockId) => {
+          refreshed.push(blockId)
+        },
+        getStorage: async () => null,
+        setStorage: async () => {}
+      }
+    )
+    const refreshBtn = container.findByAttr('data-action', 'refresh')
+    assert.ok(refreshBtn)
+    refreshBtn.click()
+    await Promise.resolve()
+    assert.deepEqual(refreshed, ['issues-and-prs'])
   })
 })

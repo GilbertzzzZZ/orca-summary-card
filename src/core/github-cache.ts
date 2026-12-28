@@ -304,6 +304,57 @@ function formatOfflineReason(err: unknown): string {
   return 'GitHub offline'
 }
 
+function isAuthOrRateLimitText(text: string): boolean {
+  const lower = text.toLowerCase()
+  return (
+    lower.includes('rate limit') ||
+    lower.includes('429') ||
+    lower.includes('abuse') ||
+    lower.includes('auth login') ||
+    lower.includes('not logged') ||
+    lower.includes('401') ||
+    lower.includes('bad credentials')
+  )
+}
+
+function tryExtractPartialGraphQlPayload(
+  err: unknown
+): {
+  data: Record<string, Record<string, unknown> | null>
+  errors?: ReadonlyArray<{ message?: unknown }>
+} | null {
+  if (!(err instanceof CliError) || err.code !== 'exec_failed' || !err.stdout) {
+    return null
+  }
+  if (isAuthOrRateLimitText(err.stderr)) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(err.stdout) as {
+      data?: Record<string, Record<string, unknown> | null> | null
+      errors?: ReadonlyArray<{ message?: unknown; type?: unknown }>
+    } | null
+    if (!parsed || !parsed.data || typeof parsed.data !== 'object') {
+      return null
+    }
+    if (Array.isArray(parsed.errors)) {
+      for (const gqlErr of parsed.errors) {
+        const msg = typeof gqlErr?.message === 'string' ? gqlErr.message : ''
+        const type = typeof gqlErr?.type === 'string' ? gqlErr.type : ''
+        if (isAuthOrRateLimitText(msg) || type.toUpperCase() === 'RATE_LIMITED') {
+          return null
+        }
+      }
+    }
+    return {
+      data: parsed.data,
+      ...(parsed.errors ? { errors: parsed.errors } : {})
+    }
+  } catch {
+    return null
+  }
+}
+
 function touchLru<K, V>(map: Map<K, V>, key: K, value: V, cap: number): void {
   if (map.has(key)) {
     map.delete(key)
@@ -512,17 +563,22 @@ function pickBestBranchPr(
   return candidates[0] ?? null
 }
 
-function buildRefSignature(
-  refs: readonly GitHubRefKey[],
-  branches: readonly BranchPrTarget[]
+function buildRefSignature(refs: readonly GitHubRefKey[]): string {
+  const unique = new Set<string>()
+  for (const r of refs) {
+    if (unique.size >= MAX_BATCH_REFS) {
+      break
+    }
+    unique.add(makeGitHubItemKey(r.owner, r.repo, r.kind, r.number))
+  }
+  return Array.from(unique).sort().join(',')
+}
+
+export function makeGitHubCacheScopeKey(
+  workspaceId: string | null,
+  scopeKey: string
 ): string {
-  const refParts = refs
-    .map((r) => makeGitHubItemKey(r.owner, r.repo, r.kind, r.number))
-    .sort()
-  const branchParts = branches
-    .map((b) => makeBranchPrCacheKey(b.owner, b.repo, b.headRefName))
-    .sort()
-  return `${refParts.join(',')}|${branchParts.join(',')}`
+  return workspaceId ? `ws:${workspaceId}` : scopeKey
 }
 
 export class GitHubCache {
@@ -535,11 +591,15 @@ export class GitHubCache {
   private readonly onCacheUpdated?: (scopeKey: string) => void
 
   private readonly items = new Map<string, GitHubItemMetadata>()
-  private readonly branchPrs = new Map<string, CachedBranchPr | null>()
+  private readonly itemWriteSeq = new Map<string, number>()
+  private readonly branchPrs = new Map<string, { readonly pr: CachedBranchPr | null; readonly fetchedAt: number }>()
+  private readonly branchWriteSeq = new Map<string, number>()
   private readonly repoSlugByPath = new Map<string, GitHubRepoSlug>()
+  private readonly repoPathsByWorkspace = new Map<string, readonly string[]>()
   private readonly branchTargetsByWorkspace = new Map<string, readonly BranchPrTarget[]>()
   private readonly scopeStates = new Map<string, ScopeSyncState>()
   private readonly inFlightByScope = new Map<string, Promise<void>>()
+  private nextFetchSeq = 0
   private disposed = false
 
   constructor(options: GitHubCacheOptions = {}) {
@@ -560,12 +620,15 @@ export class GitHubCache {
     if (!workspaceId) {
       return
     }
+    const prevPaths = this.repoPathsByWorkspace.get(workspaceId) ?? []
+    const nextPaths = new Set<string>()
     const validTargets: BranchPrTarget[] = []
     for (const target of targets) {
       if (!target.repoPath || !target.headRefName || !isValidGitHubSlug(target.owner, target.repo)) {
         continue
       }
       validTargets.push(target)
+      nextPaths.add(target.repoPath)
       touchLru(
         this.repoSlugByPath,
         target.repoPath,
@@ -573,38 +636,80 @@ export class GitHubCache {
         MAX_CACHED_BRANCHES
       )
     }
+    // Prune stale repoPath -> slug mappings no longer owned by this workspace (unless referenced by another workspace).
+    for (const oldPath of prevPaths) {
+      if (nextPaths.has(oldPath)) {
+        continue
+      }
+      let usedElsewhere = false
+      for (const [otherWsId, otherPaths] of this.repoPathsByWorkspace) {
+        if (otherWsId !== workspaceId && otherPaths.includes(oldPath)) {
+          usedElsewhere = true
+          break
+        }
+      }
+      if (!usedElsewhere) {
+        this.repoSlugByPath.delete(oldPath)
+      }
+    }
+    touchLru(this.repoPathsByWorkspace, workspaceId, Array.from(nextPaths), MAX_CACHED_SCOPES)
     touchLru(this.branchTargetsByWorkspace, workspaceId, validTargets, MAX_CACHED_SCOPES)
   }
 
   /**
    * Synchronous read-only lookup for Block 2 (Workspace Repos) row 2 `[PR #N]` badge.
-   * Never triggers any network request.
+   * Never triggers any network request; returns null when cache is expired or offline.
    */
-  lookupBranchPr(repoPath: string, branch: string): CachedBranchPr | null {
+  lookupBranchPr(repoPath: string, branch: string, workspaceId?: string | null): CachedBranchPr | null {
     if (!repoPath || !branch) {
       return null
+    }
+    if (workspaceId) {
+      const wsState = this.scopeStates.get(makeGitHubCacheScopeKey(workspaceId, workspaceId))
+      if (wsState?.offline) {
+        return null
+      }
     }
     const slug = this.repoSlugByPath.get(repoPath)
     if (!slug) {
       return null
     }
-    return this.lookupBranchPrBySlug(slug.owner, slug.repo, branch)
+    return this.lookupBranchPrBySlug(slug.owner, slug.repo, branch, workspaceId)
   }
 
-  lookupBranchPrBySlug(owner: string, repo: string, branch: string): CachedBranchPr | null {
+  lookupBranchPrBySlug(
+    owner: string,
+    repo: string,
+    branch: string,
+    workspaceId?: string | null
+  ): CachedBranchPr | null {
     if (!branch || !isValidGitHubSlug(owner, repo)) {
       return null
     }
+    if (workspaceId) {
+      const wsState = this.scopeStates.get(makeGitHubCacheScopeKey(workspaceId, workspaceId))
+      if (wsState?.offline) {
+        return null
+      }
+    }
+    const currentMs = this.now()
     const key = makeBranchPrCacheKey(owner, repo, branch)
     const entry = this.branchPrs.get(key)
-    if (entry) {
-      return entry
+    if (entry && currentMs - entry.fetchedAt < this.ttlMs) {
+      if (entry.pr) {
+        return entry.pr
+      }
     }
-    // Also check PR items already fetched by Block 3 in the same repo with matching headRefName!
+    // Also check fresh PR items already fetched by Block 3 in the same repo with matching headRefName.
     const prefix = `${owner.toLowerCase()}/${repo.toLowerCase()}#pr:`
     const matches: CachedBranchPr[] = []
     for (const [itemKey, item] of this.items) {
-      if (item.kind === 'pr' && itemKey.startsWith(prefix) && item.headRefName === branch) {
+      if (
+        item.kind === 'pr' &&
+        itemKey.startsWith(prefix) &&
+        item.headRefName === branch &&
+        currentMs - item.fetchedAt < this.ttlMs
+      ) {
         matches.push({
           number: item.number,
           url: item.url,
@@ -629,7 +734,7 @@ export class GitHubCache {
 
   /**
    * Returns cached GitHub metadata for the requested references immediately, launching
-   * at most one single-flight background `gh api graphql` refresh when stale or missing.
+   * at most one single-flight background `gh api graphql` refresh per workspace when stale or missing.
    * When `manual === true`, awaits the live refresh so Retry updates immediately.
    */
   async readBatch(request: GitHubBatchReadRequest): Promise<GitHubBatchReadResult> {
@@ -648,13 +753,15 @@ export class GitHubCache {
       }
     }
 
+    const cacheScopeKey = makeGitHubCacheScopeKey(request.workspaceId, request.scopeKey)
     const branchTargets = request.workspaceId
       ? (this.branchTargetsByWorkspace.get(request.workspaceId) ?? [])
       : []
 
     const currentMs = this.now()
-    const state = this.scopeStates.get(request.scopeKey) ?? null
-    const signature = buildRefSignature(validRefs, branchTargets)
+    const state = this.scopeStates.get(cacheScopeKey) ?? null
+    // Freshness signature depends ONLY on GitHub references so branch-target changes never trigger extra gh calls.
+    const signature = buildRefSignature(validRefs)
     const isFresh =
       state !== null &&
       state.lastFetchedAt !== null &&
@@ -672,7 +779,7 @@ export class GitHubCache {
 
     if (needsRefresh && !this.disposed) {
       const flight = this.startSingleFlightRefresh(
-        request.scopeKey,
+        cacheScopeKey,
         validRefs,
         branchTargets,
         signature,
@@ -683,7 +790,7 @@ export class GitHubCache {
       }
     }
 
-    const latestState = this.scopeStates.get(request.scopeKey) ?? null
+    const latestState = this.scopeStates.get(cacheScopeKey) ?? null
     const items = new Map<string, GitHubItemMetadata>()
     for (const ref of validRefs) {
       const key = makeGitHubItemKey(ref.owner, ref.repo, ref.kind, ref.number)
@@ -697,39 +804,47 @@ export class GitHubCache {
       items,
       offline: latestState?.offline ?? false,
       offlineReason: latestState?.offlineReason ?? null,
-      refreshing: this.inFlightByScope.has(request.scopeKey),
+      refreshing: this.inFlightByScope.has(cacheScopeKey),
       lastFetchedAt: latestState?.lastFetchedAt ?? null
     }
   }
 
   private startSingleFlightRefresh(
-    scopeKey: string,
+    cacheScopeKey: string,
     refs: readonly GitHubRefKey[],
     branchTargets: readonly BranchPrTarget[],
     signature: string,
     signal?: AbortSignal
   ): Promise<void> {
-    const existing = this.inFlightByScope.get(scopeKey)
+    const existing = this.inFlightByScope.get(cacheScopeKey)
     if (existing) {
       return existing
     }
 
-    const promise = this.executeBatchFetch(scopeKey, refs, branchTargets, signature, signal)
-      .finally(() => {
-        if (this.inFlightByScope.get(scopeKey) === promise) {
-          this.inFlightByScope.delete(scopeKey)
-        }
-      })
+    const fetchSeq = ++this.nextFetchSeq
+    const promise = this.executeBatchFetch(
+      cacheScopeKey,
+      refs,
+      branchTargets,
+      signature,
+      fetchSeq,
+      signal
+    ).finally(() => {
+      if (this.inFlightByScope.get(cacheScopeKey) === promise) {
+        this.inFlightByScope.delete(cacheScopeKey)
+      }
+    })
 
-    this.inFlightByScope.set(scopeKey, promise)
+    this.inFlightByScope.set(cacheScopeKey, promise)
     return promise
   }
 
   private async executeBatchFetch(
-    scopeKey: string,
+    cacheScopeKey: string,
     refs: readonly GitHubRefKey[],
     branchTargets: readonly BranchPrTarget[],
     signature: string,
+    fetchSeq: number,
     signal?: AbortSignal
   ): Promise<void> {
     const built = buildBatchGraphQlQuery(refs, branchTargets)
@@ -737,36 +852,81 @@ export class GitHubCache {
       return
     }
 
-    try {
-      const result = await this.runCmd('gh', built.args, {
-        timeoutMs: this.timeoutMs,
-        signal
-      })
-      if (this.disposed) {
-        return
-      }
-      const parsed = JSON.parse(result.stdout) as {
-        data?: Record<string, Record<string, unknown> | null> | null
-        errors?: ReadonlyArray<{ message?: unknown }>
-      } | null
+    const prevState = this.scopeStates.get(cacheScopeKey) ?? null
 
-      const data = parsed?.data
-      if (!data || typeof data !== 'object') {
-        throw new Error('GitHub GraphQL returned no data object')
+    try {
+      let data: Record<string, Record<string, unknown> | null>
+      try {
+        const result = await this.runCmd('gh', built.args, {
+          timeoutMs: this.timeoutMs,
+          signal
+        })
+        if (this.disposed) {
+          return
+        }
+        const parsed = JSON.parse(result.stdout) as {
+          data?: Record<string, Record<string, unknown> | null> | null
+        } | null
+        if (!parsed?.data || typeof parsed.data !== 'object') {
+          throw new Error('GitHub GraphQL returned no data object')
+        }
+        data = parsed.data
+      } catch (cmdErr) {
+        // `gh api graphql` exits with code 1 when any single aliased node returns a GraphQL error
+        // (e.g. a 404 issue/PR), while still emitting valid partial `data` to stdout.
+        const partial = tryExtractPartialGraphQlPayload(cmdErr)
+        if (!partial) {
+          throw cmdErr
+        }
+        if (this.disposed) {
+          return
+        }
+        data = partial.data
       }
 
       const fetchedAt = this.now()
       let updatedCount = 0
+      let deletedCount = 0
 
       for (const repoSpec of built.repoAliases) {
         const repoData = data[repoSpec.alias]
         if (!repoData || typeof repoData !== 'object') {
+          // Repository itself returned null (404 / private): clear stale items for this repo's requested refs.
+          for (const issueSpec of repoSpec.issues) {
+            const key = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'issue', issueSpec.number)
+            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq && this.items.delete(key)) {
+              this.itemWriteSeq.set(key, fetchSeq)
+              deletedCount += 1
+            }
+          }
+          for (const prSpec of repoSpec.prs) {
+            const key = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'pr', prSpec.number)
+            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq && this.items.delete(key)) {
+              this.itemWriteSeq.set(key, fetchSeq)
+              deletedCount += 1
+            }
+          }
+          for (const branchSpec of repoSpec.branches) {
+            const bKey = makeBranchPrCacheKey(repoSpec.owner, repoSpec.repo, branchSpec.headRefName)
+            if ((this.branchWriteSeq.get(bKey) ?? 0) <= fetchSeq) {
+              touchLru(this.branchPrs, bKey, { pr: null, fetchedAt }, MAX_CACHED_BRANCHES)
+              this.branchWriteSeq.set(bKey, fetchSeq)
+            }
+          }
           continue
         }
 
         for (const issueSpec of repoSpec.issues) {
+          const itemKey = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'issue', issueSpec.number)
+          if ((this.itemWriteSeq.get(itemKey) ?? 0) > fetchSeq) {
+            continue
+          }
           const node = repoData[issueSpec.alias] as Record<string, unknown> | null | undefined
           if (!node || typeof node !== 'object') {
+            if (this.items.delete(itemKey)) {
+              deletedCount += 1
+            }
+            this.itemWriteSeq.set(itemKey, fetchSeq)
             continue
           }
           const num = typeof node.number === 'number' ? node.number : issueSpec.number
@@ -806,18 +966,22 @@ export class GitHubCache {
             assignees,
             fetchedAt
           }
-          touchLru(
-            this.items,
-            makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'issue', num),
-            meta,
-            MAX_CACHED_ITEMS
-          )
+          touchLru(this.items, itemKey, meta, MAX_CACHED_ITEMS)
+          this.itemWriteSeq.set(itemKey, fetchSeq)
           updatedCount += 1
         }
 
         for (const prSpec of repoSpec.prs) {
+          const itemKey = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'pr', prSpec.number)
+          if ((this.itemWriteSeq.get(itemKey) ?? 0) > fetchSeq) {
+            continue
+          }
           const node = repoData[prSpec.alias] as Record<string, unknown> | null | undefined
           if (!node || typeof node !== 'object') {
+            if (this.items.delete(itemKey)) {
+              deletedCount += 1
+            }
+            this.itemWriteSeq.set(itemKey, fetchSeq)
             continue
           }
           const num = typeof node.number === 'number' ? node.number : prSpec.number
@@ -850,31 +1014,27 @@ export class GitHubCache {
             ciStatus: normalizeCiStatus(rollupState),
             fetchedAt
           }
-          touchLru(
-            this.items,
-            makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'pr', num),
-            meta,
-            MAX_CACHED_ITEMS
-          )
+          touchLru(this.items, itemKey, meta, MAX_CACHED_ITEMS)
+          this.itemWriteSeq.set(itemKey, fetchSeq)
           updatedCount += 1
         }
 
         for (const branchSpec of repoSpec.branches) {
+          const bKey = makeBranchPrCacheKey(repoSpec.owner, repoSpec.repo, branchSpec.headRefName)
+          if ((this.branchWriteSeq.get(bKey) ?? 0) > fetchSeq) {
+            continue
+          }
           const conn = repoData[branchSpec.alias] as { nodes?: unknown } | null | undefined
           const nodes = Array.isArray(conn?.nodes) ? conn.nodes : []
           const best = pickBestBranchPr(nodes, branchSpec.headRefName, fetchedAt)
-          touchLru(
-            this.branchPrs,
-            makeBranchPrCacheKey(repoSpec.owner, repoSpec.repo, branchSpec.headRefName),
-            best,
-            MAX_CACHED_BRANCHES
-          )
+          touchLru(this.branchPrs, bKey, { pr: best, fetchedAt }, MAX_CACHED_BRANCHES)
+          this.branchWriteSeq.set(bKey, fetchSeq)
         }
       }
 
       touchLru(
         this.scopeStates,
-        scopeKey,
+        cacheScopeKey,
         {
           lastFetchedAt: fetchedAt,
           refSignature: signature,
@@ -886,8 +1046,15 @@ export class GitHubCache {
         MAX_CACHED_SCOPES
       )
 
-      if (!this.disposed && (updatedCount > 0 || built.repoAliases.some((r) => r.branches.length > 0))) {
-        this.onCacheUpdated?.(scopeKey)
+      if (
+        !this.disposed &&
+        (updatedCount > 0 ||
+          deletedCount > 0 ||
+          prevState?.offline === true ||
+          prevState === null ||
+          built.repoAliases.some((r) => r.branches.length > 0))
+      ) {
+        this.onCacheUpdated?.(cacheScopeKey)
       }
     } catch (err) {
       if (this.disposed) {
@@ -896,7 +1063,7 @@ export class GitHubCache {
       if (err instanceof CliError && err.code === 'aborted') {
         return
       }
-      const prev = this.scopeStates.get(scopeKey)
+      const prev = this.scopeStates.get(cacheScopeKey)
       const consecutiveErrors = (prev?.consecutiveErrors ?? 0) + 1
       const backoffMs = Math.min(
         this.backoffMaxMs,
@@ -904,7 +1071,7 @@ export class GitHubCache {
       )
       touchLru(
         this.scopeStates,
-        scopeKey,
+        cacheScopeKey,
         {
           lastFetchedAt: prev?.lastFetchedAt ?? null,
           refSignature: prev?.refSignature ?? '',
@@ -915,7 +1082,7 @@ export class GitHubCache {
         },
         MAX_CACHED_SCOPES
       )
-      this.onCacheUpdated?.(scopeKey)
+      this.onCacheUpdated?.(cacheScopeKey)
     }
   }
 

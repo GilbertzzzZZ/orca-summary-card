@@ -262,6 +262,10 @@ function matchesCurrentThread(raw: RawOrcaReference, currentSessionId: string | 
   return false
 }
 
+function isSerializedTupleOrObject(text: string): boolean {
+  return text.startsWith('[') || text.startsWith('{')
+}
+
 function buildLabel(
   raw: RawOrcaReference,
   kind: ReferenceKind,
@@ -269,20 +273,27 @@ function buildLabel(
   title: string | null,
   fallbackId: string
 ): string {
-  const keyText = nonEmptyString(raw.identifier) ?? nonEmptyString(raw.key)
-  if (keyText) {
+  const identifier = nonEmptyString(raw.identifier)
+  if (identifier && !isSerializedTupleOrObject(identifier)) {
+    if (/^\d+$/.test(identifier)) {
+      return `#${identifier}`
+    }
+    return identifier
+  }
+  if (number !== null) {
+    return `#${number}`
+  }
+  const keyText = nonEmptyString(raw.key)
+  if (keyText && !isSerializedTupleOrObject(keyText)) {
     if (/^\d+$/.test(keyText)) {
       return `#${keyText}`
     }
     return keyText
   }
-  if (number !== null) {
-    return `#${number}`
-  }
   if (title) {
     return title
   }
-  if (fallbackId) {
+  if (fallbackId && !isSerializedTupleOrObject(fallbackId)) {
     return fallbackId
   }
   return kind === 'pr' ? 'PR' : 'Issue'
@@ -372,8 +383,12 @@ export async function readWorkspaceReferences(
   )
 
   if (response && typeof response === 'object' && response.ok === false) {
-    const errText = nonEmptyString(response.error) ?? 'orca reference list failed'
-    throw new Error(errText)
+    let errText = nonEmptyString(response.error)
+    if (!errText && response.error && typeof response.error === 'object') {
+      const errObj = response.error as { message?: unknown; code?: unknown }
+      errText = nonEmptyString(errObj.message) ?? nonEmptyString(errObj.code)
+    }
+    throw new Error(errText ?? 'orca reference list failed')
   }
 
   const rawList = response?.result?.references

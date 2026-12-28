@@ -175,12 +175,16 @@ describe('Core: GitHubCache', () => {
 
     releaseFirstFetch()
     await new Promise((resolve) => setTimeout(resolve, 10))
-    assert.deepEqual(updatedScopes, ['local::ws-1::workspace'])
+    assert.deepEqual(updatedScopes, ['ws:ws-1'])
 
-    // Subsequent read within 120s TTL hits cache with 0 extra gh calls.
+    // Switching threads within the same workspace or registering unrelated branches hits TTL with 0 extra gh calls.
+    cache.registerBranchTargets('ws-1', [
+      { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/issues' },
+      { repoPath: '/tmp/other', owner: 'acme', repo: 'other-repo', headRefName: 'feat/unrelated' }
+    ])
     nowMs += 30_000
     const cached = await cache.readBatch({
-      scopeKey: 'local::ws-1::workspace',
+      scopeKey: 'local::ws-1::sess-2',
       workspaceId: 'ws-1',
       refs
     })
@@ -190,16 +194,19 @@ describe('Core: GitHubCache', () => {
     const prMeta = cached.items.get(makeGitHubItemKey('acme', 'app', 'pr', 12))
     assert.equal(prMeta?.kind, 'pr')
     assert.equal(prMeta?.kind === 'pr' ? prMeta.ciStatus : null, 'FAIL')
-    // Branch PR lookup works synchronously from shared cache.
-    const branchPr = cache.lookupBranchPr('/tmp/acme-app', 'feat/issues')
+    // Branch PR lookup works synchronously from shared cache while fresh.
+    const branchPr = cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1')
     assert.equal(branchPr?.number, 12)
     assert.equal(branchPr?.state, 'OPEN')
 
-    // After TTL expires, a failing gh call enters offline backoff while preserving cached items!
+    // After TTL expires, expired branch PR returns null instead of stale badge.
     nowMs += 130_000
+    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1'), null)
+
+    // Failing gh call enters offline backoff while preserving cached items, and offline suppresses branch PR lookup.
     failNext = true
     const manualFail = await cache.readBatch({
-      scopeKey: 'local::ws-1::workspace',
+      scopeKey: 'local::ws-1::sess-2',
       workspaceId: 'ws-1',
       refs,
       manual: true
@@ -207,14 +214,129 @@ describe('Core: GitHubCache', () => {
     assert.equal(ghCalls, 2)
     assert.equal(manualFail.offline, true)
     assert.equal(manualFail.offlineReason, 'GitHub rate limited')
-    // Previously cached items remain available during offline fallback.
     assert.equal(manualFail.items.size, 2)
+    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1'), null)
 
-    // Within 60s backoff window, non-manual read does NOT hammer gh.
+    // Within 60s backoff window, switching to another thread in the same workspace still respects backoff.
     nowMs += 15_000
-    await cache.readBatch({ scopeKey: 'local::ws-1::workspace', workspaceId: 'ws-1', refs })
+    await cache.readBatch({ scopeKey: 'local::ws-1::sess-3', workspaceId: 'ws-1', refs })
     assert.equal(ghCalls, 2)
 
+    // Stale repoPath mappings are pruned when re-registering targets.
+    cache.registerBranchTargets('ws-1', [])
+    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues'), null)
+
+    cache.dispose()
+  })
+
+  it('extracts partial data from gh exit code 1 on single 404 and clears stale 404 items', async () => {
+    let nowMs = 50_000
+    let ghCalls = 0
+    let return404ForIssue11 = false
+
+    const cache = new GitHubCache({
+      now: () => nowMs,
+      ttlMs: 120_000,
+      runCommand: async () => {
+        ghCalls += 1
+        if (return404ForIssue11) {
+          // Real `gh api graphql` behavior: exits 1 with partial `data` + `errors` on stdout!
+          throw new CliError('exec_failed', 'Command gh exited with code 1', {
+            command: 'gh',
+            args: ['api', 'graphql'],
+            exitCode: 1,
+            stdout: JSON.stringify({
+              data: {
+                r0: {
+                  i0: null,
+                  p0: {
+                    number: 12,
+                    title: 'Still valid PR',
+                    state: 'OPEN',
+                    isDraft: false,
+                    url: 'https://github.com/acme/app/pull/12',
+                    updatedAt: '2026-12-28T12:00:00Z',
+                    headRefName: 'feat/issues',
+                    commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] }
+                  }
+                }
+              },
+              errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue with the number of 11.' }]
+            }),
+            stderr: 'gh: Could not resolve to an Issue with the number of 11.'
+          })
+        }
+        return {
+          stdout: JSON.stringify({
+            data: {
+              r0: {
+                i0: {
+                  number: 11,
+                  title: 'Initially existing issue',
+                  state: 'OPEN',
+                  url: 'https://github.com/acme/app/issues/11',
+                  updatedAt: '2026-12-28T10:00:00Z',
+                  comments: { totalCount: 2 },
+                  assignees: { nodes: [] }
+                },
+                p0: {
+                  number: 12,
+                  title: 'Initial PR',
+                  state: 'OPEN',
+                  isDraft: false,
+                  url: 'https://github.com/acme/app/pull/12',
+                  updatedAt: '2026-12-28T11:00:00Z',
+                  headRefName: 'feat/issues',
+                  commits: { nodes: [{ commit: { statusCheckRollup: { state: 'PENDING' } } }] }
+                }
+              }
+            }
+          }),
+          stderr: '',
+          exitCode: 0,
+          durationMs: 20,
+          commandUsed: 'gh'
+        }
+      }
+    })
+
+    const refs = [
+      { owner: 'acme', repo: 'app', kind: 'issue' as const, number: 11 },
+      { owner: 'acme', repo: 'app', kind: 'pr' as const, number: 12 }
+    ]
+
+    const first = await cache.readBatch({
+      scopeKey: 'local::ws-partial::sess-1',
+      workspaceId: 'ws-partial',
+      refs,
+      manual: true
+    })
+    assert.equal(first.offline, false)
+    assert.equal(first.items.size, 2)
+
+    // Issue 11 becomes 404 while PR 12 succeeds; gh exits 1 with partial data.
+    return404ForIssue11 = true
+    nowMs += 130_000
+    const second = await cache.readBatch({
+      scopeKey: 'local::ws-partial::sess-1',
+      workspaceId: 'ws-partial',
+      refs,
+      manual: true
+    })
+    assert.equal(second.offline, false)
+    assert.equal(second.items.has(makeGitHubItemKey('acme', 'app', 'issue', 11)), false)
+    const pr12 = second.items.get(makeGitHubItemKey('acme', 'app', 'pr', 12))
+    assert.equal(pr12?.title, 'Still valid PR')
+    assert.equal(pr12?.kind === 'pr' ? pr12.ciStatus : null, 'OK')
+
+    // Subsequent poll within TTL uses negative cache for 404 issue #11 without re-running gh.
+    nowMs += 10_000
+    await cache.readBatch({
+      scopeKey: 'local::ws-partial::sess-1',
+      workspaceId: 'ws-partial',
+      refs
+    })
+    assert.equal(ghCalls, 2)
     cache.dispose()
   })
 })

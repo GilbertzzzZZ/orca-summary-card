@@ -133,6 +133,8 @@ function touchBoundedMap<V>(map: Map<string, V>, key: string, value: V, cap: num
   }
 }
 
+const MAX_EXPANDED_SCOPES = 50
+
 export function createIssuesAndPrsView(
   options: IssuesAndPrsViewOptions = {}
 ): BlockView<IssuesAndPrsBlockData> {
@@ -140,6 +142,8 @@ export function createIssuesAndPrsView(
   const prsExpandedByScope = new Map<string, boolean>()
   const clearedReadCounts = new Map<string, number>()
   let storageWriteChain: Promise<void> = Promise.resolve()
+  let activeDraw: (() => void) | null = null
+  let refreshInFlight = false
 
   function getEffectiveUnread(issue: IssueItemViewModel): number {
     if (!issue.readKey || issue.commentCount === null || issue.unreadCount <= 0) {
@@ -207,8 +211,7 @@ export function createIssuesAndPrsView(
   function renderIssueRow(
     doc: Document,
     issue: IssueItemViewModel,
-    helpers: BlockViewHelpers,
-    onReadCleared: () => void
+    helpers: BlockViewHelpers
   ): HTMLElement {
     const safeUrl = isSafeExternalUrl(issue.url) ? issue.url : null
     const tooltip = buildTooltip(issue.title, issue.label, issue.updatedAt)
@@ -289,14 +292,16 @@ export function createIssuesAndPrsView(
           void Promise.resolve(openPromise).then(
             (res) => {
               if (res?.opened === true) {
+                const prevCleared = clearedReadCounts.get(readKey) ?? 0
+                const nextCleared = Math.max(prevCleared, commentCount)
                 touchBoundedMap(
                   clearedReadCounts,
                   readKey,
-                  commentCount,
+                  nextCleared,
                   MAX_READ_STATE_ENTRIES
                 )
-                onReadCleared()
-                void persistIssueRead(readKey, commentCount, helpers)
+                activeDraw?.()
+                void persistIssueRead(readKey, nextCleared, helpers)
               }
             },
             () => {
@@ -403,6 +408,29 @@ export function createIssuesAndPrsView(
           root.removeChild(root.firstChild)
         }
 
+        const toolbar = doc.createElement('div')
+        toolbar.className = 'sc-ip-toolbar'
+
+        const refreshBtn = doc.createElement('button')
+        refreshBtn.className = 'sc-ip-refresh'
+        refreshBtn.setAttribute('type', 'button')
+        refreshBtn.setAttribute('data-action', 'refresh')
+        refreshBtn.setAttribute('title', 'Refresh Issues & PRs')
+        refreshBtn.textContent = data.refreshing ? '…' : '↻'
+        refreshBtn.addEventListener('click', () => {
+          if (refreshInFlight) {
+            return
+          }
+          refreshInFlight = true
+          void Promise.resolve(helpers.requestRefresh('issues-and-prs'))
+            .catch(() => {})
+            .finally(() => {
+              refreshInFlight = false
+            })
+        })
+        toolbar.appendChild(refreshBtn)
+        root.appendChild(toolbar)
+
         if (data.offline && !hasShellDegradedBanner) {
           const offlineEl = doc.createElement('div')
           offlineEl.className = 'sc-ip-offline'
@@ -420,7 +448,7 @@ export function createIssuesAndPrsView(
           const expanded = issuesExpandedByScope.get(scopeKey) ?? false
           const visibleIssues = expanded ? data.issues : data.issues.slice(0, 1)
           for (const issue of visibleIssues) {
-            issuesGroup.appendChild(renderIssueRow(doc, issue, helpers, draw))
+            issuesGroup.appendChild(renderIssueRow(doc, issue, helpers))
           }
 
           if (data.issues.length > 1) {
@@ -432,7 +460,7 @@ export function createIssuesAndPrsView(
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
             toggleBtn.textContent = expanded ? '^ Show less' : `v Show ${hiddenCount} more`
             toggleBtn.addEventListener('click', () => {
-              issuesExpandedByScope.set(scopeKey, !expanded)
+              touchBoundedMap(issuesExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()
             })
             issuesGroup.appendChild(toggleBtn)
@@ -462,7 +490,7 @@ export function createIssuesAndPrsView(
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
             toggleBtn.textContent = expanded ? '^ Show less' : `v Show ${hiddenCount} more`
             toggleBtn.addEventListener('click', () => {
-              prsExpandedByScope.set(scopeKey, !expanded)
+              touchBoundedMap(prsExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()
             })
             prsGroup.appendChild(toggleBtn)
@@ -472,6 +500,7 @@ export function createIssuesAndPrsView(
         }
       }
 
+      activeDraw = draw
       draw()
       container.appendChild(root)
     }
