@@ -1,0 +1,390 @@
+import {
+  buildScopeKey,
+  type ActiveScope,
+  type QuotaSummarySnapshot,
+  type SharedReadBus,
+  type ThreadIdentityPatch,
+  type Unsubscribe
+} from './block-contract.ts'
+
+export interface WorkspaceContextInput {
+  readonly workspaceId?: string | null
+  readonly branch?: string | null
+  readonly displayName?: string | null
+}
+
+export interface WorkspaceListEntryInput {
+  readonly id: string
+  readonly name: string
+  readonly path: string
+  readonly branch: string | null
+  readonly hostId: string | null
+}
+
+export interface ContextBusHostAdapter {
+  readContext(): Promise<WorkspaceContextInput | null>
+  listWorkspaces(): Promise<readonly WorkspaceListEntryInput[]>
+  onWorkspaceChanged(listener: (ctx: WorkspaceContextInput | null) => void): Unsubscribe
+  onWorkspaceRemoved?(listener: (payload: { workspaceId?: string; workspaceListId?: string }) => void): Unsubscribe
+}
+
+function safeDecodeComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+export function isRemoteHostId(hostId: string | null): boolean {
+  if (!hostId || hostId === 'local') {
+    return false
+  }
+  return hostId.startsWith('runtime:') || hostId.startsWith('ssh:')
+}
+
+/**
+ * Resolves a human-readable host label.
+ * Per Orca workspace.list contract, `hostId: null` on a known indexed workspace entry
+ * denotes a local machine workspace; only an unindexed workspace has unknown host identity.
+ */
+export function resolveHostLabel(hostId: string | null, indexedEntry: boolean = true): string {
+  if (hostId === 'local') {
+    return 'local'
+  }
+  if (!hostId) {
+    return indexedEntry ? 'local' : 'unknown'
+  }
+  if (hostId.startsWith('runtime:')) {
+    const label = safeDecodeComponent(hostId.slice('runtime:'.length).trim())
+    return label ? `remote (${label})` : 'remote'
+  }
+  if (hostId.startsWith('ssh:')) {
+    const label = safeDecodeComponent(hostId.slice('ssh:'.length).trim())
+    return label || 'remote'
+  }
+  return hostId
+}
+
+export function extractLocalWorkspacePath(
+  workspaceId: string | null,
+  explicitPath: string | null,
+  hostId: string | null,
+  hostConfirmedLocal: boolean = true
+): string | null {
+  if (!hostConfirmedLocal || isRemoteHostId(hostId)) {
+    return null
+  }
+  const candidate =
+    explicitPath && explicitPath.trim() !== ''
+      ? explicitPath.trim()
+      : workspaceId && workspaceId.includes('::')
+        ? workspaceId.slice(workspaceId.indexOf('::') + 2).trim()
+        : ''
+  if (!candidate) {
+    return null
+  }
+  const isRooted = /^(?:[A-Za-z]:[\\/]|\/)/.test(candidate) && !/^[\\/]{2}/.test(candidate)
+  return isRooted ? candidate : null
+}
+
+function createRuntimeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `rt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function makeInitialScope(runtimeId: string): ActiveScope {
+  return {
+    runtimeId,
+    workspaceId: null,
+    workspaceName: null,
+    workspacePath: null,
+    branch: null,
+    hostId: null,
+    hostLabel: 'local',
+    isRemote: false,
+    hostConfirmedLocal: true,
+    sessionId: null,
+    sessionTitle: null,
+    agent: null,
+    scopeKey: buildScopeKey({ hostId: null, workspaceId: null, sessionId: null }),
+    generation: 0
+  }
+}
+
+/**
+ * Authoritative workspace/host/thread scope state and cross-block read-only bus.
+ * Owned by core so no block depends on another block's collector health.
+ */
+export class ContextBus implements SharedReadBus {
+  readonly runtimeId: string
+  private scope: ActiveScope
+  private quotaSummary: QuotaSummarySnapshot | null = null
+  private workspaceIndex = new Map<string, WorkspaceListEntryInput>()
+  private readonly scopeListeners = new Set<(scope: ActiveScope) => void>()
+  private readonly quotaListeners = new Set<(summary: QuotaSummarySnapshot | null) => void>()
+  private readonly disposables: Unsubscribe[] = []
+  private readonly removedDuringRefresh = new Set<string>()
+  private syncToken = 0
+  private disposed = false
+
+  constructor(runtimeId?: string) {
+    this.runtimeId = runtimeId ?? createRuntimeId()
+    this.scope = makeInitialScope(this.runtimeId)
+  }
+
+  getScope(): ActiveScope {
+    return this.scope
+  }
+
+  onScopeChange(listener: (scope: ActiveScope) => void): Unsubscribe {
+    this.scopeListeners.add(listener)
+    return () => {
+      this.scopeListeners.delete(listener)
+    }
+  }
+
+  getQuotaSummary(): QuotaSummarySnapshot | null {
+    return this.quotaSummary
+  }
+
+  setQuotaSummary(summary: QuotaSummarySnapshot | null): void {
+    if (this.disposed) {
+      return
+    }
+    this.quotaSummary = summary
+    for (const listener of this.quotaListeners) {
+      try {
+        listener(summary)
+      } catch {
+        // Isolate subscriber failures so one block never breaks others.
+      }
+    }
+  }
+
+  onQuotaSummaryChange(listener: (summary: QuotaSummarySnapshot | null) => void): Unsubscribe {
+    this.quotaListeners.add(listener)
+    return () => {
+      this.quotaListeners.delete(listener)
+    }
+  }
+
+  async start(host: ContextBusHostAdapter): Promise<void> {
+    this.cleanupSubscriptions()
+    this.disposed = false
+    const startToken = ++this.syncToken
+    await this.refreshWorkspaceIndex(host, startToken)
+    if (this.disposed || startToken !== this.syncToken) {
+      return
+    }
+    try {
+      const initial = await host.readContext()
+      if (this.disposed || startToken !== this.syncToken) {
+        return
+      }
+      this.applyWorkspaceContext(initial)
+    } catch {
+      // Soft fallback to initial empty scope; events will update later.
+    }
+
+    const unsubChanged = host.onWorkspaceChanged((ctx) => {
+      if (this.disposed) {
+        return
+      }
+      const token = ++this.syncToken
+      this.applyWorkspaceContext(ctx)
+      const wsId = ctx?.workspaceId ?? null
+      if (wsId && !this.workspaceIndex.has(wsId)) {
+        void this.refreshWorkspaceIndex(host, token).then((updated) => {
+          if (updated && !this.disposed && token === this.syncToken) {
+            this.applyWorkspaceContext(ctx)
+          }
+        })
+      }
+    })
+    this.disposables.push(unsubChanged)
+
+    if (host.onWorkspaceRemoved) {
+      const unsubRemoved = host.onWorkspaceRemoved((payload) => {
+        if (this.disposed) {
+          return
+        }
+        const removedIds = [payload.workspaceId, payload.workspaceListId].filter(
+          (id): id is string => typeof id === 'string' && id.length > 0
+        )
+        for (const id of removedIds) {
+          this.workspaceIndex.delete(id)
+          this.removedDuringRefresh.add(id)
+        }
+        // Only invalidate in-flight refresh when the active workspace itself is removed,
+        // so removing an unrelated workspace A never cancels B's pending index refresh.
+        if (this.scope.workspaceId && removedIds.includes(this.scope.workspaceId)) {
+          this.syncToken += 1
+          this.applyWorkspaceContext(null)
+        }
+      })
+      this.disposables.push(unsubRemoved)
+    }
+  }
+
+  applyWorkspaceContext(ctx: WorkspaceContextInput | null): boolean {
+    if (this.disposed) {
+      return false
+    }
+    const workspaceId = ctx?.workspaceId ?? null
+    const entry = workspaceId ? this.workspaceIndex.get(workspaceId) ?? null : null
+    const hasWorkspace = workspaceId !== null
+    const indexed = entry !== null
+    const hostId = indexed ? (entry.hostId ?? 'local') : null
+    const isRemote = hasWorkspace ? (!indexed || isRemoteHostId(hostId)) : false
+    // Fail-closed: an unindexed workspace's host is unknown, never assume local filesystem access.
+    const hostConfirmedLocal = !hasWorkspace || (indexed && !isRemote)
+    const hostLabel = !hasWorkspace ? 'local' : resolveHostLabel(hostId, indexed)
+    const workspaceName = ctx?.displayName ?? entry?.name ?? null
+    const branch = ctx?.branch ?? entry?.branch ?? null
+    const workspacePath = extractLocalWorkspacePath(
+      workspaceId,
+      entry?.path ?? null,
+      hostId,
+      hostConfirmedLocal
+    )
+
+    const workspaceChanged =
+      workspaceId !== this.scope.workspaceId ||
+      hostId !== this.scope.hostId ||
+      hostConfirmedLocal !== this.scope.hostConfirmedLocal
+    const nextSessionId = workspaceChanged ? null : this.scope.sessionId
+    const nextSessionTitle = workspaceChanged ? null : this.scope.sessionTitle
+    const nextAgent = workspaceChanged ? null : this.scope.agent
+
+    return this.commitScope({
+      runtimeId: this.runtimeId,
+      workspaceId,
+      workspaceName,
+      workspacePath,
+      branch,
+      hostId,
+      hostLabel,
+      isRemote,
+      hostConfirmedLocal,
+      sessionId: nextSessionId,
+      sessionTitle: nextSessionTitle,
+      agent: nextAgent
+    })
+  }
+
+  updateThreadIdentity(
+    expectedWorkspaceId: string | null,
+    expectedGeneration: number,
+    patch: ThreadIdentityPatch
+  ): boolean {
+    if (this.disposed) {
+      return false
+    }
+    if (
+      this.scope.workspaceId !== expectedWorkspaceId ||
+      this.scope.generation !== expectedGeneration ||
+      !this.scope.hostConfirmedLocal ||
+      this.scope.isRemote
+    ) {
+      return false
+    }
+    return this.commitScope({
+      runtimeId: this.runtimeId,
+      workspaceId: this.scope.workspaceId,
+      workspaceName: this.scope.workspaceName,
+      workspacePath: this.scope.workspacePath,
+      branch: this.scope.branch,
+      hostId: this.scope.hostId,
+      hostLabel: this.scope.hostLabel,
+      isRemote: this.scope.isRemote,
+      hostConfirmedLocal: this.scope.hostConfirmedLocal,
+      sessionId: patch.sessionId,
+      sessionTitle: patch.sessionTitle,
+      agent: patch.agent
+    })
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.syncToken += 1
+    this.cleanupSubscriptions()
+  }
+
+  private cleanupSubscriptions(): void {
+    while (this.disposables.length > 0) {
+      const fn = this.disposables.pop()
+      try {
+        fn?.()
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  private async refreshWorkspaceIndex(
+    host: ContextBusHostAdapter,
+    expectedToken: number
+  ): Promise<boolean> {
+    this.removedDuringRefresh.clear()
+    try {
+      const list = await host.listWorkspaces()
+      if (this.disposed || expectedToken !== this.syncToken) {
+        return false
+      }
+      const next = new Map<string, WorkspaceListEntryInput>()
+      for (const item of list) {
+        if (!this.removedDuringRefresh.has(item.id)) {
+          next.set(item.id, item)
+        }
+      }
+      this.removedDuringRefresh.clear()
+      this.workspaceIndex = next
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  private commitScope(nextFields: Omit<ActiveScope, 'scopeKey' | 'generation'>): boolean {
+    const scopeKey = buildScopeKey({
+      hostId: nextFields.hostId ?? (nextFields.hostConfirmedLocal ? 'local' : 'unindexed'),
+      workspaceId: nextFields.workspaceId,
+      sessionId: nextFields.sessionId
+    })
+    const prev = this.scope
+    const unchanged =
+      prev.workspaceId === nextFields.workspaceId &&
+      prev.workspaceName === nextFields.workspaceName &&
+      prev.workspacePath === nextFields.workspacePath &&
+      prev.branch === nextFields.branch &&
+      prev.hostId === nextFields.hostId &&
+      prev.hostLabel === nextFields.hostLabel &&
+      prev.isRemote === nextFields.isRemote &&
+      prev.hostConfirmedLocal === nextFields.hostConfirmedLocal &&
+      prev.sessionId === nextFields.sessionId &&
+      prev.sessionTitle === nextFields.sessionTitle &&
+      prev.agent === nextFields.agent &&
+      prev.scopeKey === scopeKey
+
+    if (unchanged) {
+      return false
+    }
+
+    this.scope = {
+      ...nextFields,
+      scopeKey,
+      generation: prev.generation + 1
+    }
+    for (const listener of this.scopeListeners) {
+      try {
+        listener(this.scope)
+      } catch {
+        // Isolate subscriber failures.
+      }
+    }
+    return true
+  }
+}
