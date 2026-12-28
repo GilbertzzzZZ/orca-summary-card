@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  buildBatchGraphQlQuery,
+  GitHubCache,
+  makeGitHubItemKey,
+  parseGitHubReferenceUrl,
+  parseGitHubRepoUrl
+} from '../../src/core/github-cache.ts'
+import { CliError } from '../../src/core/orca-cli.ts'
+
+describe('Core: GitHubCache', () => {
+  it('parses GitHub HTTPS/SSH repo remotes and issue/PR URLs safely', () => {
+    assert.deepEqual(parseGitHubRepoUrl('https://github.com/acme-org/acme-app.git'), {
+      owner: 'acme-org',
+      repo: 'acme-app'
+    })
+    assert.deepEqual(parseGitHubRepoUrl('git@github.com:acme-org/acme-app.git'), {
+      owner: 'acme-org',
+      repo: 'acme-app'
+    })
+    assert.equal(parseGitHubRepoUrl('https://gitlab.example.com/acme/app.git'), null)
+
+    assert.deepEqual(parseGitHubReferenceUrl('https://github.com/acme/app/issues/11'), {
+      owner: 'acme',
+      repo: 'app',
+      kind: 'issue',
+      number: 11
+    })
+    assert.deepEqual(parseGitHubReferenceUrl('https://github.com/acme/app/pull/42/files'), {
+      owner: 'acme',
+      repo: 'app',
+      kind: 'pr',
+      number: 42
+    })
+    assert.equal(parseGitHubReferenceUrl('https://github.com/acme/app/discussions/5'), null)
+  })
+
+  it('batches issues, PRs, and co-located branch PRs into one parameterized GraphQL query and obeys zero-extra-request constraint', () => {
+    // Zero refs -> null query even when branch targets exist.
+    assert.equal(
+      buildBatchGraphQlQuery([], [
+        { repoPath: '/tmp/app', owner: 'acme', repo: 'app', headRefName: 'feat/x' }
+      ]),
+      null
+    )
+
+    const built = buildBatchGraphQlQuery(
+      [
+        { owner: 'acme', repo: 'app', kind: 'issue', number: 11 },
+        { owner: 'acme', repo: 'app', kind: 'pr', number: 12 }
+      ],
+      [
+        { repoPath: '/tmp/app', owner: 'acme', repo: 'app', headRefName: 'feat/card' },
+        // Different repo with no refs must NOT be attached!
+        { repoPath: '/tmp/other', owner: 'acme', repo: 'other-repo', headRefName: 'feat/ignored' }
+      ]
+    )
+
+    assert.ok(built)
+    assert.equal(built.repoAliases.length, 1)
+    assert.equal(built.repoAliases[0]?.issues.length, 1)
+    assert.equal(built.repoAliases[0]?.prs.length, 1)
+    assert.equal(built.repoAliases[0]?.branches.length, 1)
+    // Branch name passed via -f variable, never raw-interpolated into query string.
+    assert.ok(built.args.includes('r0b0=feat/card'))
+    assert.equal(built.query.includes('feat/card'), false)
+    assert.equal(built.query.includes('other-repo'), false)
+  })
+
+  it('enforces TTL hits, single-flight dedup, branch PR lookup, partial GraphQL error tolerance, and offline backoff', async () => {
+    let nowMs = 10_000
+    let ghCalls = 0
+    const updatedScopes: string[] = []
+    let releaseFirstFetch!: () => void
+    let failNext = false
+
+    const cache = new GitHubCache({
+      now: () => nowMs,
+      ttlMs: 120_000,
+      backoffBaseMs: 60_000,
+      onCacheUpdated: (scopeKey) => updatedScopes.push(scopeKey),
+      runCommand: async () => {
+        ghCalls += 1
+        if (failNext) {
+          throw new CliError('exec_failed', 'rate limit exceeded', {
+            command: 'gh',
+            args: ['api', 'graphql'],
+            stderr: 'API rate limit exceeded'
+          })
+        }
+        if (ghCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstFetch = resolve
+          })
+        }
+        return {
+          stdout: JSON.stringify({
+            data: {
+              r0: {
+                i0: {
+                  number: 11,
+                  title: 'Fix sidebar spacing',
+                  state: 'OPEN',
+                  url: 'https://github.com/acme/app/issues/11',
+                  updatedAt: '2026-12-28T10:00:00Z',
+                  comments: { totalCount: 8 },
+                  assignees: { nodes: [{ login: 'alice' }] }
+                },
+                p0: {
+                  number: 12,
+                  title: 'Add issues and PRs block',
+                  state: 'OPEN',
+                  isDraft: false,
+                  url: 'https://github.com/acme/app/pull/12',
+                  updatedAt: '2026-12-28T11:00:00Z',
+                  headRefName: 'feat/issues',
+                  commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] }
+                },
+                // Simulate a 404 PR returning null alongside partial GraphQL errors.
+                p1: null,
+                b0: {
+                  nodes: [
+                    {
+                      number: 12,
+                      url: 'https://github.com/acme/app/pull/12',
+                      state: 'OPEN',
+                      isDraft: false,
+                      headRefName: 'feat/issues',
+                      updatedAt: '2026-12-28T11:00:00Z'
+                    }
+                  ]
+                }
+              }
+            },
+            errors: [{ message: 'Could not resolve to a PullRequest with the number of 999.' }]
+          }),
+          stderr: '',
+          exitCode: 0,
+          durationMs: 25,
+          commandUsed: 'gh'
+        }
+      }
+    })
+
+    // Register branch target first.
+    cache.registerBranchTargets('ws-1', [
+      { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/issues' }
+    ])
+
+    // Zero GitHub refs => zero gh calls!
+    const emptyRes = await cache.readBatch({
+      scopeKey: 'local::ws-1::workspace',
+      workspaceId: 'ws-1',
+      refs: []
+    })
+    assert.equal(ghCalls, 0)
+    assert.equal(emptyRes.items.size, 0)
+    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues'), null)
+
+    const refs = [
+      { owner: 'acme', repo: 'app', kind: 'issue' as const, number: 11 },
+      { owner: 'acme', repo: 'app', kind: 'pr' as const, number: 12 },
+      { owner: 'acme', repo: 'app', kind: 'pr' as const, number: 999 }
+    ]
+
+    // Two concurrent cold reads share a single in-flight gh call.
+    const [cold1, cold2] = await Promise.all([
+      cache.readBatch({ scopeKey: 'local::ws-1::workspace', workspaceId: 'ws-1', refs }),
+      cache.readBatch({ scopeKey: 'local::ws-1::workspace', workspaceId: 'ws-1', refs })
+    ])
+    assert.equal(ghCalls, 1)
+    assert.equal(cold1.refreshing, true)
+    assert.equal(cold2.refreshing, true)
+
+    releaseFirstFetch()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.deepEqual(updatedScopes, ['local::ws-1::workspace'])
+
+    // Subsequent read within 120s TTL hits cache with 0 extra gh calls.
+    nowMs += 30_000
+    const cached = await cache.readBatch({
+      scopeKey: 'local::ws-1::workspace',
+      workspaceId: 'ws-1',
+      refs
+    })
+    assert.equal(ghCalls, 1)
+    assert.equal(cached.offline, false)
+    assert.equal(cached.items.get(makeGitHubItemKey('acme', 'app', 'issue', 11))?.title, 'Fix sidebar spacing')
+    const prMeta = cached.items.get(makeGitHubItemKey('acme', 'app', 'pr', 12))
+    assert.equal(prMeta?.kind, 'pr')
+    assert.equal(prMeta?.kind === 'pr' ? prMeta.ciStatus : null, 'FAIL')
+    // Branch PR lookup works synchronously from shared cache.
+    const branchPr = cache.lookupBranchPr('/tmp/acme-app', 'feat/issues')
+    assert.equal(branchPr?.number, 12)
+    assert.equal(branchPr?.state, 'OPEN')
+
+    // After TTL expires, a failing gh call enters offline backoff while preserving cached items!
+    nowMs += 130_000
+    failNext = true
+    const manualFail = await cache.readBatch({
+      scopeKey: 'local::ws-1::workspace',
+      workspaceId: 'ws-1',
+      refs,
+      manual: true
+    })
+    assert.equal(ghCalls, 2)
+    assert.equal(manualFail.offline, true)
+    assert.equal(manualFail.offlineReason, 'GitHub rate limited')
+    // Previously cached items remain available during offline fallback.
+    assert.equal(manualFail.items.size, 2)
+
+    // Within 60s backoff window, non-manual read does NOT hammer gh.
+    nowMs += 15_000
+    await cache.readBatch({ scopeKey: 'local::ws-1::workspace', workspaceId: 'ws-1', refs })
+    assert.equal(ghCalls, 2)
+
+    cache.dispose()
+  })
+})
