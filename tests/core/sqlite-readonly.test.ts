@@ -379,7 +379,7 @@ describe('read-only enforcement and bounded queries', () => {
       }
       return queryBoundedRows<{ id: number; body: string }>(
         spiedDb,
-        'SELECT id, body FROM blobs ORDER BY id;',
+        '-- leading line comment\n/* block comment */ SELECT id, body FROM blobs ORDER BY id -- trailing comment',
         [],
         { maxRows: 1, maxPayloadBytes: 1024 }
       )

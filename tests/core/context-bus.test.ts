@@ -225,4 +225,59 @@ describe('ContextBus', () => {
     assert.equal(bus.getScope().sessionId, 'sess-1')
     bus.dispose()
   })
+
+  it('removing unrelated workspace A never cancels workspace B pending index refresh', async () => {
+    const bus = new ContextBus()
+    let onChanged: ((ctx: WorkspaceContextInput | null) => void) | null = null
+    let onRemoved: ((payload: { workspaceId?: string; workspaceListId?: string }) => void) | null = null
+    let listCalls = 0
+    const refreshForB = createDeferred<readonly WorkspaceListEntryInput[]>()
+
+    await bus.start({
+      async readContext() {
+        return { workspaceId: 'ws-a', displayName: 'A', branch: 'main' }
+      },
+      async listWorkspaces() {
+        listCalls += 1
+        if (listCalls === 1) {
+          return [{ id: 'ws-a', name: 'A', path: '/tmp/a', branch: 'main', hostId: 'local' }]
+        }
+        return refreshForB.promise
+      },
+      onWorkspaceChanged(listener) {
+        onChanged = listener
+        return () => undefined
+      },
+      onWorkspaceRemoved(listener) {
+        onRemoved = listener
+        return () => undefined
+      }
+    })
+
+    // Switch to unindexed workspace B (starts async index refresh).
+    onChanged!({ workspaceId: 'ws-b', displayName: 'B', branch: 'feat' })
+    assert.equal(bus.getScope().workspaceId, 'ws-b')
+    assert.equal(bus.getScope().hostConfirmedLocal, false)
+
+    // Remove unrelated workspace A while B's refresh is still in flight.
+    onRemoved!({ workspaceId: 'ws-a' })
+    assert.equal(bus.getScope().workspaceId, 'ws-b')
+
+    // B's refresh completes (even if stale list still mentions A): B becomes confirmed local, A stays removed.
+    refreshForB.resolve([
+      { id: 'ws-a', name: 'A', path: '/tmp/a', branch: 'main', hostId: 'local' },
+      { id: 'ws-b', name: 'B', path: '/tmp/b', branch: 'feat', hostId: 'local' }
+    ])
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(bus.getScope().workspaceId, 'ws-b')
+    assert.equal(bus.getScope().hostConfirmedLocal, true)
+    assert.equal(bus.getScope().isRemote, false)
+    assert.equal(bus.getScope().workspacePath, '/tmp/b')
+
+    // Switching back to removed ws-a treats it as unindexed (not resurrected from stale list).
+    onChanged!({ workspaceId: 'ws-a', displayName: 'A', branch: 'main' })
+    assert.equal(bus.getScope().hostConfirmedLocal, false)
+    bus.dispose()
+  })
 })

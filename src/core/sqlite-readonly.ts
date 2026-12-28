@@ -308,19 +308,39 @@ function estimateRowBytes(row: SqliteRow): number {
   return total
 }
 
+function stripLeadingSqlComments(sql: string): string {
+  let rest = sql.trimStart()
+  while (rest.length > 0) {
+    if (rest.startsWith('--')) {
+      const nl = rest.indexOf('\n')
+      rest = nl === -1 ? '' : rest.slice(nl + 1).trimStart()
+      continue
+    }
+    if (rest.startsWith('/*')) {
+      const end = rest.indexOf('*/', 2)
+      rest = end === -1 ? '' : rest.slice(end + 2).trimStart()
+      continue
+    }
+    break
+  }
+  return rest
+}
+
 function stripTrailingSemicolon(sql: string): string {
   return sql.trim().replace(/;\s*$/, '')
 }
 
 function isWrappableSelect(trimmedSql: string): boolean {
-  return /^(?:SELECT|WITH)\b/i.test(trimmedSql) && !trimmedSql.includes(';')
+  const withoutLeading = stripLeadingSqlComments(trimmedSql)
+  return /^(?:SELECT|WITH)\b/i.test(withoutLeading) && !trimmedSql.includes(';')
 }
 
 /**
  * Iterates query results row-by-row and stops immediately once either the row
- * count or payload byte budget is exceeded. For SELECT/WITH queries, enforces
- * SQL-level `LIMIT` and a 0-payload `SELECT 1 ... LIMIT 1 OFFSET ?` probe so
- * an oversized `(maxRows + 1)`-th row is never materialized into memory.
+ * count or payload byte budget is exceeded. For SELECT/WITH queries (including
+ * queries with leading/trailing SQL comments), enforces SQL-level `LIMIT` and a
+ * 0-payload `SELECT 1 ... LIMIT 1 OFFSET ?` probe so an oversized `(maxRows + 1)`-th
+ * row is never materialized into memory.
  */
 export function queryBoundedRows<T extends SqliteRow = SqliteRow>(
   db: SqliteDatabaseLike,
@@ -341,7 +361,7 @@ export function queryBoundedRows<T extends SqliteRow = SqliteRow>(
 
   if (isWrappableSelect(trimmedSql)) {
     if (maxRows > 0) {
-      const boundedStmt = db.prepare(`SELECT * FROM (${trimmedSql}) LIMIT ?`)
+      const boundedStmt = db.prepare(`SELECT * FROM (\n${trimmedSql}\n) LIMIT ?`)
       for (const row of boundedStmt.iterate(...params, maxRows)) {
         const rowBytes = estimateRowBytes(row)
         if (bytesRead + rowBytes > maxPayloadBytes) {
@@ -354,7 +374,7 @@ export function queryBoundedRows<T extends SqliteRow = SqliteRow>(
     }
 
     if (!truncated && rows.length === maxRows) {
-      const probeStmt = db.prepare(`SELECT 1 AS _more FROM (${trimmedSql}) LIMIT 1 OFFSET ?`)
+      const probeStmt = db.prepare(`SELECT 1 AS _more FROM (\n${trimmedSql}\n) LIMIT 1 OFFSET ?`)
       for (const _probe of probeStmt.iterate(...params, maxRows)) {
         truncated = true
         break

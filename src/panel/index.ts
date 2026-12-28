@@ -114,6 +114,9 @@ export class PanelShell {
   private noticeEl: HTMLElement | null = null
   private currentScope: ActiveScope | null = null
   private workerRuntimeId: string | null = null
+  private readonly retiredRuntimeIds = new Set<string>()
+  private restartEpoch = 0
+  private loadSeq = 0
   private started = false
   private disposed = false
   private leaseGeneration = 0
@@ -194,7 +197,11 @@ export class PanelShell {
         if (!parsed) {
           return
         }
-        if (this.observeWorkerRuntimeId(parsed.runtimeId)) {
+        const rtStatus = this.observeWorkerRuntimeId(parsed.runtimeId)
+        if (rtStatus === 'stale') {
+          return
+        }
+        if (rtStatus === 'restarted') {
           void this.loadInitialSnapshots()
         }
         this.renderBlock(parsed.snapshot.blockId, parsed.snapshot)
@@ -206,9 +213,12 @@ export class PanelShell {
         if (!parsed) {
           return
         }
-        const restarted = this.observeWorkerRuntimeId(parsed.runtimeId ?? parsed.scope.runtimeId)
+        const rtStatus = this.observeWorkerRuntimeId(parsed.runtimeId ?? parsed.scope.runtimeId)
+        if (rtStatus === 'stale') {
+          return
+        }
         this.applyScopeChange(parsed.scope)
-        if (restarted) {
+        if (rtStatus === 'restarted') {
           void this.loadInitialSnapshots()
         }
       })
@@ -224,9 +234,11 @@ export class PanelShell {
     if (this.disposed) {
       return
     }
+    const seq = ++this.loadSeq
+    const reqEpoch = this.restartEpoch
     try {
       const raw = await this.bridge.request(IPC_METHODS.SNAPSHOT_GET_ALL)
-      if (this.disposed) {
+      if (this.disposed || seq !== this.loadSeq) {
         return
       }
       const response = extractSnapshotGetAllResponse(raw)
@@ -234,8 +246,15 @@ export class PanelShell {
         this.showNotice('Invalid snapshot response from worker.')
         return
       }
+      const incomingRuntimeId = response.runtimeId ?? response.scope?.runtimeId
+      const rtStatus = this.observeWorkerRuntimeId(incomingRuntimeId)
+      if (rtStatus === 'stale') {
+        return
+      }
+      if (!incomingRuntimeId && reqEpoch !== this.restartEpoch) {
+        return
+      }
       this.clearNotice()
-      this.observeWorkerRuntimeId(response.runtimeId ?? response.scope?.runtimeId)
       if (response.scope) {
         this.applyScopeChange(response.scope)
       }
@@ -255,7 +274,7 @@ export class PanelShell {
         }
       }
     } catch (err) {
-      if (this.disposed) {
+      if (this.disposed || seq !== this.loadSeq || reqEpoch !== this.restartEpoch) {
         return
       }
       this.showNotice(`Failed to load summary card: ${safeTruncateErrorMessage(err)}`)
@@ -266,12 +285,26 @@ export class PanelShell {
     if (this.disposed) {
       return
     }
+    const reqEpoch = this.restartEpoch
     try {
       const raw = await this.bridge.request(IPC_METHODS.BLOCK_REFRESH, { blockId })
       if (this.disposed) {
         return
       }
       const response = extractBlockRefreshResponse(raw)
+      if (response) {
+        const rtStatus = this.observeWorkerRuntimeId(response.runtimeId)
+        if (rtStatus === 'stale') {
+          return
+        }
+        if (rtStatus === 'restarted') {
+          void this.loadInitialSnapshots()
+        } else if (!response.runtimeId && reqEpoch !== this.restartEpoch) {
+          return
+        }
+      } else if (reqEpoch !== this.restartEpoch) {
+        return
+      }
       if (response?.snapshot) {
         this.renderBlock(response.snapshot.blockId, response.snapshot, { allowSameVersion: true })
         return
@@ -289,7 +322,7 @@ export class PanelShell {
         }
       }
     } catch (err) {
-      if (this.disposed) {
+      if (this.disposed || reqEpoch !== this.restartEpoch) {
         return
       }
       const section = this.blockElements.get(blockId)
@@ -407,22 +440,29 @@ export class PanelShell {
     return this.presenceLoopPromise
   }
 
-  private observeWorkerRuntimeId(runtimeId: string | undefined): boolean {
+  private observeWorkerRuntimeId(
+    runtimeId: string | undefined
+  ): 'same' | 'restarted' | 'stale' {
     if (!runtimeId) {
-      return false
+      return 'same'
+    }
+    if (this.retiredRuntimeIds.has(runtimeId)) {
+      return 'stale'
     }
     if (this.workerRuntimeId === null) {
       this.workerRuntimeId = runtimeId
-      return false
+      return 'same'
     }
     if (this.workerRuntimeId === runtimeId) {
-      return false
+      return 'same'
     }
-    // Worker restarted with a fresh runtimeId: reset monotonic stamps so gen=1/v=1 snapshots are accepted.
+    // Worker restarted with a fresh runtimeId: retire the old ID and reset monotonic stamps.
+    this.retiredRuntimeIds.add(this.workerRuntimeId)
     this.workerRuntimeId = runtimeId
+    this.restartEpoch += 1
     this.currentScope = null
     this.clearAllBlocks()
-    return true
+    return 'restarted'
   }
 
   private applyScopeChange(scope: ActiveScope): void {
@@ -636,8 +676,8 @@ export class PanelShell {
         }
         this.leaseGeneration = currentLease + 1
         backoffMs = this.initialBackoffMs
-        const restarted = this.observeWorkerRuntimeId(extractPresenceRuntimeId(raw))
-        if (restarted || hadFailure) {
+        const rtStatus = this.observeWorkerRuntimeId(extractPresenceRuntimeId(raw))
+        if (rtStatus === 'restarted' || hadFailure) {
           hadFailure = false
           void this.loadInitialSnapshots()
         }
@@ -870,6 +910,7 @@ function extractBlockRefreshResponse(raw: unknown): BlockRefreshResponse | null 
   }
   return {
     ok: rec.ok,
+    ...(typeof rec.runtimeId === 'string' && rec.runtimeId ? { runtimeId: rec.runtimeId } : {}),
     snapshot: isBlockSnapshot(rec.snapshot) ? rec.snapshot : null,
     ...(typeof rec.error === 'string' ? { error: rec.error } : {})
   }

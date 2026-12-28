@@ -622,6 +622,168 @@ describe('PanelShell error boundary & staleness guard', () => {
     assert.ok(snapshotCalls >= 2)
     assert.equal(contextSection.hidden, false)
     assert.match(contextSection.textContent, /restarted-gen1-data/)
+
+    // Long 296-char scopeKey snapshot is accepted verbatim without truncation mismatch.
+    const longScopeKey = `local::proj::/${'nested-dir/'.repeat(24)}workspace::workspace`
+    assert.ok(longScopeKey.length > 280)
+    emit(IPC_EVENTS.SCOPE_CHANGED, {
+      runtimeId: 'rt-2',
+      scope: {
+        runtimeId: 'rt-2',
+        workspaceId: 'ws-long',
+        workspaceName: 'deep-ws',
+        workspacePath: null,
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'local',
+        hostConfirmedLocal: true,
+        isRemote: false,
+        sessionId: null,
+        sessionTitle: null,
+        agent: null,
+        scopeKey: longScopeKey,
+        generation: 2
+      }
+    })
+    emit(IPC_EVENTS.BLOCK_UPDATED, {
+      runtimeId: 'rt-2',
+      snapshot: makeSnapshot(
+        'context',
+        { text: 'deep-path-ok' },
+        { scopeKey: longScopeKey, generation: 2, version: 1 }
+      )
+    })
+    assert.equal(contextSection.hidden, false)
+    assert.match(contextSection.textContent, /deep-path-ok/)
+
+    // Late event from retired rt-1 must be ignored (never triggers false restart or wipes rt-2).
+    emit(IPC_EVENTS.BLOCK_UPDATED, {
+      runtimeId: 'rt-1',
+      snapshot: makeSnapshot(
+        'context',
+        { text: 'ghost-from-rt1' },
+        { scopeKey: 'local::ws-a::workspace', generation: 99, version: 99 }
+      )
+    })
+    assert.match(contextSection.textContent, /deep-path-ok/)
+    assert.equal(contextSection.textContent.includes('ghost-from-rt1'), false)
+    shell.dispose()
+  })
+
+  it('ignores delayed snapshot.getAll and block.refresh responses from a retired pre-restart worker', async () => {
+    const { doc, createRoot } = createFakeDocument()
+    const root = createRoot()
+    let resolveStaleGetAll!: (val: unknown) => void
+    let resolveStaleRefresh!: (val: unknown) => void
+    let getAllCount = 0
+
+    const { bridge, emit } = createMockBridge({
+      onRequest(req) {
+        if (req.name === IPC_METHODS.SNAPSHOT_GET_ALL) {
+          getAllCount += 1
+          if (getAllCount === 1) {
+            return new Promise((resolve) => {
+              resolveStaleGetAll = resolve
+            })
+          }
+          return Promise.resolve({
+            runtimeId: 'rt-2',
+            scope: {
+              runtimeId: 'rt-2',
+              workspaceId: 'ws-2',
+              workspaceName: 'fresh-ws',
+              workspacePath: null,
+              branch: 'main',
+              hostId: 'local',
+              hostLabel: 'local',
+              hostConfirmedLocal: true,
+              isRemote: false,
+              sessionId: null,
+              sessionTitle: null,
+              agent: null,
+              scopeKey: 'local::ws-2::workspace',
+              generation: 1
+            },
+            snapshots: {
+              context: makeSnapshot(
+                'context',
+                { text: 'rt2-fresh' },
+                { scopeKey: 'local::ws-2::workspace', generation: 1, version: 1 }
+              )
+            }
+          })
+        }
+        if (req.name === IPC_METHODS.BLOCK_REFRESH) {
+          return new Promise((resolve) => {
+            resolveStaleRefresh = resolve
+          })
+        }
+        if (req.name === IPC_METHODS.PRESENCE) {
+          return new Promise((_resolve, reject) => {
+            req.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        }
+        return Promise.resolve(null)
+      }
+    })
+
+    const shell = new PanelShell({
+      rootElement: root as unknown as HTMLElement,
+      bridge,
+      views: { context: makeTextView('context', 'Context', doc) },
+      documentRef: doc
+    })
+
+    // Start initial load (in flight against rt-1) and also launch a block.refresh against rt-1.
+    const startPromise = shell.start()
+    const refreshPromise = shell.requestBlockRefresh('context')
+
+    // First learn rt-1 via event, then restart to rt-2 while both rt-1 requests are still in flight.
+    emit(IPC_EVENTS.BLOCK_UPDATED, {
+      runtimeId: 'rt-1',
+      snapshot: makeSnapshot('context', { text: 'rt1-initial' }, { generation: 1, version: 1 })
+    })
+    emit(IPC_EVENTS.BLOCK_UPDATED, {
+      runtimeId: 'rt-2',
+      snapshot: makeSnapshot('context', { text: 'rt2-fresh' }, { scopeKey: 'local::ws-2::workspace', generation: 1, version: 1 })
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    // Now the stale rt-1 snapshot.getAll and block.refresh finally resolve; both MUST be ignored.
+    resolveStaleGetAll({
+      runtimeId: 'rt-1',
+      scope: {
+        runtimeId: 'rt-1',
+        workspaceId: 'ws-old',
+        workspaceName: 'old-ws',
+        workspacePath: null,
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'local',
+        hostConfirmedLocal: true,
+        isRemote: false,
+        sessionId: null,
+        sessionTitle: null,
+        agent: null,
+        scopeKey: 'local::ws-old::workspace',
+        generation: 10
+      },
+      snapshots: {
+        context: makeSnapshot('context', { text: 'stale-getAll-rt1' }, { scopeKey: 'local::ws-old::workspace', generation: 10, version: 1 })
+      }
+    })
+    resolveStaleRefresh({
+      ok: true,
+      runtimeId: 'rt-1',
+      snapshot: makeSnapshot('context', { text: 'stale-refresh-rt1' }, { scopeKey: 'local::ws-old::workspace', generation: 10, version: 2 })
+    })
+    await Promise.all([startPromise, refreshPromise])
+
+    const contextSection = root.findOne((el) => el.getAttribute('data-block-id') === 'context')!
+    assert.match(contextSection.textContent, /rt2-fresh/)
+    assert.equal(contextSection.textContent.includes('stale-getAll-rt1'), false)
+    assert.equal(contextSection.textContent.includes('stale-refresh-rt1'), false)
     shell.dispose()
   })
 })

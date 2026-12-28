@@ -175,6 +175,7 @@ export async function createWorkerRuntime(
       const snapshot = await isolator.retry(parsed.blockId)
       const response: BlockRefreshResponse = {
         ok: snapshot !== null,
+        runtimeId: bus.runtimeId,
         snapshot
       }
       return response as unknown as JsonValue

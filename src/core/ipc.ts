@@ -56,6 +56,7 @@ export interface BlockRefreshRequest {
 
 export interface BlockRefreshResponse {
   readonly ok: boolean
+  readonly runtimeId?: string
   readonly snapshot: BlockSnapshot | null
   readonly error?: string
 }
@@ -84,7 +85,13 @@ export function safeTruncateErrorMessage(
   let raw = ''
   try {
     if (err instanceof Error) {
-      raw = typeof err.message === 'string' && err.message.trim() !== '' ? err.message : err.name || 'Error'
+      if (typeof err.message === 'string' && err.message.trim() !== '') {
+        raw = err.message
+      } else if (typeof err.name === 'string' && err.name.trim() !== '') {
+        raw = err.name
+      } else {
+        raw = 'Error'
+      }
     } else if (typeof err === 'string') {
       raw = err
     } else if (typeof err === 'object' && err !== null) {
@@ -104,7 +111,7 @@ export function safeTruncateErrorMessage(
   } catch {
     raw = 'Unknown error'
   }
-  const trimmed = raw.trim()
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
   if (!trimmed) {
     return 'Unknown error'
   }
@@ -148,12 +155,25 @@ export function parseBlockRefreshRequest(raw: unknown): BlockRefreshRequest | nu
   return isBlockId(blockId) ? { blockId } : null
 }
 
-function measureStructure(
+/**
+ * Measures structural cost matching Orca host IPC validation rules:
+ * - null / boolean / undefined: 1 byte
+ * - number: 8 bytes
+ * - string: UTF-8 byte length
+ * - Array: 8 bytes + 4 bytes per element + element cost
+ * - Object: 4 bytes per key + key UTF-8 bytes + value cost
+ * Plus strict object count and nesting depth caps.
+ */
+export function measureHostPayloadCost(
   value: unknown,
+  maxBytes: number,
   maxObjects: number,
   maxDepth: number
-): { ok: true; objects: number; maxDepthSeen: number } | { ok: false; reason: string } {
+):
+  | { ok: true; hostBytes: number; objects: number; maxDepthSeen: number }
+  | { ok: false; reason: string } {
   const stack: Array<{ val: unknown; depth: number }> = [{ val: value, depth: 0 }]
+  let hostBytes = 0
   let objects = 0
   let maxDepthSeen = 0
 
@@ -168,10 +188,33 @@ function measureStructure(
         reason: `Block payload exceeded max nesting depth (${maxDepth})`
       }
     }
+
     const v = current.val
-    if (typeof v !== 'object' || v === null) {
+    if (v === null || v === undefined || typeof v === 'boolean') {
+      hostBytes += 1
+      if (hostBytes > maxBytes) {
+        return { ok: false, reason: `Block payload exceeded ${maxBytes} host byte limit` }
+      }
       continue
     }
+    if (typeof v === 'number') {
+      hostBytes += 8
+      if (hostBytes > maxBytes) {
+        return { ok: false, reason: `Block payload exceeded ${maxBytes} host byte limit` }
+      }
+      continue
+    }
+    if (typeof v === 'string') {
+      hostBytes += utf8ByteLength(v)
+      if (hostBytes > maxBytes) {
+        return { ok: false, reason: `Block payload exceeded ${maxBytes} host byte limit` }
+      }
+      continue
+    }
+    if (typeof v !== 'object') {
+      return { ok: false, reason: 'Block payload contains unsupported value type' }
+    }
+
     objects += 1
     if (objects > maxObjects) {
       return {
@@ -179,23 +222,34 @@ function measureStructure(
         reason: `Block payload exceeded max object count (${maxObjects})`
       }
     }
+
     if (Array.isArray(v)) {
+      hostBytes += 8 + v.length * 4
+      if (hostBytes > maxBytes) {
+        return { ok: false, reason: `Block payload exceeded ${maxBytes} host byte limit` }
+      }
       for (let i = v.length - 1; i >= 0; i -= 1) {
         stack.push({ val: v[i], depth: current.depth + 1 })
       }
     } else {
-      for (const child of Object.values(v)) {
-        stack.push({ val: child, depth: current.depth + 1 })
+      const keys = Object.keys(v)
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        const key = keys[i]!
+        hostBytes += 4 + utf8ByteLength(key)
+        if (hostBytes > maxBytes) {
+          return { ok: false, reason: `Block payload exceeded ${maxBytes} host byte limit` }
+        }
+        stack.push({ val: (v as Record<string, unknown>)[key], depth: current.depth + 1 })
       }
     }
   }
 
-  return { ok: true, objects, maxDepthSeen }
+  return { ok: true, hostBytes, objects, maxDepthSeen }
 }
 
 /**
- * Validates JSON serializability and enforces per-block byte, object count, nesting depth,
- * and message length caps so one pathological block can never break `snapshot.getAll` or `panels.post`.
+ * Validates JSON serializability and enforces per-block JSON + Orca host structural byte,
+ * object count, nesting depth, and message length caps without mutating `scopeKey` identity.
  */
 export function sanitizeSnapshotForIpc<T>(
   snapshot: BlockSnapshot<T>,
@@ -207,10 +261,13 @@ export function sanitizeSnapshotForIpc<T>(
   const maxDepth = opts.maxDepth ?? MAX_BLOCK_SNAPSHOT_DEPTH
   const maxMessageChars = opts.maxMessageChars ?? MAX_BLOCK_ERROR_MESSAGE_CHARS
 
+  // Preserve scopeKey verbatim so long workspace paths never fail exact scopeKey equality.
+  const scopeKey = typeof snapshot.scopeKey === 'string' ? snapshot.scopeKey : ''
+
   const bounded: BlockSnapshot<T> = {
     blockId: snapshot.blockId,
     status: snapshot.status,
-    scopeKey: safeTruncateErrorMessage(snapshot.scopeKey, 256),
+    scopeKey,
     generation: snapshot.generation,
     version: snapshot.version,
     updatedAt: snapshot.updatedAt,
@@ -231,6 +288,8 @@ export function sanitizeSnapshotForIpc<T>(
         bounded,
         'Block payload is not JSON-serializable',
         maxBytes,
+        maxObjects,
+        maxDepth,
         maxMessageChars
       )
     }
@@ -240,24 +299,40 @@ export function sanitizeSnapshotForIpc<T>(
         bounded,
         `Block payload exceeded ${maxBytes} byte limit (${byteLength} bytes)`,
         maxBytes,
+        maxObjects,
+        maxDepth,
         maxMessageChars
       )
     }
     const parsed = JSON.parse(serialized) as BlockSnapshot<T>
-    const shape = measureStructure(parsed, maxObjects, maxDepth)
+    const shape = measureHostPayloadCost(parsed, maxBytes, maxObjects, maxDepth)
     if (!shape.ok) {
-      return makeValidatedDegradedSnapshot(bounded, shape.reason, maxBytes, maxMessageChars)
+      return makeValidatedDegradedSnapshot(
+        bounded,
+        shape.reason,
+        maxBytes,
+        maxObjects,
+        maxDepth,
+        maxMessageChars
+      )
     }
     return parsed
   } catch (err) {
     const reason = `Block payload serialization failed: ${safeTruncateErrorMessage(err, maxMessageChars)}`
-    return makeValidatedDegradedSnapshot(bounded, reason, maxBytes, maxMessageChars)
+    return makeValidatedDegradedSnapshot(
+      bounded,
+      reason,
+      maxBytes,
+      maxObjects,
+      maxDepth,
+      maxMessageChars
+    )
   }
 }
 
 /**
- * Applies aggregate byte and object-count ceilings across the full `snapshot.getAll` map
- * so the combined response always stays safely below Orca's host RPC limits.
+ * Applies aggregate JSON + Orca host structural byte and object-count ceilings across the full
+ * `snapshot.getAll` map so the combined response always stays safely below Orca's host RPC limits.
  */
 export function sanitizeSnapshotMapForIpc(
   snapshots: Partial<Record<BlockId, BlockSnapshot>>,
@@ -270,6 +345,10 @@ export function sanitizeSnapshotMapForIpc(
   const maxTotalBytes = options.maxTotalBytes ?? MAX_AGGREGATE_SNAPSHOT_BYTES
   const maxTotalObjects = options.maxTotalObjects ?? MAX_AGGREGATE_SNAPSHOT_OBJECTS
   const perBlock = options.perBlock ?? {}
+  const perBlockMaxBytes = perBlock.maxBytes ?? MAX_BLOCK_SNAPSHOT_BYTES
+  const perBlockMaxObjects = perBlock.maxObjects ?? MAX_BLOCK_SNAPSHOT_OBJECTS
+  const perBlockMaxDepth = perBlock.maxDepth ?? MAX_BLOCK_SNAPSHOT_DEPTH
+  const perBlockMaxMsg = perBlock.maxMessageChars ?? MAX_BLOCK_ERROR_MESSAGE_CHARS
 
   const output: Partial<Record<BlockId, BlockSnapshot>> = {}
   let totalBytes = 0
@@ -280,30 +359,48 @@ export function sanitizeSnapshotMapForIpc(
       continue
     }
     const clean = sanitizeSnapshotForIpc(snap, perBlock)
-    const cleanJson = JSON.stringify(clean)
-    const cleanBytes = utf8ByteLength(cleanJson)
-    const cleanShape = measureStructure(
+    const cleanJsonBytes = utf8ByteLength(JSON.stringify(clean))
+    const cleanShape = measureHostPayloadCost(
       clean,
-      perBlock.maxObjects ?? MAX_BLOCK_SNAPSHOT_OBJECTS,
-      perBlock.maxDepth ?? MAX_BLOCK_SNAPSHOT_DEPTH
+      perBlockMaxBytes,
+      perBlockMaxObjects,
+      perBlockMaxDepth
+    )
+    const cleanCostBytes = Math.max(
+      cleanJsonBytes,
+      cleanShape.ok ? cleanShape.hostBytes : perBlockMaxBytes + 1
     )
     const cleanObjects = cleanShape.ok ? cleanShape.objects : 1
 
-    if (totalBytes + cleanBytes > maxTotalBytes || totalObjects + cleanObjects > maxTotalObjects) {
+    if (
+      totalBytes + cleanCostBytes > maxTotalBytes ||
+      totalObjects + cleanObjects > maxTotalObjects
+    ) {
       const compact = makeValidatedDegradedSnapshot(
         clean,
         'Aggregate snapshot response budget exceeded',
-        perBlock.maxBytes ?? MAX_BLOCK_SNAPSHOT_BYTES,
-        perBlock.maxMessageChars ?? MAX_BLOCK_ERROR_MESSAGE_CHARS
+        perBlockMaxBytes,
+        perBlockMaxObjects,
+        perBlockMaxDepth,
+        perBlockMaxMsg
       )
       output[key] = compact
-      totalBytes += utf8ByteLength(JSON.stringify(compact))
+      const compactShape = measureHostPayloadCost(
+        compact,
+        perBlockMaxBytes,
+        perBlockMaxObjects,
+        perBlockMaxDepth
+      )
+      totalBytes += Math.max(
+        utf8ByteLength(JSON.stringify(compact)),
+        compactShape.ok ? compactShape.hostBytes : 0
+      )
       totalObjects += 1
       continue
     }
 
     output[key] = clean
-    totalBytes += cleanBytes
+    totalBytes += cleanCostBytes
     totalObjects += cleanObjects
   }
 
@@ -314,13 +411,15 @@ function makeValidatedDegradedSnapshot<T>(
   snapshot: BlockSnapshot<T>,
   reason: string,
   maxBytes: number,
+  maxObjects: number,
+  maxDepth: number,
   maxMessageChars: number
 ): BlockSnapshot<null> {
   const safeReason = safeTruncateErrorMessage(reason, Math.min(maxMessageChars, 256))
   const candidate: BlockSnapshot<null> = {
     blockId: snapshot.blockId,
     status: 'degraded',
-    scopeKey: safeTruncateErrorMessage(snapshot.scopeKey, 256),
+    scopeKey: snapshot.scopeKey,
     generation: snapshot.generation,
     version: snapshot.version,
     updatedAt: snapshot.updatedAt,
@@ -328,13 +427,15 @@ function makeValidatedDegradedSnapshot<T>(
     degradedReason: safeReason,
     truncated: true
   }
-  if (utf8ByteLength(JSON.stringify(candidate)) <= maxBytes) {
+  const candidateJsonBytes = utf8ByteLength(JSON.stringify(candidate))
+  const candidateShape = measureHostPayloadCost(candidate, maxBytes, maxObjects, maxDepth)
+  if (candidateJsonBytes <= maxBytes && candidateShape.ok) {
     return candidate
   }
   return {
     blockId: snapshot.blockId,
     status: 'degraded',
-    scopeKey: 'truncated',
+    scopeKey: snapshot.scopeKey.length > maxBytes ? snapshot.scopeKey.slice(0, 256) : snapshot.scopeKey,
     generation: snapshot.generation,
     version: snapshot.version,
     updatedAt: snapshot.updatedAt,

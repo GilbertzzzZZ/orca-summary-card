@@ -126,6 +126,7 @@ export class ContextBus implements SharedReadBus {
   private readonly scopeListeners = new Set<(scope: ActiveScope) => void>()
   private readonly quotaListeners = new Set<(summary: QuotaSummarySnapshot | null) => void>()
   private readonly disposables: Unsubscribe[] = []
+  private readonly removedDuringRefresh = new Set<string>()
   private syncToken = 0
   private disposed = false
 
@@ -210,15 +211,17 @@ export class ContextBus implements SharedReadBus {
         if (this.disposed) {
           return
         }
-        // Invalidate any in-flight workspaceIndex refresh so it cannot resurrect a removed workspace.
-        this.syncToken += 1
         const removedIds = [payload.workspaceId, payload.workspaceListId].filter(
           (id): id is string => typeof id === 'string' && id.length > 0
         )
         for (const id of removedIds) {
           this.workspaceIndex.delete(id)
+          this.removedDuringRefresh.add(id)
         }
+        // Only invalidate in-flight refresh when the active workspace itself is removed,
+        // so removing an unrelated workspace A never cancels B's pending index refresh.
         if (this.scope.workspaceId && removedIds.includes(this.scope.workspaceId)) {
+          this.syncToken += 1
           this.applyWorkspaceContext(null)
         }
       })
@@ -325,6 +328,7 @@ export class ContextBus implements SharedReadBus {
     host: ContextBusHostAdapter,
     expectedToken: number
   ): Promise<boolean> {
+    this.removedDuringRefresh.clear()
     try {
       const list = await host.listWorkspaces()
       if (this.disposed || expectedToken !== this.syncToken) {
@@ -332,8 +336,11 @@ export class ContextBus implements SharedReadBus {
       }
       const next = new Map<string, WorkspaceListEntryInput>()
       for (const item of list) {
-        next.set(item.id, item)
+        if (!this.removedDuringRefresh.has(item.id)) {
+          next.set(item.id, item)
+        }
       }
+      this.removedDuringRefresh.clear()
       this.workspaceIndex = next
       return true
     } catch {

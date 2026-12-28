@@ -303,15 +303,19 @@ export class BlockScheduler {
       if (collector.keepAliveWhenPanelClosed === true) {
         const existing = this.isolator.getSnapshot(collector.id)
         const interval = collector.pollIntervalMs
+        const elapsed = existing !== null ? now - existing.updatedAt : Number.POSITIVE_INFINITY
         const isFresh =
           existing !== null &&
           existing.status !== 'error' &&
           interval !== undefined &&
           interval > 0 &&
-          now - existing.updatedAt < interval
-        if (!isFresh) {
-          void this.isolator.collect(collector.id)
+          elapsed < interval
+        if (isFresh) {
+          // Preserve the remaining cadence instead of resetting to a full pollIntervalMs.
+          this.syncBlockTimer(collector, Math.max(1, interval - Math.max(0, elapsed)))
+          continue
         }
+        void this.isolator.collect(collector.id)
       } else {
         void this.isolator.collect(collector.id)
       }
@@ -320,7 +324,17 @@ export class BlockScheduler {
   }
 
   private onPanelSleep(): void {
+    const now = this.now()
     for (const collector of this.isolator.getCollectors()) {
+      if (collector.keepAliveWhenPanelClosed === true) {
+        const intervalMs = this.resolvePollInterval(collector)
+        const existing = this.isolator.getSnapshot(collector.id)
+        if (intervalMs !== null && existing !== null) {
+          const elapsed = Math.max(0, now - existing.updatedAt)
+          this.syncBlockTimer(collector, Math.max(1, intervalMs - elapsed))
+          continue
+        }
+      }
       this.syncBlockTimer(collector)
     }
     this.syncIdleCheckTimer()
@@ -346,7 +360,7 @@ export class BlockScheduler {
     return activeInterval
   }
 
-  private syncBlockTimer(collector: BlockCollector): void {
+  private syncBlockTimer(collector: BlockCollector, overrideDelayMs?: number): void {
     const existing = this.blockTimers.get(collector.id)
     if (existing !== undefined) {
       clearTimeout(existing)
@@ -360,6 +374,7 @@ export class BlockScheduler {
     if (intervalMs === null) {
       return
     }
+    const delayMs = overrideDelayMs !== undefined ? Math.max(1, Math.floor(overrideDelayMs)) : intervalMs
     const timer = setTimeout(() => {
       this.blockTimers.delete(collector.id)
       this.blockIntervals.delete(collector.id)
@@ -368,7 +383,7 @@ export class BlockScheduler {
       }
       void this.isolator.collect(collector.id)
       this.syncBlockTimer(collector)
-    }, intervalMs)
+    }, delayMs)
     this.blockTimers.set(collector.id, timer)
     this.blockIntervals.set(collector.id, intervalMs)
   }

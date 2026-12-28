@@ -375,7 +375,11 @@ describe('BlockScheduler', () => {
     await flushMicrotasks()
     assert.equal(quotaPolls, 1)
 
-    // Opening panel while keepAlive snapshot is fresh (< 60s) must NOT immediately double-collect quota.
+    // Opening panel 55s after initial keepAlive run skips immediate collect AND preserves the remaining 5s cadence.
+    t.mock.timers.tick(55_000)
+    await flushMicrotasks()
+    assert.equal(quotaPolls, 1)
+
     const ac1 = new AbortController()
     const p1 = scheduler.handlePresence(
       { clientId: 'panel-dup', leaseGeneration: 1, pollMs: 10_000 },
@@ -407,6 +411,32 @@ describe('BlockScheduler', () => {
     assert.equal(secondRes.runtimeId, bus.runtimeId)
     assert.equal(scheduler.isPanelActive(), true)
 
+    // Renew lease and advance remaining 4,200ms in 700ms steps (total 60s since t=0):
+    // quota MUST poll on schedule at 60s, not wait another full 60s after wake.
+    let gen = 2
+    let activeAc = new AbortController()
+    let activeP = scheduler.handlePresence(
+      { clientId: 'panel-dup', leaseGeneration: gen, pollMs: 800 },
+      'panel-dup',
+      activeAc.signal
+    )
+    for (let step = 0; step < 6; step += 1) {
+      t.mock.timers.tick(700)
+      await flushMicrotasks()
+      if (step < 5) {
+        gen += 1
+        activeAc = new AbortController()
+        activeP = scheduler.handlePresence(
+          { clientId: 'panel-dup', leaseGeneration: gen, pollMs: 800 },
+          'panel-dup',
+          activeAc.signal
+        )
+      }
+    }
+    assert.equal(quotaPolls, 2)
+
+    activeAc.abort()
+    await activeP
     scheduler.dispose()
   })
 })

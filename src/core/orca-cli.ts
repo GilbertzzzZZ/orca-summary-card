@@ -431,30 +431,41 @@ function execFileOnce(
       }
     }
 
-    const terminateChildTree = (): void => {
-      if (!child) {
+    let pendingTerminalErr: CliError | null = null
+
+    const rejectTerminal = (err: CliError): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup(false)
+      reject(err)
+    }
+
+    /**
+     * Terminates the process group and keeps the SubprocessPool slot occupied until
+     * either the child actually exits or the short SIGKILL grace fires, so live
+     * subprocesses never exceed `maxConcurrency`.
+     */
+    const terminateAndReject = (err: CliError): void => {
+      if (settled || pendingTerminalErr) {
+        return
+      }
+      pendingTerminalErr = err
+      if (!child || child.exitCode !== null || child.signalCode !== null) {
+        rejectTerminal(err)
         return
       }
       const target = child
       signalProcessGroupOrChild(target, 'SIGTERM', useProcessGroup)
       target.stdout.destroy()
       target.stderr.destroy()
-      if (forceKillTimer === undefined) {
-        forceKillTimer = setTimeout(() => {
-          forceKillTimer = undefined
-          signalProcessGroupOrChild(target, 'SIGKILL', useProcessGroup)
-        }, FORCE_KILL_GRACE_MS)
-        forceKillTimer.unref()
-      }
-    }
-
-    const rejectTerminal = (err: CliError, keepForceKill: boolean): void => {
-      if (settled) {
-        return
-      }
-      settled = true
-      cleanup(keepForceKill)
-      reject(err)
+      forceKillTimer = setTimeout(() => {
+        forceKillTimer = undefined
+        signalProcessGroupOrChild(target, 'SIGKILL', useProcessGroup)
+        rejectTerminal(err)
+      }, FORCE_KILL_GRACE_MS)
+      forceKillTimer.unref()
     }
 
     const onAbort = (): void => {
@@ -462,10 +473,8 @@ function execFileOnce(
         return
       }
       aborted = true
-      terminateChildTree()
-      rejectTerminal(
-        makeAbortError(command, args, config.signal?.reason, Date.now() - startedAt),
-        true
+      terminateAndReject(
+        makeAbortError(command, args, config.signal?.reason, Date.now() - startedAt)
       )
     }
 
@@ -475,8 +484,7 @@ function execFileOnce(
       }
       timedOut = true
       const { stdout, stderr } = readBuffers()
-      terminateChildTree()
-      rejectTerminal(
+      terminateAndReject(
         new CliError(
           'timeout',
           `Command ${command} timed out after ${config.timeoutMs}ms`,
@@ -488,8 +496,7 @@ function execFileOnce(
             stderr,
             durationMs: Date.now() - startedAt
           }
-        ),
-        true
+        )
       )
     }
 
@@ -499,8 +506,7 @@ function execFileOnce(
       }
       maxBufferExceeded = true
       const { stdout, stderr } = readBuffers()
-      terminateChildTree()
-      rejectTerminal(
+      terminateAndReject(
         new CliError(
           'exec_failed',
           `Command ${command} exceeded maxBuffer limit (${config.maxBufferBytes} bytes)`,
@@ -511,8 +517,7 @@ function execFileOnce(
             stderr,
             durationMs: Date.now() - startedAt
           }
-        ),
-        true
+        )
       )
     }
 
@@ -543,14 +548,13 @@ function execFileOnce(
             durationMs: Date.now() - startedAt,
             cause: syncErr
           }
-        ),
-        false
+        )
       )
       return
     }
 
     child.stdout.on('data', (chunk: Buffer | string) => {
-      if (settled) {
+      if (settled || pendingTerminalErr) {
         return
       }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
@@ -563,7 +567,7 @@ function execFileOnce(
     })
 
     child.stderr.on('data', (chunk: Buffer | string) => {
-      if (settled) {
+      if (settled || pendingTerminalErr) {
         return
       }
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
@@ -575,8 +579,22 @@ function execFileOnce(
       stderrChunks.push(buf)
     })
 
+    child.on('exit', () => {
+      if (pendingTerminalErr && !settled) {
+        // Direct child exited; best-effort SIGKILL the process group in case a grandchild lingers, then free the slot.
+        if (child) {
+          signalProcessGroupOrChild(child, 'SIGKILL', useProcessGroup)
+        }
+        rejectTerminal(pendingTerminalErr)
+      }
+    })
+
     child.on('error', (err) => {
       if (settled) {
+        return
+      }
+      if (pendingTerminalErr) {
+        rejectTerminal(pendingTerminalErr)
         return
       }
       const durationMs = Date.now() - startedAt
@@ -591,8 +609,7 @@ function execFileOnce(
             stderr,
             durationMs,
             cause: err
-          }),
-          false
+          })
         )
         return
       }
@@ -604,8 +621,7 @@ function execFileOnce(
           stderr,
           durationMs,
           cause: err
-        }),
-        false
+        })
       )
     })
 
@@ -613,12 +629,16 @@ function execFileOnce(
       if (settled) {
         return
       }
+      if (pendingTerminalErr) {
+        rejectTerminal(pendingTerminalErr)
+        return
+      }
       const durationMs = Date.now() - startedAt
       const { stdout, stderr } = readBuffers()
 
       // Check abort / timeout / maxBuffer BEFORE exit code 0 so a SIGTERM-catching process can never report success.
       if (aborted) {
-        rejectTerminal(makeAbortError(command, args, config.signal?.reason, durationMs), true)
+        rejectTerminal(makeAbortError(command, args, config.signal?.reason, durationMs))
         return
       }
       if (timedOut) {
@@ -631,8 +651,7 @@ function execFileOnce(
             stdout,
             stderr,
             durationMs
-          }),
-          true
+          })
         )
         return
       }
@@ -650,8 +669,7 @@ function execFileOnce(
               stderr,
               durationMs
             }
-          ),
-          true
+          )
         )
         return
       }
@@ -684,8 +702,7 @@ function execFileOnce(
             stderr,
             durationMs
           }
-        ),
-        false
+        )
       )
     })
   })

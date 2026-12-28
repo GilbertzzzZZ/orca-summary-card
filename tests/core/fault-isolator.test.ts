@@ -472,7 +472,7 @@ describe('FaultIsolator', () => {
     await Promise.all([pA, pB, pC])
     assert.deepEqual(abortedScopes, ['ws-a', 'ws-b', 'ws-c'])
 
-    // Null-prototype / malformed thrown values must never cause double-throw.
+    // Null-prototype / malformed thrown values and non-string Error.name must never cause double-throw.
     isolator.register({
       id: 'machine',
       collect() {
@@ -484,6 +484,48 @@ describe('FaultIsolator', () => {
     const weirdSnap = await isolator.collect('machine')
     assert.equal(weirdSnap?.status, 'error')
     assert.ok(typeof weirdSnap?.errorMessage === 'string' && weirdSnap.errorMessage.length > 0)
+
+    isolator.register({
+      id: 'status-bar',
+      collect() {
+        const err = new Error('')
+        ;(err as unknown as { name: unknown }).name = 12345
+        throw err
+      }
+    })
+    const badNameSnap = await isolator.collect('status-bar')
+    assert.equal(badNameSnap?.status, 'error')
+    assert.equal(badNameSnap?.errorMessage, 'Error')
+
+    // Host structural byte accounting catches dense numeric arrays (15,000 zeros = ~30 KiB JSON but ~180 KiB host cost).
+    const denseNumsSnap = sanitizeSnapshotForIpc({
+      blockId: 'quota',
+      status: 'ready',
+      scopeKey: 'global',
+      generation: 1,
+      version: 1,
+      updatedAt: 1,
+      data: { nums: Array.from({ length: 15_000 }, () => 0) }
+    })
+    assert.equal(denseNumsSnap.status, 'degraded')
+    assert.equal(denseNumsSnap.data, null)
+    assert.match(denseNumsSnap.degradedReason ?? '', /host byte limit/i)
+
+    // Long legitimate 296-char scopeKey is preserved verbatim so getSnapshot/getAllSnapshots never drop it.
+    const longWorkspaceId = `proj::/${'nested-dir/'.repeat(24)}workspace`
+    bus.applyWorkspaceContext({ workspaceId: longWorkspaceId, displayName: 'deep-ws' })
+    const longScopeKey = bus.getScope().scopeKey
+    assert.ok(longScopeKey.length > 280, `expected >280 char scopeKey, got ${longScopeKey.length}`)
+    isolator.register({
+      id: 'context',
+      async collect({ scope }) {
+        return { status: 'ready', data: { name: scope.workspaceName } }
+      }
+    })
+    const longSnap = await isolator.collect('context')
+    assert.equal(longSnap?.scopeKey, longScopeKey)
+    assert.equal(isolator.getSnapshot('context')?.scopeKey, longScopeKey)
+    assert.equal(isolator.getAllSnapshots().context?.scopeKey, longScopeKey)
     isolator.dispose()
   })
 })

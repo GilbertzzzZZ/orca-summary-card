@@ -314,4 +314,19 @@ test('runCommand rejects with timeout even when child catches SIGTERM and exits 
   // Verify pool slot is immediately usable for the next command.
   const followUp = await runner.runCommand(process.execPath, ['-e', 'process.stdout.write("ok")'])
   assert.equal(followUp.stdout, 'ok')
+
+  // SIGTERM-ignoring child must hold its pool slot until SIGKILL grace finishes so live processes never exceed maxConcurrency.
+  const startedIgnore = Date.now()
+  await assert.rejects(
+    () =>
+      runner.runCommand(
+        process.execPath,
+        ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'],
+        { timeoutMs: 80 }
+      ),
+    (err: unknown) => err instanceof CliError && err.code === 'timeout'
+  )
+  const ignoreElapsed = Date.now() - startedIgnore
+  assert.ok(ignoreElapsed >= 250, `expected pool slot held through SIGKILL grace, settled in ${ignoreElapsed}ms`)
+  assert.equal(runner.pool.activeCount, 0)
 })
