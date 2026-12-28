@@ -924,6 +924,48 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
       const codexPlan = await collectCurrentTask(reader, 'sess-real')
       assert.ok(codexPlan)
       assert.equal(codexPlan.currentStepTitle, 'Codex head step')
+
+      // 5. Host `update_steps` carrying `input.planId` is cleared by a subsequent matching `plan_removed` frame.
+      insertItem(db, {
+        sessionId: 'sess-real',
+        epoch: epochUuid,
+        sequence: 6,
+        kind: 'tool-call',
+        payload: {
+          body: {
+            kind: 'tool-call',
+            name: 'update_steps',
+            state: 'completed',
+            input: {
+              planId: 'acp-plan:shared-42',
+              steps: [{ title: 'Tool plan step', status: 'in_progress' }]
+            }
+          }
+        }
+      })
+      insertItem(db, {
+        sessionId: 'sess-real',
+        epoch: epochUuid,
+        sequence: 7,
+        kind: 'status',
+        payload: {
+          body: {
+            kind: 'status',
+            providerFrame: {
+              provider: 'antigravity',
+              kind: 'plan_removed',
+              payload: {
+                truncated: false,
+                head: JSON.stringify({ planId: 'shared-42' })
+              }
+            }
+          }
+        }
+      })
+      reader.invalidate()
+      const afterCrossClear = await collectCurrentTask(reader, 'sess-real')
+      // Tool plan `acp-plan:shared-42` was removed, leaving earlier Codex plan intact rather than stuck on Tool plan step.
+      assert.equal(afterCrossClear?.currentStepTitle, 'Codex head step')
     } finally {
       db.close()
     }

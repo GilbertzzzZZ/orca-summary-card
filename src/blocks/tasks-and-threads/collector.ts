@@ -397,19 +397,76 @@ export function createTasksAndThreadsCollector(
         }
       }
 
-      // Pre-IPC sub-section budget guard: if an oversized Thread Tree or Current Task would
-      // exceed Block 4's 32 KiB / depth IPC ceiling, isolate and degrade only that sub-section
-      // so sibling sub-sections survive intact.
-      let candidateData: TasksAndThreadsData = { currentTask, sideChats, threadTree }
-      if (!fitsWithinBlockBudget(candidateData) && threadTree !== null) {
-        threadTree = null
-        subErrors.threadTree = 'Thread Tree exceeded snapshot payload budget'
-        candidateData = { currentTask, sideChats, threadTree }
+      // Pre-IPC sub-section budget guard: when combined data exceeds Block 4's 32 KiB / depth
+      // IPC ceiling, selectively drop the offending/largest sub-section first so small healthy
+      // sibling sub-sections (e.g. a 224-byte Thread Tree) are preserved intact.
+      const estimateSectionBytes = (value: unknown): number => {
+        if (value === null || value === undefined) {
+          return 0
+        }
+        try {
+          const s = JSON.stringify(value)
+          return s ? Buffer.byteLength(s, 'utf8') : Number.MAX_SAFE_INTEGER
+        } catch {
+          return Number.MAX_SAFE_INTEGER
+        }
       }
-      if (!fitsWithinBlockBudget(candidateData) && currentTask !== null) {
-        currentTask = null
-        subErrors.currentTask = 'Current Task exceeded snapshot payload budget'
-        candidateData = { currentTask, sideChats, threadTree }
+
+      const sectionExceededMsg: Record<TasksAndThreadsSubSection, string> = {
+        currentTask: 'Current Task exceeded snapshot payload budget',
+        sideChats: 'Side chats exceeded snapshot payload budget',
+        threadTree: 'Thread Tree exceeded snapshot payload budget'
+      }
+
+      if (!fitsWithinBlockBudget({ currentTask, sideChats, threadTree })) {
+        // Order present sub-sections from largest to smallest so dropping one single offender
+        // resolves the overflow while preserving all smaller healthy sub-sections.
+        const present: Array<{ key: TasksAndThreadsSubSection; bytes: number }> = []
+        if (currentTask !== null) {
+          present.push({ key: 'currentTask', bytes: estimateSectionBytes(currentTask) })
+        }
+        if (threadTree !== null) {
+          present.push({ key: 'threadTree', bytes: estimateSectionBytes(threadTree) })
+        }
+        if (sideChats !== null) {
+          present.push({ key: 'sideChats', bytes: estimateSectionBytes(sideChats) })
+        }
+        present.sort((a, b) => b.bytes - a.bytes)
+
+        // First try removing a single sub-section that restores compliance on its own.
+        let resolvedSingle = false
+        for (const candidate of present) {
+          const trial: TasksAndThreadsData = {
+            currentTask: candidate.key === 'currentTask' ? null : currentTask,
+            sideChats: candidate.key === 'sideChats' ? null : sideChats,
+            threadTree: candidate.key === 'threadTree' ? null : threadTree
+          }
+          if (fitsWithinBlockBudget(trial)) {
+            currentTask = trial.currentTask
+            sideChats = trial.sideChats
+            threadTree = trial.threadTree
+            subErrors[candidate.key] = sectionExceededMsg[candidate.key]
+            resolvedSingle = true
+            break
+          }
+        }
+
+        // If removing one sub-section was not enough, drop sequentially from largest to smallest.
+        if (!resolvedSingle) {
+          for (const candidate of present) {
+            if (fitsWithinBlockBudget({ currentTask, sideChats, threadTree })) {
+              break
+            }
+            if (candidate.key === 'currentTask') {
+              currentTask = null
+            } else if (candidate.key === 'threadTree') {
+              threadTree = null
+            } else {
+              sideChats = null
+            }
+            subErrors[candidate.key] = sectionExceededMsg[candidate.key]
+          }
+        }
       }
 
       const hasSubErrors = Object.keys(subErrors).length > 0

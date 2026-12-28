@@ -639,5 +639,35 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
       'Summary incomplete'
     )
+
+    // Pre-IPC selective eviction: oversized Current Task is dropped while small healthy Thread Tree survives!
+    const selectiveCollector = createTasksAndThreadsCollector({
+      sideChatsHost: { listAgents: async () => [] },
+      collectCurrentTask: async () => ({
+        completed: 0,
+        total: 30,
+        currentStepTitle: 'Huge task',
+        steps: Array.from({ length: 30 }, (_, idx) => ({
+          title: `Step ${idx}: ${'Z'.repeat(1_200)}`,
+          status: 'pending' as const
+        }))
+      }),
+      collectThreadTree: async () => ({
+        depth: 2,
+        ancestors: [{ sessionId: 'root', title: 'Root' }],
+        current: {
+          sessionId: 'cur',
+          title: 'Small Healthy Tree',
+          state: 'working',
+          isCurrent: true,
+          kind: 'session',
+          children: []
+        }
+      })
+    })
+    const selectiveRes = await selectiveCollector.collect(makeCtx(makeScope()))
+    assert.equal(selectiveRes.status, 'degraded')
+    assert.equal(selectiveRes.data?.currentTask, null)
+    assert.equal(selectiveRes.data?.threadTree?.current.title, 'Small Healthy Tree')
   })
 })

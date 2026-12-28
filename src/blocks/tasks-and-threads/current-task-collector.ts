@@ -238,7 +238,13 @@ function normalizeAntigravityPlanId(raw: unknown): string | null {
     return null
   }
   const trimmed = raw.trim()
-  return trimmed.length > 0 ? `acp-plan:${trimmed}` : null
+  if (trimmed.length === 0) {
+    return null
+  }
+  if (trimmed === 'acp-plan-default' || trimmed.startsWith('acp-plan:')) {
+    return trimmed
+  }
+  return `acp-plan:${trimmed}`
 }
 
 function decodeProviderFramePayload(framePayload: Record<string, unknown>): Record<string, unknown> {
@@ -274,15 +280,16 @@ function parseToolCallEvent(
     return null
   }
 
+  const toolPlanId = normalizeAntigravityPlanId(input.planId) ?? 'tool-plan'
   const toolName = normalizeToolName(container.name)
   switch (toolName) {
     case 'update_steps':
-      return parseStepList(input.steps, ['title', 'content'], maxSteps, maxTitleLength, 'tool-plan')
+      return parseStepList(input.steps, ['title', 'content'], maxSteps, maxTitleLength, toolPlanId)
     case 'todowrite':
     case 'todo_write':
-      return parseStepList(input.todos, ['content', 'title', 'text'], maxSteps, maxTitleLength, 'tool-plan')
+      return parseStepList(input.todos, ['content', 'title', 'text'], maxSteps, maxTitleLength, toolPlanId)
     case 'update_plan':
-      return parseStepList(input.plan, ['step', 'title', 'description', 'content'], maxSteps, maxTitleLength, 'tool-plan')
+      return parseStepList(input.plan, ['step', 'title', 'description', 'content'], maxSteps, maxTitleLength, toolPlanId)
     default:
       return null
   }
