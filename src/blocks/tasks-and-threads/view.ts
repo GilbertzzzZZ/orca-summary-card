@@ -80,6 +80,9 @@ function renderCurrentTaskSection(
   const countEl = doc.createElement('span')
   countEl.className = 'sc-current-task-count'
   countEl.textContent = `${data.completed}/${data.total}${data.truncated ? '+' : ''}`
+  if (data.incompleteReason) {
+    countEl.setAttribute('title', data.incompleteReason)
+  }
   headerBtn.appendChild(countEl)
 
   const arrowEl = doc.createElement('span')
@@ -288,7 +291,10 @@ function renderThreadTreeSection(
 
   if (data.truncated) {
     header.appendChild(
-      renderTruncatedIndicator(doc, 'Thread tree was truncated to protect performance')
+      renderTruncatedIndicator(
+        doc,
+        data.incompleteReason ?? 'Thread tree was truncated to protect performance'
+      )
     )
   }
 
@@ -377,8 +383,23 @@ export function createTasksAndThreadsView(
       }
 
       const doc = documentRef ?? globalThis.document
+      // Preserve any PanelShell degraded banners by removing only our own wrapper.
+      const staleRoots: HTMLElement[] = []
+      for (let i = 0; i < container.children.length; i += 1) {
+        const child = container.children[i] as HTMLElement | undefined
+        if (child && child.getAttribute('data-tasks-and-threads-root') === 'true') {
+          staleRoots.push(child)
+        }
+      }
+      for (const stale of staleRoots) {
+        if (typeof container.removeChild === 'function') {
+          container.removeChild(stale)
+        }
+      }
+
       const root = doc.createElement('div')
       root.className = 'sc-tt-root'
+      root.setAttribute('data-tasks-and-threads-root', 'true')
       container.appendChild(root)
 
       const draw = (): void => {

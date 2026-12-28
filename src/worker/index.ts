@@ -18,7 +18,9 @@ import {
   type StatusBarWorkspaceListResult
 } from '../blocks/status-bar/collector.ts'
 import { createTasksAndThreadsCollector } from '../blocks/tasks-and-threads/collector.ts'
+import { SessionDbReader } from '../blocks/tasks-and-threads/session-db.ts'
 import type { SideChatsHostAdapter } from '../blocks/tasks-and-threads/side-chats-collector.ts'
+import { ForkReverseIndexCache } from '../blocks/tasks-and-threads/thread-tree-collector.ts'
 import type { AgentListEntry } from '../blocks/tasks-and-threads/types.ts'
 import { createWorkspaceReposCollector } from '../blocks/workspace-repos/collector.ts'
 import {
@@ -171,6 +173,8 @@ export async function createWorkerRuntime(
   let githubReposTrailingRunning = false
   let statusBarController: StatusBarController | null = null
   let githubCache: GitHubCache | null = null
+  let sessionDbReader: SessionDbReader | null = null
+  let forkIndexCache: ForkReverseIndexCache | null = null
   let expandedReposMap: ExpandedByWorkspaceMap = {}
   let issueReadStateMap: IssueReadStateMap = {}
 
@@ -357,6 +361,8 @@ export async function createWorkerRuntime(
           }
         })
         const sharedGitHubCache = githubCache
+        sessionDbReader = new SessionDbReader()
+        forkIndexCache = new ForkReverseIndexCache()
         return [
           createContextCollector(),
           createWorkspaceReposCollector({
@@ -371,7 +377,11 @@ export async function createWorkerRuntime(
             githubCache: sharedGitHubCache,
             getReadCount: (readKey: string) => issueReadStateMap[readKey]
           }),
-          createTasksAndThreadsCollector({ sideChatsHost }),
+          createTasksAndThreadsCollector({
+            sideChatsHost,
+            sessionDbReader,
+            forkIndexCache
+          }),
           createQuotaCollector({
             listWorkspaceAgents: async (workspaceId: string): Promise<readonly WorkspaceAgentEntry[]> => {
               const agents = await sideChatsHost.listAgents(workspaceId)
@@ -593,6 +603,8 @@ export async function createWorkerRuntime(
       }
       statusBarController?.dispose()
       githubCache?.dispose()
+      sessionDbReader?.invalidate()
+      forkIndexCache?.invalidate()
       scheduler.dispose()
       isolator.dispose()
       bus.dispose()

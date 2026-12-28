@@ -449,6 +449,34 @@ body {
   flex-shrink: 0;
 }
 
+.sc-step-done .sc-step-title {
+  color: var(--sc-muted-fg);
+  text-decoration: line-through;
+}
+
+.sc-step-in_progress .sc-step-marker {
+  color: var(--sc-accent);
+}
+
+.sc-step-failed .sc-step-marker,
+.sc-step-failed .sc-step-title {
+  color: var(--sc-danger);
+}
+
+.sc-tree-ancestors {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 4px;
+  border-left: 1px solid var(--sc-border);
+  margin-left: 3px;
+}
+
+.sc-tree-ancestor-row {
+  font-size: 11px;
+  color: var(--sc-muted-fg);
+}
+
 .sc-tree-children {
   padding-left: 12px;
   border-left: 1px solid var(--sc-border);

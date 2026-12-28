@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # 批次 5 实施 Plan：当前任务、线程家族树与整体验收（PR 5）
 
-Design: ../designs/blocks/tasks-and-threads.md, ../designs/summary-card.md
+Design: ../../designs/blocks/tasks-and-threads.md, ../../designs/summary-card.md
 
 ## 已确认默认口径（2026-12-28）
 
