@@ -1,7 +1,9 @@
 import type { JsonValue } from 'orca/host'
 import { createContextView } from '../blocks/context/view.ts'
+import { createMachineView } from '../blocks/machine/view.ts'
 import { createQuotaView } from '../blocks/quota/view.ts'
 import { createTasksAndThreadsView } from '../blocks/tasks-and-threads/view.ts'
+import { createWorkspaceReposView } from '../blocks/workspace-repos/view.ts'
 import {
   GLOBAL_SCOPE_KEY,
   PANEL_BLOCK_IDS,
@@ -742,8 +744,18 @@ export function mountPanel(views?: Readonly<Partial<Record<BlockId, BlockView<an
 
   const defaultViews: Partial<Record<BlockId, BlockView<any>>> = {
     context: createContextView(document),
+    'workspace-repos': createWorkspaceReposView({
+      documentRef: document,
+      onToggleAdditional: async (workspaceId, expanded) => {
+        await orcaApi.plugin.request(IPC_METHODS.WORKSPACE_REPOS_SET_EXPANDED, {
+          workspaceId,
+          expanded
+        })
+      }
+    }),
     'tasks-and-threads': createTasksAndThreadsView(document),
-    quota: createQuotaView({ documentRef: document })
+    quota: createQuotaView({ documentRef: document }),
+    machine: createMachineView({ documentRef: document })
   }
 
   const shell = new PanelShell({
