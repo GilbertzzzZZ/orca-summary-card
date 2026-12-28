@@ -1,6 +1,14 @@
 import type { Disposable, JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { BlockCollector, BlockSnapshot } from '../core/block-contract.ts'
 import { createContextCollector } from '../blocks/context/collector.ts'
+import { createIssuesAndPrsCollector } from '../blocks/issues-and-prs/collector.ts'
+import {
+  ISSUES_READ_STATE_STORAGE_KEY,
+  MAX_READ_STATE_ENTRIES,
+  sanitizeReadStateMap,
+  updateReadStateMap,
+  type IssueReadStateMap
+} from '../blocks/issues-and-prs/read-state.ts'
 import { createMachineCollector } from '../blocks/machine/collector.ts'
 import { createQuotaCollector, type WorkspaceAgentEntry } from '../blocks/quota/collector.ts'
 import {
@@ -22,10 +30,12 @@ import {
 } from '../blocks/workspace-repos/expanded-state.ts'
 import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
+import { GitHubCache, makeGitHubCacheScopeKey } from '../core/github-cache.ts'
 import {
   IPC_EVENTS,
   IPC_METHODS,
   parseBlockRefreshRequest,
+  parseIssueMarkReadRequest,
   parsePresenceRequest,
   parseWorkspaceReposToggleRequest,
   sanitizeSnapshotMapForIpc,
@@ -155,8 +165,14 @@ export async function createWorkerRuntime(
   let quotaTrailingRunning = false
   let workspaceReposToggleSeq = 0
   let workspaceReposTrailingRunning = false
+  let githubIssuesSeq = 0
+  let githubIssuesTrailingRunning = false
+  let githubReposSeq = 0
+  let githubReposTrailingRunning = false
   let statusBarController: StatusBarController | null = null
+  let githubCache: GitHubCache | null = null
   let expandedReposMap: ExpandedByWorkspaceMap = {}
+  let issueReadStateMap: IssueReadStateMap = {}
 
   const triggerSideChatsRefresh = (): void => {
     if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('tasks-and-threads')) {
@@ -252,6 +268,81 @@ export async function createWorkerRuntime(
     void runLoop()
   }
 
+  const triggerIssuesTrailingRefresh = (): void => {
+    if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('issues-and-prs')) {
+      return
+    }
+    githubIssuesSeq += 1
+    if (githubIssuesTrailingRunning) {
+      return
+    }
+    githubIssuesTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let committedSeq = 0
+        while (!disposed && scheduler.isPanelActive() && committedSeq < githubIssuesSeq) {
+          const target = githubIssuesSeq
+          // Join any pre-update in-flight collect, then run one fresh collect to commit updated cache/read state.
+          await isolator.collect('issues-and-prs')
+          if (!disposed && scheduler.isPanelActive()) {
+            await isolator.collect('issues-and-prs')
+          }
+          committedSeq = target
+        }
+      } finally {
+        githubIssuesTrailingRunning = false
+      }
+    }
+    void runLoop()
+  }
+
+  const triggerReposTrailingRefresh = (): void => {
+    if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('workspace-repos')) {
+      return
+    }
+    githubReposSeq += 1
+    if (githubReposTrailingRunning) {
+      return
+    }
+    githubReposTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let committedSeq = 0
+        while (!disposed && scheduler.isPanelActive() && committedSeq < githubReposSeq) {
+          const target = githubReposSeq
+          await isolator.collect('workspace-repos')
+          if (!disposed && scheduler.isPanelActive()) {
+            await isolator.collect('workspace-repos')
+          }
+          committedSeq = target
+        }
+      } finally {
+        githubReposTrailingRunning = false
+      }
+    }
+    void runLoop()
+  }
+
+  const triggerGitHubCacheRefresh = (
+    updatedCacheScopeKey: string | null,
+    includeWorkspaceRepos: boolean
+  ): void => {
+    if (disposed || !scheduler.isPanelActive()) {
+      return
+    }
+    if (updatedCacheScopeKey !== null) {
+      const currentScope = bus.getScope()
+      const activeCacheKey = makeGitHubCacheScopeKey(currentScope.workspaceId, currentScope.scopeKey)
+      if (activeCacheKey !== updatedCacheScopeKey) {
+        return
+      }
+    }
+    triggerIssuesTrailingRefresh()
+    if (includeWorkspaceRepos) {
+      triggerReposTrailingRefresh()
+    }
+  }
+
   const useDefaultCollectors = options.collectors === undefined
   const collectors: readonly BlockCollector[] = useDefaultCollectors
     ? (() => {
@@ -260,10 +351,25 @@ export async function createWorkerRuntime(
           bus,
           host: createStatusBarHostAdapter(orca)
         })
+        githubCache = new GitHubCache({
+          onCacheUpdated: (cacheScopeKey) => {
+            triggerGitHubCacheRefresh(cacheScopeKey, true)
+          }
+        })
+        const sharedGitHubCache = githubCache
         return [
           createContextCollector(),
           createWorkspaceReposCollector({
-            isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true
+            isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true,
+            registerBranchTargets: (workspaceId, targets) => {
+              sharedGitHubCache.registerBranchTargets(workspaceId, targets)
+            },
+            lookupBranchPr: (repoPath, branch) =>
+              sharedGitHubCache.lookupBranchPr(repoPath, branch, bus.getScope().workspaceId)
+          }),
+          createIssuesAndPrsCollector({
+            githubCache: sharedGitHubCache,
+            getReadCount: (readKey: string) => issueReadStateMap[readKey]
           }),
           createTasksAndThreadsCollector({ sideChatsHost }),
           createQuotaCollector({
@@ -408,6 +514,28 @@ export async function createWorkerRuntime(
     })
   )
 
+  disposables.push(
+    orca.panels.handle(IPC_METHODS.ISSUES_MARK_READ, (input: JsonValue | undefined) => {
+      const parsed = parseIssueMarkReadRequest(input)
+      if (!parsed) {
+        throw makeInvalidParamsError('Invalid issuesAndPrs.markRead request payload')
+      }
+      const prev = issueReadStateMap[parsed.readKey]
+      const nextCount = prev !== undefined ? Math.max(prev, parsed.commentCount) : parsed.commentCount
+      issueReadStateMap = updateReadStateMap(
+        issueReadStateMap,
+        parsed.readKey,
+        nextCount,
+        MAX_READ_STATE_ENTRIES
+      )
+      if (prev !== nextCount && isolator.getCollector('issues-and-prs')) {
+        // Only refresh Issues & PRs; do not run Block 2 Git commands on Issue read-state changes.
+        triggerGitHubCacheRefresh(null, false)
+      }
+      return { ok: true } as unknown as JsonValue
+    })
+  )
+
   if (useDefaultCollectors) {
     // Hydrate persisted Additional Repos collapse state (non-fatal if storage is unavailable).
     try {
@@ -417,6 +545,16 @@ export async function createWorkerRuntime(
       expandedReposMap = sanitizeExpandedLruMap(stored?.value, MAX_EXPANDED_LRU_ENTRIES)
     } catch {
       expandedReposMap = {}
+    }
+
+    // Hydrate persisted Issue read-state baselines (non-fatal if storage is unavailable).
+    try {
+      const storedRead = (await orca.host.call('storage.get', {
+        key: ISSUES_READ_STATE_STORAGE_KEY
+      })) as { value?: unknown } | null
+      issueReadStateMap = sanitizeReadStateMap(storedRead?.value, MAX_READ_STATE_ENTRIES)
+    } catch {
+      issueReadStateMap = {}
     }
   }
 
@@ -454,6 +592,7 @@ export async function createWorkerRuntime(
         sideChatsRefreshTimer = null
       }
       statusBarController?.dispose()
+      githubCache?.dispose()
       scheduler.dispose()
       isolator.dispose()
       bus.dispose()

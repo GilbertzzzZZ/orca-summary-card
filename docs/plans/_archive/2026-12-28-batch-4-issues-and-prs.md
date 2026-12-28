@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # 批次 4 实施 Plan：关联事项与分支 PR 联动（PR 4）
 
-Design: ../designs/blocks/issues-and-prs.md, ../designs/blocks/workspace-repos.md
+Design: ../../designs/blocks/issues-and-prs.md, ../../designs/blocks/workspace-repos.md
 
 ## 已确认默认口径（2026-12-28）
 

@@ -19,7 +19,9 @@ export const IPC_METHODS = {
   /** Explicit per-block manual retry/refresh request. */
   BLOCK_REFRESH: 'block.refresh',
   /** Persists per-workspace Additional Repos collapse/expand state in worker cache. */
-  WORKSPACE_REPOS_SET_EXPANDED: 'workspaceRepos.setExpanded'
+  WORKSPACE_REPOS_SET_EXPANDED: 'workspaceRepos.setExpanded',
+  /** Updates in-memory Issue read comment count baseline after confirmed openExternal. */
+  ISSUES_MARK_READ: 'issuesAndPrs.markRead'
 } as const
 
 export const IPC_EVENTS = {
@@ -154,6 +156,11 @@ export interface WorkspaceReposToggleRequest {
   readonly expanded: boolean
 }
 
+export interface IssueMarkReadRequest {
+  readonly readKey: string
+  readonly commentCount: number
+}
+
 export function parseBlockRefreshRequest(raw: unknown): BlockRefreshRequest | null {
   if (typeof raw !== 'object' || raw === null) {
     return null
@@ -176,6 +183,28 @@ export function parseWorkspaceReposToggleRequest(raw: unknown): WorkspaceReposTo
   return {
     workspaceId: rec.workspaceId,
     expanded: rec.expanded
+  }
+}
+
+export function parseIssueMarkReadRequest(raw: unknown): IssueMarkReadRequest | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.readKey !== 'string' || rec.readKey.trim() === '' || rec.readKey.length > 256) {
+    return null
+  }
+  if (
+    typeof rec.commentCount !== 'number' ||
+    !Number.isFinite(rec.commentCount) ||
+    !Number.isInteger(rec.commentCount) ||
+    rec.commentCount < 0
+  ) {
+    return null
+  }
+  return {
+    readKey: rec.readKey.trim(),
+    commentCount: rec.commentCount
   }
 }
 

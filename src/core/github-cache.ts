@@ -1,0 +1,1115 @@
+/**
+ * Shared asynchronous GitHub metadata cache (`gh api graphql`) for Block 3 (Issues & PRs)
+ * and Block 2 (Workspace Repos branch PR badges).
+ *
+ * Key guarantees:
+ * - Batches all GitHub issues, PRs, and co-located expanded non-default branch lookups
+ *   for a scope into a single `gh api graphql` subprocess call through `core/orca-cli.ts`.
+ * - Strictly enforces the zero-extra-request constraint: when a scope has no GitHub
+ *   references, no `gh` call is ever launched for branch PRs alone.
+ * - Uses GraphQL variables (`-f`) for owner, repo, and headRefName (zero query interpolation).
+ * - Stale-while-revalidate (120 s default TTL), per-scope single-flight dedup,
+ *   exponential backoff on offline/auth/rate-limit errors, and partial-error tolerance.
+ */
+
+import {
+  CliError,
+  runCommand as defaultRunCommand,
+  type RunCommandOptions,
+  type RunCommandResult
+} from './orca-cli.ts'
+
+export const DEFAULT_GITHUB_CACHE_TTL_MS = 120_000
+export const DEFAULT_GITHUB_TIMEOUT_MS = 6_000
+export const DEFAULT_GITHUB_BACKOFF_BASE_MS = 60_000
+export const DEFAULT_GITHUB_BACKOFF_MAX_MS = 300_000
+export const MAX_BATCH_REFS = 30
+export const MAX_BATCH_BRANCHES = 10
+export const MAX_CACHED_ITEMS = 300
+export const MAX_CACHED_BRANCHES = 100
+export const MAX_CACHED_SCOPES = 50
+
+const GITHUB_SLUG_RE = /^[A-Za-z0-9_.-]{1,100}$/
+
+export type GitHubRefKind = 'issue' | 'pr'
+export type GitHubCiStatus = 'OK' | 'FAIL' | 'PEND'
+
+export interface GitHubRepoSlug {
+  readonly owner: string
+  readonly repo: string
+}
+
+export interface GitHubRefKey {
+  readonly owner: string
+  readonly repo: string
+  readonly kind: GitHubRefKind
+  readonly number: number
+}
+
+export interface GitHubIssueMetadata {
+  readonly kind: 'issue'
+  readonly owner: string
+  readonly repo: string
+  readonly number: number
+  readonly title: string
+  readonly state: 'OPEN' | 'CLOSED'
+  readonly url: string
+  readonly updatedAt: string | null
+  readonly commentCount: number
+  readonly assignees: readonly string[]
+  readonly fetchedAt: number
+}
+
+export interface GitHubPrMetadata {
+  readonly kind: 'pr'
+  readonly owner: string
+  readonly repo: string
+  readonly number: number
+  readonly title: string
+  readonly state: 'OPEN' | 'DRAFT' | 'MERGED' | 'CLOSED'
+  readonly url: string
+  readonly updatedAt: string | null
+  readonly headRefName: string | null
+  readonly ciStatus: GitHubCiStatus | null
+  readonly fetchedAt: number
+}
+
+export type GitHubItemMetadata = GitHubIssueMetadata | GitHubPrMetadata
+
+export interface BranchPrTarget {
+  readonly repoPath: string
+  readonly owner: string
+  readonly repo: string
+  readonly headRefName: string
+}
+
+export interface CachedBranchPr {
+  readonly number: number
+  readonly url: string
+  readonly state: 'OPEN' | 'DRAFT' | 'MERGED' | 'CLOSED'
+  readonly headRefName: string
+  readonly fetchedAt: number
+}
+
+export interface GitHubBatchReadRequest {
+  readonly scopeKey: string
+  readonly workspaceId: string | null
+  readonly refs: readonly GitHubRefKey[]
+  readonly manual?: boolean
+  readonly signal?: AbortSignal
+}
+
+export interface GitHubBatchReadResult {
+  readonly items: ReadonlyMap<string, GitHubItemMetadata>
+  readonly offline: boolean
+  readonly offlineReason: string | null
+  readonly refreshing: boolean
+  readonly lastFetchedAt: number | null
+}
+
+export interface GitHubCacheOptions {
+  readonly runCommand?: (
+    command: string,
+    args?: readonly string[],
+    options?: RunCommandOptions
+  ) => Promise<RunCommandResult>
+  readonly ttlMs?: number
+  readonly timeoutMs?: number
+  readonly backoffBaseMs?: number
+  readonly backoffMaxMs?: number
+  readonly now?: () => number
+  readonly onCacheUpdated?: (scopeKey: string) => void
+}
+
+interface ScopeSyncState {
+  readonly lastFetchedAt: number | null
+  readonly refSignature: string
+  readonly offline: boolean
+  readonly offlineReason: string | null
+  readonly consecutiveErrors: number
+  readonly nextRetryAt: number
+}
+
+interface BuiltGraphQlQuery {
+  readonly query: string
+  readonly args: readonly string[]
+  readonly repoAliases: ReadonlyArray<{
+    readonly alias: string
+    readonly owner: string
+    readonly repo: string
+    readonly issues: ReadonlyArray<{ readonly alias: string; readonly number: number }>
+    readonly prs: ReadonlyArray<{ readonly alias: string; readonly number: number }>
+    readonly branches: ReadonlyArray<{ readonly alias: string; readonly headRefName: string }>
+  }>
+}
+
+export function isValidGitHubSlug(owner: string, repo: string): boolean {
+  return GITHUB_SLUG_RE.test(owner) && GITHUB_SLUG_RE.test(repo)
+}
+
+export function makeGitHubItemKey(
+  owner: string,
+  repo: string,
+  kind: GitHubRefKind,
+  number: number
+): string {
+  return `${owner.toLowerCase()}/${repo.toLowerCase()}#${kind}:${number}`
+}
+
+export function makeBranchPrCacheKey(owner: string, repo: string, branch: string): string {
+  return `${owner.toLowerCase()}/${repo.toLowerCase()}::${branch}`
+}
+
+/**
+ * Parses a GitHub repository URL or Git remote URL (HTTPS or SSH) into `{ owner, repo }`.
+ */
+export function parseGitHubRepoUrl(rawUrl: string): GitHubRepoSlug | null {
+  if (typeof rawUrl !== 'string') {
+    return null
+  }
+  const trimmed = rawUrl.trim()
+  if (!trimmed) {
+    return null
+  }
+
+  // SSH form: git@github.com:owner/repo(.git)
+  const sshMatch = /^git@github\.com:([^/\s]+)\/([^/\s#?]+?)(?:\.git)?\/?$/i.exec(trimmed)
+  if (sshMatch) {
+    const owner = sshMatch[1] ?? ''
+    const repo = sshMatch[2] ?? ''
+    return isValidGitHubSlug(owner, repo) ? { owner, repo } : null
+  }
+
+  // ssh://git@github.com/owner/repo(.git) or https://github.com/owner/repo(.git)
+  try {
+    const parsed = new URL(trimmed)
+    const host = parsed.hostname.toLowerCase()
+    if (host !== 'github.com' && host !== 'www.github.com') {
+      return null
+    }
+    const segments = parsed.pathname.split('/').filter((s) => s.length > 0)
+    if (segments.length < 2) {
+      return null
+    }
+    const owner = segments[0] ?? ''
+    const repo = (segments[1] ?? '').replace(/\.git$/i, '')
+    return isValidGitHubSlug(owner, repo) ? { owner, repo } : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Parses a GitHub Issue or PR URL into `{ owner, repo, kind, number }`.
+ */
+export function parseGitHubReferenceUrl(rawUrl: string): GitHubRefKey | null {
+  if (typeof rawUrl !== 'string') {
+    return null
+  }
+  try {
+    const parsed = new URL(rawUrl.trim())
+    const host = parsed.hostname.toLowerCase()
+    if (host !== 'github.com' && host !== 'www.github.com') {
+      return null
+    }
+    const segments = parsed.pathname.split('/').filter((s) => s.length > 0)
+    if (segments.length < 4) {
+      return null
+    }
+    const owner = segments[0] ?? ''
+    const repo = segments[1] ?? ''
+    const section = segments[2]?.toLowerCase()
+    const numRaw = segments[3] ?? ''
+    if (!isValidGitHubSlug(owner, repo)) {
+      return null
+    }
+    if (section !== 'issues' && section !== 'pull') {
+      return null
+    }
+    if (!/^\d+$/.test(numRaw)) {
+      return null
+    }
+    const num = Number.parseInt(numRaw, 10)
+    if (!Number.isSafeInteger(num) || num <= 0) {
+      return null
+    }
+    return {
+      owner,
+      repo,
+      kind: section === 'issues' ? 'issue' : 'pr',
+      number: num
+    }
+  } catch {
+    return null
+  }
+}
+
+function normalizeCiStatus(raw: unknown): GitHubCiStatus | null {
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const upper = raw.toUpperCase()
+  if (upper === 'SUCCESS') {
+    return 'OK'
+  }
+  if (upper === 'FAILURE' || upper === 'ERROR') {
+    return 'FAIL'
+  }
+  if (upper === 'PENDING' || upper === 'EXPECTED') {
+    return 'PEND'
+  }
+  return null
+}
+
+function normalizePrState(rawState: unknown, isDraft: unknown): 'OPEN' | 'DRAFT' | 'MERGED' | 'CLOSED' {
+  const upper = typeof rawState === 'string' ? rawState.toUpperCase() : ''
+  if (upper === 'MERGED') {
+    return 'MERGED'
+  }
+  if (upper === 'CLOSED') {
+    return 'CLOSED'
+  }
+  if (isDraft === true) {
+    return 'DRAFT'
+  }
+  return 'OPEN'
+}
+
+function normalizeIssueState(rawState: unknown): 'OPEN' | 'CLOSED' {
+  return typeof rawState === 'string' && rawState.toUpperCase() === 'CLOSED' ? 'CLOSED' : 'OPEN'
+}
+
+function formatOfflineReason(err: unknown): string {
+  if (err instanceof CliError) {
+    if (err.code === 'enoent') {
+      return 'gh CLI not found'
+    }
+    if (err.code === 'timeout') {
+      return 'GitHub request timed out'
+    }
+    const stderrLower = err.stderr.toLowerCase()
+    if (stderrLower.includes('rate limit') || stderrLower.includes('429') || stderrLower.includes('abuse')) {
+      return 'GitHub rate limited'
+    }
+    if (
+      stderrLower.includes('auth login') ||
+      stderrLower.includes('not logged') ||
+      stderrLower.includes('401') ||
+      stderrLower.includes('bad credentials')
+    ) {
+      return 'GitHub authentication required'
+    }
+    return 'GitHub offline'
+  }
+  return 'GitHub offline'
+}
+
+const HTTP_AUTH_OR_RATE_LIMIT_RE =
+  /(?:\bhttp\s+(?:status\s+)?(?:401|429)\b|\b(?:status|error|code)[:\s]+(?:401|429)\b|\b(?:401\s+unauthorized|429\s+too\s+many\s+requests)\b)/i
+
+function isAuthOrRateLimitText(text: string): boolean {
+  const lower = text.toLowerCase()
+  return (
+    lower.includes('rate limit') ||
+    lower.includes('secondary rate') ||
+    lower.includes('abuse detection') ||
+    lower.includes('auth login') ||
+    lower.includes('not logged') ||
+    lower.includes('bad credentials') ||
+    HTTP_AUTH_OR_RATE_LIMIT_RE.test(text)
+  )
+}
+
+function tryExtractPartialGraphQlPayload(
+  err: unknown
+): {
+  data: Record<string, Record<string, unknown> | null>
+  errors?: ReadonlyArray<{ message?: unknown }>
+} | null {
+  if (!(err instanceof CliError) || err.code !== 'exec_failed' || !err.stdout) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse(err.stdout) as {
+      data?: Record<string, Record<string, unknown> | null> | null
+      errors?: ReadonlyArray<{ message?: unknown; type?: unknown }>
+    } | null
+    if (!parsed || !parsed.data || typeof parsed.data !== 'object') {
+      return null
+    }
+    const blockingTypes = new Set([
+      'RATE_LIMITED',
+      'FORBIDDEN',
+      'INSUFFICIENT_SCOPES',
+      'UNAUTHORIZED'
+    ])
+    let hasStructuredErrors = false
+    if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      hasStructuredErrors = true
+      for (const gqlErr of parsed.errors) {
+        const type = typeof gqlErr?.type === 'string' ? gqlErr.type.toUpperCase() : ''
+        if (type === 'NOT_FOUND') {
+          continue
+        }
+        if (blockingTypes.has(type)) {
+          return null
+        }
+        const msg = typeof gqlErr?.message === 'string' ? gqlErr.message : ''
+        if (isAuthOrRateLimitText(msg)) {
+          return null
+        }
+      }
+    }
+    if (!hasStructuredErrors && isAuthOrRateLimitText(err.stderr)) {
+      return null
+    }
+    return {
+      data: parsed.data,
+      ...(parsed.errors ? { errors: parsed.errors } : {})
+    }
+  } catch {
+    return null
+  }
+}
+
+function touchLru<K, V>(map: Map<K, V>, key: K, value: V, cap: number): void {
+  if (map.has(key)) {
+    map.delete(key)
+  }
+  map.set(key, value)
+  while (map.size > cap) {
+    const oldest = map.keys().next().value
+    if (oldest === undefined) {
+      break
+    }
+    map.delete(oldest)
+  }
+}
+
+/**
+ * Builds a single parameterized GraphQL query grouping refs and co-located branch targets
+ * by `owner/repo`. All strings (`owner`, `repo`, `headRefName`) are passed via `-f` variables.
+ */
+export function buildBatchGraphQlQuery(
+  refs: readonly GitHubRefKey[],
+  branchTargets: readonly BranchPrTarget[] = []
+): BuiltGraphQlQuery | null {
+  interface RepoBucket {
+    owner: string
+    repo: string
+    issues: Set<number>
+    prs: Set<number>
+    branches: Set<string>
+  }
+
+  const buckets = new Map<string, RepoBucket>()
+  let refCount = 0
+
+  for (const ref of refs) {
+    if (refCount >= MAX_BATCH_REFS) {
+      break
+    }
+    if (!isValidGitHubSlug(ref.owner, ref.repo) || !Number.isSafeInteger(ref.number) || ref.number <= 0) {
+      continue
+    }
+    const repoKey = `${ref.owner.toLowerCase()}/${ref.repo.toLowerCase()}`
+    let bucket = buckets.get(repoKey)
+    if (!bucket) {
+      bucket = {
+        owner: ref.owner,
+        repo: ref.repo,
+        issues: new Set(),
+        prs: new Set(),
+        branches: new Set()
+      }
+      buckets.set(repoKey, bucket)
+    }
+    if (ref.kind === 'issue') {
+      if (!bucket.issues.has(ref.number)) {
+        bucket.issues.add(ref.number)
+        refCount += 1
+      }
+    } else {
+      if (!bucket.prs.has(ref.number)) {
+        bucket.prs.add(ref.number)
+        refCount += 1
+      }
+    }
+  }
+
+  // Zero-extra-request constraint: only attach branch PR lookups for repositories
+  // that ALREADY have at least one GitHub reference in this batch.
+  if (buckets.size === 0) {
+    return null
+  }
+
+  let branchCount = 0
+  for (const target of branchTargets) {
+    if (branchCount >= MAX_BATCH_BRANCHES) {
+      break
+    }
+    if (!target.headRefName || !isValidGitHubSlug(target.owner, target.repo)) {
+      continue
+    }
+    const repoKey = `${target.owner.toLowerCase()}/${target.repo.toLowerCase()}`
+    const bucket = buckets.get(repoKey)
+    if (!bucket) {
+      continue
+    }
+    if (!bucket.branches.has(target.headRefName)) {
+      bucket.branches.add(target.headRefName)
+      branchCount += 1
+    }
+  }
+
+  const varDecls: string[] = []
+  const cliArgs: string[] = ['api', 'graphql']
+  const repoBlocks: string[] = []
+  const repoAliases: Array<{
+    readonly alias: string
+    readonly owner: string
+    readonly repo: string
+    readonly issues: Array<{ readonly alias: string; readonly number: number }>
+    readonly prs: Array<{ readonly alias: string; readonly number: number }>
+    readonly branches: Array<{ readonly alias: string; readonly headRefName: string }>
+  }> = []
+
+  let repoIndex = 0
+  for (const bucket of buckets.values()) {
+    const rAlias = `r${repoIndex}`
+    const ownerVar = `o${repoIndex}`
+    const nameVar = `n${repoIndex}`
+    repoIndex += 1
+
+    varDecls.push(`$${ownerVar}: String!`, `$${nameVar}: String!`)
+    cliArgs.push('-f', `${ownerVar}=${bucket.owner}`, '-f', `${nameVar}=${bucket.repo}`)
+
+    const fieldLines: string[] = []
+    const issueMeta: Array<{ readonly alias: string; readonly number: number }> = []
+    const prMeta: Array<{ readonly alias: string; readonly number: number }> = []
+    const branchMeta: Array<{ readonly alias: string; readonly headRefName: string }> = []
+
+    let iIdx = 0
+    for (const num of Array.from(bucket.issues).sort((a, b) => a - b)) {
+      const alias = `i${iIdx}`
+      iIdx += 1
+      issueMeta.push({ alias, number: num })
+      fieldLines.push(
+        `${alias}: issue(number: ${num}) { number title state url updatedAt comments { totalCount } assignees(first: 3) { nodes { login } } }`
+      )
+    }
+
+    let pIdx = 0
+    for (const num of Array.from(bucket.prs).sort((a, b) => a - b)) {
+      const alias = `p${pIdx}`
+      pIdx += 1
+      prMeta.push({ alias, number: num })
+      fieldLines.push(
+        `${alias}: pullRequest(number: ${num}) { number title state isDraft url updatedAt headRefName commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }`
+      )
+    }
+
+    let bIdx = 0
+    for (const branch of Array.from(bucket.branches).sort()) {
+      const alias = `b${bIdx}`
+      const branchVar = `${rAlias}b${bIdx}`
+      bIdx += 1
+      branchMeta.push({ alias, headRefName: branch })
+      varDecls.push(`$${branchVar}: String!`)
+      cliArgs.push('-f', `${branchVar}=${branch}`)
+      fieldLines.push(
+        `${alias}: pullRequests(headRefName: $${branchVar}, first: 3, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number url state isDraft headRefName updatedAt } }`
+      )
+    }
+
+    repoBlocks.push(
+      `${rAlias}: repository(owner: $${ownerVar}, name: $${nameVar}) { ${fieldLines.join(' ')} }`
+    )
+    repoAliases.push({
+      alias: rAlias,
+      owner: bucket.owner,
+      repo: bucket.repo,
+      issues: issueMeta,
+      prs: prMeta,
+      branches: branchMeta
+    })
+  }
+
+  const query = `query(${varDecls.join(', ')}) { ${repoBlocks.join(' ')} }`
+  return {
+    query,
+    args: [...cliArgs, '-f', `query=${query}`],
+    repoAliases
+  }
+}
+
+function pickBestBranchPr(
+  nodes: readonly unknown[],
+  headRefName: string,
+  fetchedAt: number
+): CachedBranchPr | null {
+  const candidates: CachedBranchPr[] = []
+  for (const raw of nodes) {
+    if (!raw || typeof raw !== 'object') {
+      continue
+    }
+    const rec = raw as Record<string, unknown>
+    const number = typeof rec.number === 'number' && Number.isSafeInteger(rec.number) ? rec.number : null
+    const url = typeof rec.url === 'string' && rec.url.startsWith('https://') ? rec.url : null
+    if (number === null || url === null) {
+      continue
+    }
+    candidates.push({
+      number,
+      url,
+      state: normalizePrState(rec.state, rec.isDraft),
+      headRefName: typeof rec.headRefName === 'string' ? rec.headRefName : headRefName,
+      fetchedAt
+    })
+  }
+  if (candidates.length === 0) {
+    return null
+  }
+  const rank = (state: CachedBranchPr['state']): number => {
+    if (state === 'OPEN') return 0
+    if (state === 'DRAFT') return 1
+    if (state === 'MERGED') return 2
+    return 3
+  }
+  candidates.sort((a, b) => rank(a.state) - rank(b.state))
+  return candidates[0] ?? null
+}
+
+function buildRefSignature(refs: readonly GitHubRefKey[]): string {
+  const unique = new Set<string>()
+  for (const r of refs) {
+    if (unique.size >= MAX_BATCH_REFS) {
+      break
+    }
+    unique.add(makeGitHubItemKey(r.owner, r.repo, r.kind, r.number))
+  }
+  return Array.from(unique).sort().join(',')
+}
+
+export function makeGitHubCacheScopeKey(
+  workspaceId: string | null,
+  scopeKey: string
+): string {
+  return workspaceId ? `ws:${workspaceId}` : scopeKey
+}
+
+export class GitHubCache {
+  private readonly runCmd: NonNullable<GitHubCacheOptions['runCommand']>
+  private readonly ttlMs: number
+  private readonly timeoutMs: number
+  private readonly backoffBaseMs: number
+  private readonly backoffMaxMs: number
+  private readonly now: () => number
+  private readonly onCacheUpdated?: (scopeKey: string) => void
+
+  private readonly items = new Map<string, GitHubItemMetadata>()
+  private readonly itemWriteSeq = new Map<string, number>()
+  private readonly branchPrs = new Map<string, { readonly pr: CachedBranchPr | null; readonly fetchedAt: number }>()
+  private readonly branchWriteSeq = new Map<string, number>()
+  private readonly repoSlugByPath = new Map<string, GitHubRepoSlug>()
+  private readonly repoPathsByWorkspace = new Map<string, readonly string[]>()
+  private readonly branchTargetsByWorkspace = new Map<string, readonly BranchPrTarget[]>()
+  private readonly scopeStates = new Map<string, ScopeSyncState>()
+  private readonly inFlightByScope = new Map<string, Promise<void>>()
+  private nextFetchSeq = 0
+  private disposed = false
+
+  constructor(options: GitHubCacheOptions = {}) {
+    this.runCmd = options.runCommand ?? defaultRunCommand
+    this.ttlMs = options.ttlMs ?? DEFAULT_GITHUB_CACHE_TTL_MS
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_GITHUB_TIMEOUT_MS
+    this.backoffBaseMs = options.backoffBaseMs ?? DEFAULT_GITHUB_BACKOFF_BASE_MS
+    this.backoffMaxMs = options.backoffMaxMs ?? DEFAULT_GITHUB_BACKOFF_MAX_MS
+    this.now = options.now ?? Date.now
+    this.onCacheUpdated = options.onCacheUpdated
+  }
+
+  /**
+   * Registers expanded non-default GitHub repo branches for a workspace so Block 3's
+   * co-located GraphQL query can opportunistically resolve their branch PRs at zero extra cost.
+   */
+  registerBranchTargets(workspaceId: string, targets: readonly BranchPrTarget[]): void {
+    if (!workspaceId) {
+      return
+    }
+    const prevPaths = this.repoPathsByWorkspace.get(workspaceId) ?? []
+    const nextPaths = new Set<string>()
+    const validTargets: BranchPrTarget[] = []
+    for (const target of targets) {
+      if (!target.repoPath || !target.headRefName || !isValidGitHubSlug(target.owner, target.repo)) {
+        continue
+      }
+      validTargets.push(target)
+      nextPaths.add(target.repoPath)
+      touchLru(
+        this.repoSlugByPath,
+        target.repoPath,
+        { owner: target.owner, repo: target.repo },
+        MAX_CACHED_BRANCHES
+      )
+    }
+    // Prune stale repoPath -> slug mappings no longer owned by this workspace (unless referenced by another workspace).
+    for (const oldPath of prevPaths) {
+      if (nextPaths.has(oldPath)) {
+        continue
+      }
+      let usedElsewhere = false
+      for (const [otherWsId, otherPaths] of this.repoPathsByWorkspace) {
+        if (otherWsId !== workspaceId && otherPaths.includes(oldPath)) {
+          usedElsewhere = true
+          break
+        }
+      }
+      if (!usedElsewhere) {
+        this.repoSlugByPath.delete(oldPath)
+      }
+    }
+    touchLru(this.repoPathsByWorkspace, workspaceId, Array.from(nextPaths), MAX_CACHED_SCOPES)
+    touchLru(this.branchTargetsByWorkspace, workspaceId, validTargets, MAX_CACHED_SCOPES)
+  }
+
+  /**
+   * Synchronous read-only lookup for Block 2 (Workspace Repos) row 2 `[PR #N]` badge.
+   * Never triggers any network request; returns null when cache is expired or offline.
+   */
+  lookupBranchPr(repoPath: string, branch: string, workspaceId?: string | null): CachedBranchPr | null {
+    if (!repoPath || !branch) {
+      return null
+    }
+    if (workspaceId) {
+      const wsState = this.scopeStates.get(makeGitHubCacheScopeKey(workspaceId, workspaceId))
+      if (wsState?.offline) {
+        return null
+      }
+    }
+    const slug = this.repoSlugByPath.get(repoPath)
+    if (!slug) {
+      return null
+    }
+    return this.lookupBranchPrBySlug(slug.owner, slug.repo, branch, workspaceId)
+  }
+
+  lookupBranchPrBySlug(
+    owner: string,
+    repo: string,
+    branch: string,
+    workspaceId?: string | null
+  ): CachedBranchPr | null {
+    if (!branch || !isValidGitHubSlug(owner, repo)) {
+      return null
+    }
+    if (workspaceId) {
+      const wsState = this.scopeStates.get(makeGitHubCacheScopeKey(workspaceId, workspaceId))
+      if (wsState?.offline) {
+        return null
+      }
+    }
+    const currentMs = this.now()
+    const key = makeBranchPrCacheKey(owner, repo, branch)
+    const entry = this.branchPrs.get(key)
+    if (entry && currentMs - entry.fetchedAt < this.ttlMs) {
+      if (entry.pr) {
+        return entry.pr
+      }
+    }
+    // Also check fresh PR items already fetched by Block 3 in the same repo with matching headRefName.
+    const prefix = `${owner.toLowerCase()}/${repo.toLowerCase()}#pr:`
+    const matches: CachedBranchPr[] = []
+    for (const [itemKey, item] of this.items) {
+      if (
+        item.kind === 'pr' &&
+        itemKey.startsWith(prefix) &&
+        item.headRefName === branch &&
+        currentMs - item.fetchedAt < this.ttlMs
+      ) {
+        matches.push({
+          number: item.number,
+          url: item.url,
+          state: item.state,
+          headRefName: item.headRefName,
+          fetchedAt: item.fetchedAt
+        })
+      }
+    }
+    if (matches.length === 0) {
+      return null
+    }
+    const rank = (state: CachedBranchPr['state']): number => {
+      if (state === 'OPEN') return 0
+      if (state === 'DRAFT') return 1
+      if (state === 'MERGED') return 2
+      return 3
+    }
+    matches.sort((a, b) => rank(a.state) - rank(b.state))
+    return matches[0] ?? null
+  }
+
+  /**
+   * Returns cached GitHub metadata for the requested references immediately, launching
+   * at most one single-flight background `gh api graphql` refresh per workspace when stale or missing.
+   * When `manual === true`, awaits the live refresh so Retry updates immediately.
+   */
+  async readBatch(request: GitHubBatchReadRequest): Promise<GitHubBatchReadResult> {
+    const validRefs = request.refs.filter(
+      (r) => isValidGitHubSlug(r.owner, r.repo) && Number.isSafeInteger(r.number) && r.number > 0
+    )
+
+    // Zero-extra-request constraint: no GitHub references => 0 network calls.
+    if (validRefs.length === 0) {
+      return {
+        items: new Map(),
+        offline: false,
+        offlineReason: null,
+        refreshing: false,
+        lastFetchedAt: null
+      }
+    }
+
+    const cacheScopeKey = makeGitHubCacheScopeKey(request.workspaceId, request.scopeKey)
+    const branchTargets = request.workspaceId
+      ? (this.branchTargetsByWorkspace.get(request.workspaceId) ?? [])
+      : []
+
+    const currentMs = this.now()
+    const state = this.scopeStates.get(cacheScopeKey) ?? null
+    // Freshness signature depends ONLY on GitHub references so branch-target changes never trigger extra gh calls.
+    const signature = buildRefSignature(validRefs)
+    const isFresh =
+      state !== null &&
+      state.lastFetchedAt !== null &&
+      !state.offline &&
+      currentMs - state.lastFetchedAt < this.ttlMs &&
+      state.refSignature === signature
+
+    const inBackoff =
+      !request.manual &&
+      state !== null &&
+      state.offline &&
+      currentMs < state.nextRetryAt
+
+    const needsRefresh = request.manual === true || (!isFresh && !inBackoff)
+
+    if (needsRefresh && !this.disposed) {
+      const flight = this.startSingleFlightRefresh(
+        cacheScopeKey,
+        validRefs,
+        branchTargets,
+        signature,
+        request.manual ? request.signal : undefined
+      )
+      if (request.manual) {
+        await flight
+      }
+    }
+
+    const latestState = this.scopeStates.get(cacheScopeKey) ?? null
+    const items = new Map<string, GitHubItemMetadata>()
+    for (const ref of validRefs) {
+      const key = makeGitHubItemKey(ref.owner, ref.repo, ref.kind, ref.number)
+      const cached = this.items.get(key)
+      if (cached) {
+        items.set(key, cached)
+      }
+    }
+
+    return {
+      items,
+      offline: latestState?.offline ?? false,
+      offlineReason: latestState?.offlineReason ?? null,
+      refreshing: this.inFlightByScope.has(cacheScopeKey),
+      lastFetchedAt: latestState?.lastFetchedAt ?? null
+    }
+  }
+
+  private startSingleFlightRefresh(
+    cacheScopeKey: string,
+    refs: readonly GitHubRefKey[],
+    branchTargets: readonly BranchPrTarget[],
+    signature: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const existing = this.inFlightByScope.get(cacheScopeKey)
+    if (existing) {
+      return existing
+    }
+
+    const fetchSeq = ++this.nextFetchSeq
+    const promise = this.executeBatchFetch(
+      cacheScopeKey,
+      refs,
+      branchTargets,
+      signature,
+      fetchSeq,
+      signal
+    ).finally(() => {
+      if (this.inFlightByScope.get(cacheScopeKey) === promise) {
+        this.inFlightByScope.delete(cacheScopeKey)
+      }
+    })
+
+    this.inFlightByScope.set(cacheScopeKey, promise)
+    return promise
+  }
+
+  private async executeBatchFetch(
+    cacheScopeKey: string,
+    refs: readonly GitHubRefKey[],
+    branchTargets: readonly BranchPrTarget[],
+    signature: string,
+    fetchSeq: number,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const built = buildBatchGraphQlQuery(refs, branchTargets)
+    if (!built) {
+      return
+    }
+
+    const prevState = this.scopeStates.get(cacheScopeKey) ?? null
+
+    try {
+      let data: Record<string, Record<string, unknown> | null>
+      try {
+        const result = await this.runCmd('gh', built.args, {
+          timeoutMs: this.timeoutMs,
+          signal
+        })
+        if (this.disposed) {
+          return
+        }
+        const parsed = JSON.parse(result.stdout) as {
+          data?: Record<string, Record<string, unknown> | null> | null
+        } | null
+        if (!parsed?.data || typeof parsed.data !== 'object') {
+          throw new Error('GitHub GraphQL returned no data object')
+        }
+        data = parsed.data
+      } catch (cmdErr) {
+        // `gh api graphql` exits with code 1 when any single aliased node returns a GraphQL error
+        // (e.g. a 404 issue/PR), while still emitting valid partial `data` to stdout.
+        const partial = tryExtractPartialGraphQlPayload(cmdErr)
+        if (!partial) {
+          throw cmdErr
+        }
+        if (this.disposed) {
+          return
+        }
+        data = partial.data
+      }
+
+      const fetchedAt = this.now()
+      let updatedCount = 0
+      let deletedCount = 0
+
+      for (const repoSpec of built.repoAliases) {
+        const repoData = data[repoSpec.alias]
+        if (!repoData || typeof repoData !== 'object') {
+          // Repository itself returned null (404 / private): clear stale items and ALWAYS
+          // record itemWriteSeq so a late earlier fetch cannot resurrect a confirmed 404.
+          for (const issueSpec of repoSpec.issues) {
+            const key = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'issue', issueSpec.number)
+            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq) {
+              if (this.items.delete(key)) {
+                deletedCount += 1
+              }
+              this.itemWriteSeq.set(key, fetchSeq)
+            }
+          }
+          for (const prSpec of repoSpec.prs) {
+            const key = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'pr', prSpec.number)
+            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq) {
+              if (this.items.delete(key)) {
+                deletedCount += 1
+              }
+              this.itemWriteSeq.set(key, fetchSeq)
+            }
+          }
+          for (const branchSpec of repoSpec.branches) {
+            const bKey = makeBranchPrCacheKey(repoSpec.owner, repoSpec.repo, branchSpec.headRefName)
+            if ((this.branchWriteSeq.get(bKey) ?? 0) <= fetchSeq) {
+              touchLru(this.branchPrs, bKey, { pr: null, fetchedAt }, MAX_CACHED_BRANCHES)
+              this.branchWriteSeq.set(bKey, fetchSeq)
+            }
+          }
+          continue
+        }
+
+        for (const issueSpec of repoSpec.issues) {
+          const itemKey = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'issue', issueSpec.number)
+          if ((this.itemWriteSeq.get(itemKey) ?? 0) > fetchSeq) {
+            continue
+          }
+          const node = repoData[issueSpec.alias] as Record<string, unknown> | null | undefined
+          if (!node || typeof node !== 'object') {
+            if (this.items.delete(itemKey)) {
+              deletedCount += 1
+            }
+            this.itemWriteSeq.set(itemKey, fetchSeq)
+            continue
+          }
+          const num = typeof node.number === 'number' ? node.number : issueSpec.number
+          const title = typeof node.title === 'string' ? node.title : `#${num}`
+          const url =
+            typeof node.url === 'string' && node.url.startsWith('https://')
+              ? node.url
+              : `https://github.com/${repoSpec.owner}/${repoSpec.repo}/issues/${num}`
+          const commentsObj = node.comments as { totalCount?: unknown } | null | undefined
+          const commentCount =
+            typeof commentsObj?.totalCount === 'number' && commentsObj.totalCount >= 0
+              ? Math.floor(commentsObj.totalCount)
+              : 0
+          const assigneesObj = node.assignees as { nodes?: unknown } | null | undefined
+          const assignees: string[] = []
+          if (Array.isArray(assigneesObj?.nodes)) {
+            for (const a of assigneesObj.nodes) {
+              if (a && typeof a === 'object' && typeof (a as { login?: unknown }).login === 'string') {
+                const login = (a as { login: string }).login.trim()
+                if (login) {
+                  assignees.push(login)
+                }
+              }
+            }
+          }
+
+          const meta: GitHubIssueMetadata = {
+            kind: 'issue',
+            owner: repoSpec.owner,
+            repo: repoSpec.repo,
+            number: num,
+            title,
+            state: normalizeIssueState(node.state),
+            url,
+            updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : null,
+            commentCount,
+            assignees,
+            fetchedAt
+          }
+          touchLru(this.items, itemKey, meta, MAX_CACHED_ITEMS)
+          this.itemWriteSeq.set(itemKey, fetchSeq)
+          updatedCount += 1
+        }
+
+        for (const prSpec of repoSpec.prs) {
+          const itemKey = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'pr', prSpec.number)
+          if ((this.itemWriteSeq.get(itemKey) ?? 0) > fetchSeq) {
+            continue
+          }
+          const node = repoData[prSpec.alias] as Record<string, unknown> | null | undefined
+          if (!node || typeof node !== 'object') {
+            if (this.items.delete(itemKey)) {
+              deletedCount += 1
+            }
+            this.itemWriteSeq.set(itemKey, fetchSeq)
+            continue
+          }
+          const num = typeof node.number === 'number' ? node.number : prSpec.number
+          const title = typeof node.title === 'string' ? node.title : `#${num}`
+          const url =
+            typeof node.url === 'string' && node.url.startsWith('https://')
+              ? node.url
+              : `https://github.com/${repoSpec.owner}/${repoSpec.repo}/pull/${num}`
+          const commitsObj = node.commits as {
+            nodes?: ReadonlyArray<{
+              commit?: { statusCheckRollup?: { state?: unknown } | null } | null
+            }>
+          } | null | undefined
+          const rollupState = commitsObj?.nodes?.[0]?.commit?.statusCheckRollup?.state
+          const headRefName =
+            typeof node.headRefName === 'string' && node.headRefName.trim() !== ''
+              ? node.headRefName.trim()
+              : null
+
+          const meta: GitHubPrMetadata = {
+            kind: 'pr',
+            owner: repoSpec.owner,
+            repo: repoSpec.repo,
+            number: num,
+            title,
+            state: normalizePrState(node.state, node.isDraft),
+            url,
+            updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : null,
+            headRefName,
+            ciStatus: normalizeCiStatus(rollupState),
+            fetchedAt
+          }
+          touchLru(this.items, itemKey, meta, MAX_CACHED_ITEMS)
+          this.itemWriteSeq.set(itemKey, fetchSeq)
+          updatedCount += 1
+        }
+
+        for (const branchSpec of repoSpec.branches) {
+          const bKey = makeBranchPrCacheKey(repoSpec.owner, repoSpec.repo, branchSpec.headRefName)
+          if ((this.branchWriteSeq.get(bKey) ?? 0) > fetchSeq) {
+            continue
+          }
+          const conn = repoData[branchSpec.alias] as { nodes?: unknown } | null | undefined
+          const nodes = Array.isArray(conn?.nodes) ? conn.nodes : []
+          const best = pickBestBranchPr(nodes, branchSpec.headRefName, fetchedAt)
+          touchLru(this.branchPrs, bKey, { pr: best, fetchedAt }, MAX_CACHED_BRANCHES)
+          this.branchWriteSeq.set(bKey, fetchSeq)
+        }
+      }
+
+      touchLru(
+        this.scopeStates,
+        cacheScopeKey,
+        {
+          lastFetchedAt: fetchedAt,
+          refSignature: signature,
+          offline: false,
+          offlineReason: null,
+          consecutiveErrors: 0,
+          nextRetryAt: 0
+        },
+        MAX_CACHED_SCOPES
+      )
+
+      if (
+        !this.disposed &&
+        (updatedCount > 0 ||
+          deletedCount > 0 ||
+          prevState?.offline === true ||
+          prevState === null ||
+          built.repoAliases.some((r) => r.branches.length > 0))
+      ) {
+        this.onCacheUpdated?.(cacheScopeKey)
+      }
+    } catch (err) {
+      if (this.disposed) {
+        return
+      }
+      if (err instanceof CliError && err.code === 'aborted') {
+        return
+      }
+      const prev = this.scopeStates.get(cacheScopeKey)
+      const consecutiveErrors = (prev?.consecutiveErrors ?? 0) + 1
+      const backoffMs = Math.min(
+        this.backoffMaxMs,
+        this.backoffBaseMs * 2 ** Math.max(0, consecutiveErrors - 1)
+      )
+      touchLru(
+        this.scopeStates,
+        cacheScopeKey,
+        {
+          lastFetchedAt: prev?.lastFetchedAt ?? null,
+          refSignature: prev?.refSignature ?? '',
+          offline: true,
+          offlineReason: formatOfflineReason(err),
+          consecutiveErrors,
+          nextRetryAt: this.now() + backoffMs
+        },
+        MAX_CACHED_SCOPES
+      )
+      this.onCacheUpdated?.(cacheScopeKey)
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.inFlightByScope.clear()
+  }
+}
