@@ -1,0 +1,908 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import {
+  buildScopeKey,
+  GLOBAL_SCOPE_KEY,
+  type ActiveScope,
+  type BlockSnapshot,
+  type BlockViewHelpers
+} from '../../src/core/block-contract.ts'
+import { ContextBus } from '../../src/core/context-bus.ts'
+import {
+  createQuotaCollector,
+  DEFAULT_QUOTA_CACHE_TTL_MS,
+  DEFAULT_QUOTA_IDLE_POLL_INTERVAL_MS
+} from '../../src/blocks/quota/collector.ts'
+import {
+  AGENT_TO_PROVIDER_KEY,
+  computeTimeRemainingPercent,
+  formatCountdown,
+  normalizeEpochMs,
+  parseAccountListRateLimits
+} from '../../src/blocks/quota/rate-limits-parser.ts'
+import {
+  createQuotaView,
+  QUOTA_DISPLAY_MODE_STORAGE_KEY
+} from '../../src/blocks/quota/view.ts'
+import type { QuotaBlockData } from '../../src/blocks/quota/types.ts'
+
+class FakeElement {
+  readonly tagName: string
+  className = ''
+  style: Record<string, string> = {}
+  children: FakeElement[] = []
+  parentNode: FakeElement | null = null
+  private _textContent = ''
+  private attrs = new Map<string, string>()
+  private listeners = new Map<string, Array<() => void>>()
+
+  constructor(tagName: string) {
+    this.tagName = tagName.toUpperCase()
+  }
+
+  get textContent(): string {
+    if (this.children.length === 0) {
+      return this._textContent
+    }
+    return this._textContent + this.children.map((child) => child.textContent).join('')
+  }
+
+  set textContent(value: string) {
+    this.children = []
+    this._textContent = String(value)
+  }
+
+  get firstChild(): FakeElement | null {
+    return this.children[0] ?? null
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, String(value))
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name)
+  }
+
+  appendChild(child: FakeElement): FakeElement {
+    if (child.parentNode) {
+      child.parentNode.removeChild(child)
+    }
+    child.parentNode = this
+    this.children.push(child)
+    return child
+  }
+
+  removeChild(child: FakeElement): FakeElement {
+    const idx = this.children.indexOf(child)
+    if (idx !== -1) {
+      this.children.splice(idx, 1)
+      child.parentNode = null
+    }
+    return child
+  }
+
+  addEventListener(event: string, listener: () => void): void {
+    const list = this.listeners.get(event) ?? []
+    list.push(listener)
+    this.listeners.set(event, list)
+  }
+
+  click(): void {
+    const list = this.listeners.get('click') ?? []
+    for (const fn of list) {
+      fn()
+    }
+  }
+
+  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
+    const out: FakeElement[] = []
+    const walk = (node: FakeElement): void => {
+      if (predicate(node)) {
+        out.push(node)
+      }
+      for (const child of node.children) {
+        walk(child)
+      }
+    }
+    walk(this)
+    return out
+  }
+
+  findOne(predicate: (el: FakeElement) => boolean): FakeElement | null {
+    return this.findAll(predicate)[0] ?? null
+  }
+}
+
+function createFakeDocument(): { doc: Document; createRoot: () => FakeElement } {
+  const doc = {
+    createElement(tag: string): FakeElement {
+      return new FakeElement(tag)
+    }
+  } as unknown as Document
+  return {
+    doc,
+    createRoot: () => new FakeElement('div')
+  }
+}
+
+function makeScope(overrides: Partial<ActiveScope> = {}): ActiveScope {
+  const hostId = overrides.hostId ?? 'local'
+  const workspaceId = overrides.workspaceId === undefined ? 'local::/workspace/demo' : overrides.workspaceId
+  const sessionId = overrides.sessionId ?? null
+  return {
+    runtimeId: 'rt-test',
+    workspaceId,
+    workspaceName: 'demo',
+    workspacePath: '/workspace/demo',
+    branch: 'main',
+    hostId,
+    hostLabel: 'local',
+    isRemote: false,
+    hostConfirmedLocal: true,
+    sessionId,
+    sessionTitle: null,
+    agent: null,
+    scopeKey: buildScopeKey({ hostId, workspaceId, sessionId }),
+    generation: 1,
+    ...overrides
+  }
+}
+
+function makeHelpers(overrides: Partial<{
+  storage: Map<string, unknown>
+  onRefresh: (blockId: string) => void
+  getStorageImpl: <T>(key: string) => Promise<T | null>
+  setStorageImpl: (key: string, value: unknown) => Promise<void>
+}> = {}): BlockViewHelpers {
+  const storage = overrides.storage ?? new Map<string, unknown>()
+  return {
+    openExternal: async () => ({ opened: true }),
+    requestRefresh: async (blockId) => {
+      overrides.onRefresh?.(blockId)
+    },
+    getStorage:
+      overrides.getStorageImpl ??
+      (async <T>(key: string) => (storage.has(key) ? (storage.get(key) as T) : null)),
+    setStorage:
+      overrides.setStorageImpl ??
+      (async (key: string, value: unknown) => {
+        storage.set(key, value)
+      })
+  }
+}
+
+function makeSnapshot(data: QuotaBlockData | null, overrides: Partial<BlockSnapshot<QuotaBlockData>> = {}): BlockSnapshot<QuotaBlockData> {
+  return {
+    blockId: 'quota',
+    status: 'ready',
+    scopeKey: GLOBAL_SCOPE_KEY,
+    generation: 1,
+    version: 1,
+    updatedAt: 1_700_000_000_000,
+    data,
+    ...overrides
+  }
+}
+
+function createSampleAccountListPayload(nowMs: number): Record<string, unknown> {
+  const nowSec = Math.floor(nowMs / 1000)
+  return {
+    ok: true,
+    result: {
+      claude: {
+        systemDefaultEmail: 'user-b@example.com',
+        activeAccountId: 'claude-acc-1',
+        accounts: [{ id: 'claude-acc-1', email: 'user-b@example.com' }]
+      },
+      codex: {
+        systemDefault: { email: 'user-c@example.com' }
+      },
+      antigravity: {
+        currentAccount: { email: 'user-a@example.com' }
+      },
+      rateLimits: {
+        claude: {
+          provider: 'claude',
+          status: 'ok',
+          planType: 'Pro',
+          updatedAt: nowMs - 10_000,
+          session: {
+            usedPercent: 3,
+            windowMinutes: 300,
+            resetsAt: nowSec + 4 * 3600 + 12 * 60
+          },
+          weekly: {
+            usedPercent: 54.3,
+            windowMinutes: 10_080,
+            resetsAt: nowMs + (2 * 86400 + 5 * 3600) * 1000
+          }
+        },
+        codex: {
+          provider: 'codex',
+          status: 'ready',
+          planType: 'ProLite',
+          weekly: {
+            usedPercent: 3,
+            windowMinutes: 10_080,
+            resetsAt: nowSec + 6 * 86400 + 14 * 3600
+          },
+          rateLimitResetCredits: {
+            availableCount: 2,
+            nextExpiresAt: nowSec + 12 * 86400
+          }
+        },
+        antigravity: {
+          provider: 'antigravity',
+          status: 'ok',
+          buckets: [
+            { id: 'gem-5h', name: 'Gemini 5h', usedPercent: 5, windowMinutes: 300, resetsAt: nowMs + (3 * 3600 + 54 * 60) * 1000 },
+            { id: 'gem-7d', name: 'Gemini 7d', usedPercent: 22, windowMinutes: 10_080, resetsAt: nowMs + (3 * 86400 + 18 * 3600) * 1000 },
+            { id: '3p-5h', group: '3P', windowName: '5h', usedPercent: 0, windowMinutes: 300, resetsAt: null },
+            { id: '3p-7d', group: '3P', windowName: '7d', usedPercent: 13, windowMinutes: 10_080, resetsAt: nowMs + (1 * 86400 + 20 * 3600) * 1000 }
+          ]
+        },
+        copilot: {
+          provider: 'copilot',
+          status: 'ok',
+          planType: 'Individual',
+          buckets: [
+            { id: 'premium', group: 'Premium', windowName: 'Monthly', usedPercent: 85, windowMinutes: 43_200, resetsAt: nowMs + 10 * 86400 * 1000 }
+          ],
+          usageMetadata: {
+            account: { email: 'user-d@example.com' }
+          }
+        },
+        deepseek: {
+          provider: 'deepseek',
+          status: 'ok',
+          prepaidBalance: {
+            amount: 12.5,
+            currency: 'USD'
+          }
+        },
+        opencodeGo: {
+          provider: 'opencodeGo',
+          status: 'ok',
+          apiSpend: {
+            todayUsd: 1.42
+          },
+          usageMetadata: {
+            apiKeyBilling: true,
+            account: { id: 'account-e' }
+          }
+        },
+        kimi: {
+          provider: 'kimi',
+          status: 'error',
+          error: 'Rate limit endpoint unavailable'
+        },
+        grok: {
+          provider: 'grok',
+          status: 'unavailable'
+        }
+      }
+    }
+  }
+}
+
+describe('Block 5: Quota parser & helpers', () => {
+  const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+
+  it('maps all 14 native providers and common aliases', () => {
+    const canonical = [
+      'claude',
+      'codex',
+      'gemini',
+      'opencodeGo',
+      'kimi',
+      'minimax',
+      'grok',
+      'antigravity',
+      'cursor',
+      'copilot',
+      'zcode',
+      'muse',
+      'deepseek',
+      'mistralVibe'
+    ]
+    for (const key of canonical) {
+      assert.equal(AGENT_TO_PROVIDER_KEY[key], key)
+    }
+    assert.equal(AGENT_TO_PROVIDER_KEY['claude-code'], 'claude')
+    assert.equal(AGENT_TO_PROVIDER_KEY['gemini-cli'], 'gemini')
+    assert.equal(AGENT_TO_PROVIDER_KEY['opencode'], 'opencodeGo')
+    assert.equal(AGENT_TO_PROVIDER_KEY['mistral'], 'mistralVibe')
+  })
+
+  it('parses Claude, Codex, Antigravity, Copilot, DeepSeek, OpenCode Go, and error/unavailable providers', () => {
+    const parsed = parseAccountListRateLimits(createSampleAccountListPayload(nowMs), nowMs)
+
+    // Claude: 5h + weekly, seconds & ms resetsAt normalized
+    const claude = parsed.providers.claude
+    assert.ok(claude)
+    assert.equal(claude.displayName, 'Claude')
+    assert.equal(claude.planType, 'Pro')
+    assert.equal(claude.accountLabel, 'user-b')
+    assert.equal(claude.kind, 'windows')
+    assert.equal(claude.bars.length, 2)
+    assert.equal(claude.bars[0]?.label, '5h')
+    assert.equal(claude.bars[0]?.usedPercent, 3)
+    assert.equal(claude.bars[0]?.remainingPercent, 97)
+    assert.equal(claude.bars[0]?.resetsAt, nowMs + (4 * 3600 + 12 * 60) * 1000)
+    assert.equal(claude.bars[1]?.label, 'Weekly')
+    assert.equal(claude.bars[1]?.remainingPercent, 45.7)
+
+    // Codex: weekly + reset credits
+    const codex = parsed.providers.codex
+    assert.ok(codex)
+    assert.equal(codex.status, 'ok')
+    assert.equal(codex.accountLabel, 'user-c')
+    assert.deepEqual(codex.resetCredits, {
+      availableCount: 2,
+      nextExpiresAt: nowMs + 12 * 86400 * 1000
+    })
+
+    // Antigravity: 4 buckets with name and group+windowName labels
+    const ag = parsed.providers.antigravity
+    assert.ok(ag)
+    assert.equal(ag.accountLabel, 'user-a')
+    assert.deepEqual(
+      ag.bars.map((b) => b.label),
+      ['Gemini 5h', 'Gemini 7d', '3P 5h', '3P 7d']
+    )
+    assert.equal(ag.bars[1]?.remainingPercent, 78)
+
+    // Copilot: buckets + usageMetadata email label
+    const copilot = parsed.providers.copilot
+    assert.ok(copilot)
+    assert.equal(copilot.accountLabel, 'user-d')
+    assert.equal(copilot.bars[0]?.label, 'Premium Monthly')
+    assert.equal(copilot.bars[0]?.remainingPercent, 15)
+
+    // DeepSeek: prepaid balance
+    const deepseek = parsed.providers.deepseek
+    assert.ok(deepseek)
+    assert.equal(deepseek.kind, 'prepaid')
+    assert.equal(deepseek.summaryText, 'Balance: $12.50')
+
+    // OpenCode Go: API spend / apiKeyBilling
+    const opencodeGo = parsed.providers.opencodeGo
+    assert.ok(opencodeGo)
+    assert.equal(opencodeGo.kind, 'api-spend')
+    assert.equal(opencodeGo.summaryText, 'Today API spend: $1.42')
+    assert.equal(opencodeGo.accountLabel, 'account-e')
+
+    // Error & unavailable providers
+    assert.equal(parsed.providers.kimi?.status, 'error')
+    assert.equal(parsed.providers.kimi?.errorMessage, 'Rate limit endpoint unavailable')
+    assert.equal(parsed.providers.grok?.status, 'unavailable')
+
+    // Tightest summary picks Copilot Premium Monthly (15% remaining)
+    assert.deepEqual(parsed.tightestSummary, {
+      available: true,
+      provider: 'Copilot',
+      windowLabel: 'Premium Monthly',
+      remainingPercent: 15,
+      resetsAt: nowMs + 10 * 86400 * 1000,
+      stale: false,
+      updatedAt: nowMs
+    })
+  })
+
+  it('normalizes epoch timestamps, clamps percents, and formats countdowns & marker positions', () => {
+    assert.equal(normalizeEpochMs(1_700_000_000), 1_700_000_000_000)
+    assert.equal(normalizeEpochMs(1_700_000_000_000), 1_700_000_000_000)
+    assert.equal(normalizeEpochMs(null), null)
+
+    const clamped = parseAccountListRateLimits(
+      {
+        ok: true,
+        result: {
+          rateLimits: {
+            claude: {
+              status: 'ok',
+              session: { usedPercent: 145, windowMinutes: 300 },
+              weekly: { usedPercent: -12, windowMinutes: 10_080 }
+            }
+          }
+        }
+      },
+      nowMs
+    )
+    assert.equal(clamped.providers.claude?.bars[0]?.usedPercent, 100)
+    assert.equal(clamped.providers.claude?.bars[0]?.remainingPercent, 0)
+    assert.equal(clamped.providers.claude?.bars[1]?.usedPercent, 0)
+    assert.equal(clamped.providers.claude?.bars[1]?.remainingPercent, 100)
+
+    assert.equal(formatCountdown(nowMs + (3 * 86400 + 18 * 3600) * 1000, nowMs), '3d 18h')
+    assert.equal(formatCountdown(nowMs + (4 * 3600 + 12 * 60) * 1000, nowMs), '4h 12m')
+    assert.equal(formatCountdown(nowMs + 28 * 60 * 1000, nowMs), '28m')
+    assert.equal(formatCountdown(nowMs + 10_000, nowMs), '<1m')
+    assert.equal(formatCountdown(null, nowMs), null)
+
+    assert.equal(computeTimeRemainingPercent(nowMs + 150 * 60_000, 300, nowMs), 50)
+    assert.equal(computeTimeRemainingPercent(nowMs + 600 * 60_000, 300, nowMs), 100)
+    assert.equal(computeTimeRemainingPercent(nowMs - 10_000, 300, nowMs), 0)
+    assert.equal(computeTimeRemainingPercent(nowMs + 1000, null, nowMs), null)
+  })
+})
+
+describe('Block 5: Quota collector', () => {
+  it('publishes tightestSummary to ContextBus, reports honest local label, and handles unsupported agents', async () => {
+    let clock = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const bus = new ContextBus('rt-test')
+    const summaries: unknown[] = []
+    bus.onQuotaSummaryChange((s) => summaries.push(s))
+
+    const collector = createQuotaCollector({
+      now: () => clock,
+      fetchAccountList: async () => createSampleAccountListPayload(clock)
+    })
+
+    assert.equal(collector.id, 'quota')
+    assert.equal(collector.pollIntervalMs, DEFAULT_QUOTA_CACHE_TTL_MS)
+    assert.equal(collector.keepAliveWhenPanelClosed, true)
+    assert.equal(collector.idlePollIntervalMs, DEFAULT_QUOTA_IDLE_POLL_INTERVAL_MS)
+
+    const result = await collector.collect({
+      scope: makeScope({ agent: 'claude-code' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+
+    assert.equal(result.status, 'ready')
+    assert.equal(result.data?.state, 'provider')
+    assert.equal(result.data?.scopeHonestyNote, 'Local active account')
+    assert.equal(result.data?.activeProvider?.providerKey, 'claude')
+    assert.equal(result.data?.activeProvider?.accountLabel, 'user-b')
+    assert.equal(summaries.length, 1)
+    assert.equal(bus.getQuotaSummary()?.provider, 'Copilot')
+    assert.equal(bus.getQuotaSummary()?.remainingPercent, 15)
+
+    // Unsupported agent returns honest unsupported state from cache in 0 ms
+    const unsupported = await collector.collect({
+      scope: makeScope({ agent: 'custom-unknown-agent' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(unsupported.status, 'ready')
+    assert.equal(unsupported.data?.state, 'unsupported')
+    assert.equal(unsupported.data?.unsupportedAgent, 'custom-unknown-agent')
+
+    collector.dispose?.()
+  })
+
+  it('falls back to most recent workspace agent or compact local provider summary when no single thread agent is set', async () => {
+    const clock = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const bus = new ContextBus('rt-test')
+
+    const withAgents = createQuotaCollector({
+      now: () => clock,
+      fetchAccountList: async () => createSampleAccountListPayload(clock),
+      listWorkspaceAgents: async () => [
+        { agent: 'claude', stateStartedAt: 100 },
+        { agent: 'codex', stateStartedAt: 250 },
+        { agent: null, stateStartedAt: 999 }
+      ]
+    })
+
+    const picked = await withAgents.collect({
+      scope: makeScope({ agent: null }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(picked.status, 'ready')
+    assert.equal(picked.data?.state, 'provider')
+    assert.equal(picked.data?.activeProvider?.providerKey, 'codex')
+    withAgents.dispose?.()
+
+    const noAgents = createQuotaCollector({
+      now: () => clock,
+      fetchAccountList: async () => createSampleAccountListPayload(clock),
+      listWorkspaceAgents: async () => []
+    })
+
+    const summary = await noAgents.collect({
+      scope: makeScope({ agent: null }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(summary.status, 'ready')
+    assert.equal(summary.data?.state, 'summary')
+    const rows = summary.data?.summaryProviders ?? []
+    assert.equal(rows[0]?.providerKey, 'copilot')
+    assert.equal(rows[0]?.tightestRemainingPercent, 15)
+    assert.ok(rows.some((r) => r.providerKey === 'deepseek' && r.summaryText === 'Balance: $12.50'))
+    assert.ok(!rows.some((r) => r.providerKey === 'kimi'))
+    noAgents.dispose?.()
+  })
+
+  it('returns remote-unavailable immediately in 0 ms without leaking local quota', async () => {
+    const clock = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const bus = new ContextBus('rt-test')
+    let releaseFetch: () => void = () => {}
+    const fetchPromise = new Promise<void>((resolve) => {
+      releaseFetch = resolve
+    })
+
+    const collector = createQuotaCollector({
+      now: () => clock,
+      fetchAccountList: async () => {
+        await fetchPromise
+        return createSampleAccountListPayload(clock)
+      }
+    })
+
+    const startedAt = Date.now()
+    const res = await collector.collect({
+      scope: makeScope({ isRemote: true, hostConfirmedLocal: false, hostId: 'ssh:remote-box', agent: 'claude' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    const elapsedMs = Date.now() - startedAt
+
+    assert.ok(elapsedMs < 50, `Expected immediate return, got ${elapsedMs}ms`)
+    assert.equal(res.status, 'degraded')
+    assert.equal(res.data?.state, 'remote-unavailable')
+    assert.equal(res.data?.scopeHonestyNote, 'Unavailable for remote account')
+    assert.equal(res.data?.activeProvider, null)
+    assert.equal(res.degradedReason, 'Unavailable for remote account')
+
+    releaseFetch()
+    collector.dispose?.()
+  })
+
+  it('preserves stale cache on refresh error and deduplicates concurrent fetches (single-flight)', async () => {
+    let clock = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const bus = new ContextBus('rt-test')
+    let fetchCount = 0
+    let shouldFail = false
+    let notifyUpdated = 0
+    let resolvePending: ((value: unknown) => void) | null = null
+
+    const collector = createQuotaCollector({
+      now: () => clock,
+      cacheTtlMs: 100_000,
+      onCacheUpdated: () => {
+        notifyUpdated += 1
+      },
+      fetchAccountList: async () => {
+        fetchCount += 1
+        if (shouldFail) {
+          throw new Error('CLI timeout')
+        }
+        if (resolvePending) {
+          return new Promise<unknown>((resolve) => {
+            resolvePending = resolve
+          })
+        }
+        return createSampleAccountListPayload(clock)
+      }
+    })
+
+    // Initial concurrent calls across scopes share a single fetch
+    resolvePending = () => {}
+    const p1 = collector.collect({
+      scope: makeScope({ agent: 'claude', generation: 1 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    const p2 = collector.collect({
+      scope: makeScope({ agent: 'codex', generation: 2 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+
+    assert.equal(fetchCount, 1)
+    const complete = resolvePending as (value: unknown) => void
+    resolvePending = null
+    complete(createSampleAccountListPayload(clock))
+
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1.status, 'ready')
+    assert.equal(r1.data?.activeProvider?.providerKey, 'claude')
+    assert.equal(r2.status, 'ready')
+    assert.equal(r2.data?.activeProvider?.providerKey, 'codex')
+    assert.equal(notifyUpdated, 1)
+
+    // Advance past TTL and make refresh fail; stale cache must be preserved
+    clock += 120_000
+    shouldFail = true
+    const staleResult = await collector.collect({
+      scope: makeScope({ agent: 'claude', generation: 3 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: true
+    })
+    assert.equal(fetchCount, 2)
+    assert.equal(staleResult.status, 'degraded')
+    assert.equal(staleResult.data?.stale, true)
+    assert.equal(staleResult.data?.activeProvider?.providerKey, 'claude')
+    assert.equal(bus.getQuotaSummary()?.stale, true)
+
+    // Non-manual scope switch inside failure backoff window must not hammer CLI.
+    const countBeforeBackoff = fetchCount
+    await collector.collect({
+      scope: makeScope({ agent: 'codex', generation: 4 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(fetchCount, countBeforeBackoff)
+
+    // Invalid { ok: false } envelope must fail and preserve stale cache instead of wiping providers.
+    const badEnvelopeCollector = createQuotaCollector({
+      now: () => clock,
+      cacheTtlMs: 100_000,
+      fetchAccountList: async () =>
+        fetchCount === countBeforeBackoff
+          ? ((fetchCount += 1), createSampleAccountListPayload(clock))
+          : { ok: false, error: 'daemon offline' }
+    })
+    const goodFirst = await badEnvelopeCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 1 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(goodFirst.status, 'ready')
+
+    // Healthy periodic expiry starts background refresh WITHOUT flashing status: 'degraded'.
+    let releaseBg!: (v: unknown) => void
+    let bgCalls = 0
+    const healthyRefreshCollector = createQuotaCollector({
+      now: () => clock,
+      cacheTtlMs: 100_000,
+      fetchAccountList: async () => {
+        bgCalls += 1
+        if (bgCalls === 1) {
+          return createSampleAccountListPayload(clock)
+        }
+        return new Promise((resolve) => {
+          releaseBg = resolve
+        })
+      }
+    })
+    await healthyRefreshCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 1 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    clock += 105_000
+    const duringBg = await healthyRefreshCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 2 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(duringBg.status, 'ready')
+    assert.equal(duringBg.data?.stale, false)
+    releaseBg(createSampleAccountListPayload(clock))
+    await Promise.resolve()
+
+    const afterBadEnvelope = await badEnvelopeCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 2 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: true
+    })
+    assert.equal(afterBadEnvelope.status, 'degraded')
+    assert.equal(afterBadEnvelope.data?.activeProvider?.providerKey, 'claude')
+
+    // Metadata keys like claudeTarget inside rateLimits must be ignored by parser.
+    const withMeta = parseAccountListRateLimits(
+      {
+        ok: true,
+        result: {
+          rateLimits: {
+            claude: { provider: 'claude', status: 'ok', session: { usedPercent: 10, windowMinutes: 300 } },
+            claudeTarget: { runtime: 'host', wslDistro: null },
+            codexTarget: { runtime: 'host', wslDistro: null }
+          }
+        }
+      },
+      clock
+    )
+    assert.deepEqual(Object.keys(withMeta.providers), ['claude'])
+
+    // Cold-start failure must respect errorBackoffMs across rapid non-manual scope switches.
+    let coldFails = 0
+    const coldFailCollector = createQuotaCollector({
+      now: () => clock,
+      errorBackoffMs: 15_000,
+      fetchAccountList: async () => {
+        coldFails += 1
+        throw new Error('cold CLI error')
+      }
+    })
+    const cf1 = await coldFailCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 1 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    const cf2 = await coldFailCollector.collect({
+      scope: makeScope({ agent: 'codex', generation: 2 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(cf1.status, 'error')
+    assert.equal(cf2.status, 'error')
+    assert.equal(coldFails, 1)
+
+    coldFailCollector.dispose?.()
+    healthyRefreshCollector.dispose?.()
+    badEnvelopeCollector.dispose?.()
+    collector.dispose?.()
+  })
+})
+
+describe('Block 5: Quota view', () => {
+  it('renders MeterBar with countdown marker, toggles Remaining <-> Used instantaneously, and persists to storage', async () => {
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const { doc, createRoot } = createFakeDocument()
+    const storage = new Map<string, unknown>()
+    let refreshCount = 0
+    const helpers = makeHelpers({
+      storage,
+      onRefresh: () => {
+        refreshCount += 1
+      }
+    })
+
+    const view = createQuotaView({ documentRef: doc, now: () => nowMs })
+    const root = createRoot()
+    const parsed = parseAccountListRateLimits(createSampleAccountListPayload(nowMs), nowMs)
+    const data: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs,
+      activeProvider: parsed.providers.codex ?? null
+    }
+
+    view.render(root as unknown as HTMLElement, makeSnapshot(data), helpers)
+    await Promise.resolve()
+
+    const meterRow = root.findOne((el) => el.className.includes('sc-meter-row'))
+    assert.ok(meterRow)
+    const marker = meterRow.findOne((el) => el.className === 'sc-meter-marker')
+    assert.ok(marker)
+    const valueEl = meterRow.findOne((el) => el.className === 'sc-meter-value')
+    assert.equal(valueEl?.textContent, '97% · 6d 14h')
+    const creditsEl = root.findOne((el) => el.className.includes('sc-quota-reset-credits'))
+    assert.equal(creditsEl?.textContent, 'Reset credits: 2 available (expires in 12d)')
+
+    const remainingMarker = Number(marker.getAttribute('data-marker-percent'))
+    const modeBtn = root.findOne((el) => el.className.includes('sc-quota-mode-btn'))
+    assert.ok(modeBtn)
+    assert.equal(modeBtn.textContent, 'Remaining')
+
+    // Click to toggle instantaneously to Used mode
+    modeBtn.click()
+    assert.equal(storage.get(QUOTA_DISPLAY_MODE_STORAGE_KEY), 'used')
+    const updatedModeBtn = root.findOne((el) => el.className.includes('sc-quota-mode-btn'))
+    assert.equal(updatedModeBtn?.textContent, 'Used')
+    const updatedValue = root.findOne((el) => el.className === 'sc-meter-value')
+    assert.equal(updatedValue?.textContent, '3% · 6d 14h')
+    const updatedMarker = Number(
+      root.findOne((el) => el.className === 'sc-meter-marker')?.getAttribute('data-marker-percent')
+    )
+    assert.equal(updatedMarker, Math.round((100 - remainingMarker) * 10) / 10)
+    assert.equal(refreshCount, 0)
+
+    // Refresh button triggers requestRefresh with debounce
+    const refreshBtn = root.findOne((el) => el.className.includes('sc-quota-refresh-btn'))
+    assert.ok(refreshBtn)
+    refreshBtn.click()
+    refreshBtn.click()
+    assert.equal(refreshCount, 1)
+  })
+
+  it('restores saved Used mode from storage even if a newer render arrives before storage resolves', async () => {
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const { doc, createRoot } = createFakeDocument()
+    let resolveStorage: ((value: unknown) => void) | null = null
+    const helpers = makeHelpers({
+      getStorageImpl: async <T>() =>
+        new Promise<T | null>((resolve) => {
+          resolveStorage = resolve as (value: unknown) => void
+        })
+    })
+
+    const view = createQuotaView({ documentRef: doc, now: () => nowMs })
+    const root = createRoot()
+    const parsed = parseAccountListRateLimits(createSampleAccountListPayload(nowMs), nowMs)
+    const data1: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs,
+      activeProvider: parsed.providers.claude ?? null
+    }
+    const data2: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs,
+      activeProvider: parsed.providers.codex ?? null
+    }
+
+    view.render(root as unknown as HTMLElement, makeSnapshot(data1, { version: 1 }), helpers)
+    view.render(root as unknown as HTMLElement, makeSnapshot(data2, { version: 2 }), helpers)
+    assert.ok(resolveStorage)
+    ;(resolveStorage as (value: unknown) => void)('used')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    assert.equal(root.findOne((el) => el.className.includes('sc-quota-mode-btn'))?.textContent, 'Used')
+    assert.ok(root.textContent.includes('[Codex · ProLite]'))
+  })
+
+  it('escapes untrusted text via textContent and renders prepaid, unsupported, and remote states', async () => {
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const { doc, createRoot } = createFakeDocument()
+    const helpers = makeHelpers()
+    const view = createQuotaView({ documentRef: doc, now: () => nowMs })
+    const root = createRoot()
+
+    const xssPayload = '<img src=x onerror=alert(1)>'
+    const errorData: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs,
+      activeProvider: {
+        providerKey: 'kimi',
+        displayName: 'Kimi',
+        planType: null,
+        accountLabel: xssPayload,
+        status: 'error',
+        errorMessage: xssPayload,
+        kind: 'empty',
+        bars: [],
+        summaryText: null,
+        resetCredits: null,
+        updatedAt: nowMs
+      }
+    }
+    view.render(root as unknown as HTMLElement, makeSnapshot(errorData), helpers)
+    // No <img> element created — strictly textContent
+    assert.equal(root.findOne((el) => el.tagName === 'IMG'), null)
+    assert.ok(root.textContent.includes(xssPayload))
+
+    const remoteData: QuotaBlockData = {
+      state: 'remote-unavailable',
+      scopeHonestyNote: 'Unavailable for remote account',
+      stale: false,
+      fetchedAt: null,
+      activeProvider: null
+    }
+    view.render(root as unknown as HTMLElement, makeSnapshot(remoteData, { status: 'degraded', version: 2 }), helpers)
+    assert.ok(root.textContent.includes('Unavailable for remote account'))
+
+    const unsupportedData: QuotaBlockData = {
+      state: 'unsupported',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs,
+      activeProvider: null,
+      unsupportedAgent: 'mystery-agent'
+    }
+    view.render(root as unknown as HTMLElement, makeSnapshot(unsupportedData, { version: 3 }), helpers)
+    assert.ok(root.textContent.includes('Quota not supported by Orca (mystery-agent)'))
+  })
+})

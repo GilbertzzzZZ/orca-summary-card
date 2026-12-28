@@ -307,6 +307,7 @@ export class BlockScheduler {
         const isFresh =
           existing !== null &&
           existing.status !== 'error' &&
+          existing.status !== 'degraded' &&
           interval !== undefined &&
           interval > 0 &&
           elapsed < interval
