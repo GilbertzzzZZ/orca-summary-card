@@ -163,11 +163,11 @@ async function resolveBaseRefAndAheadBehind(
   readonly behind: number | null
   readonly mergeBase: string | null
 }> {
-  const tryCandidate = async (candidate: string) => {
+  const tryCandidate = async (fullRef: string, displayRef: string) => {
     try {
       const [revListResult, mergeBaseResult] = await Promise.all([
-        runGit(repoPath, ['rev-list', '--left-right', '--count', `${candidate}...HEAD`], gitOptions),
-        runGit(repoPath, ['merge-base', candidate, 'HEAD'], gitOptions).catch((err: unknown) => {
+        runGit(repoPath, ['rev-list', '--left-right', '--count', `${fullRef}...HEAD`], gitOptions),
+        runGit(repoPath, ['merge-base', fullRef, 'HEAD'], gitOptions).catch((err: unknown) => {
           if (isTimeoutOrAbort(err)) {
             throw err
           }
@@ -182,7 +182,7 @@ async function resolveBaseRefAndAheadBehind(
 
       const mergeBase = mergeBaseResult?.stdout.trim() || null
       return {
-        baseRef: candidate,
+        baseRef: displayRef,
         ahead: counts.ahead,
         behind: counts.behind,
         mergeBase: mergeBase && /^[0-9a-f]{7,64}$/i.test(mergeBase) ? mergeBase : null
@@ -195,7 +195,7 @@ async function resolveBaseRefAndAheadBehind(
     }
   }
 
-  let triedRef: string | null = null
+  let triedFullRef: string | null = null
   try {
     const sym = await runGit(
       repoPath,
@@ -206,8 +206,8 @@ async function resolveBaseRefAndAheadBehind(
     if (ref.startsWith(REMOTE_REF_PREFIX)) {
       const shortRef = ref.slice(REMOTE_REF_PREFIX.length)
       if (shortRef.length > 0 && !shortRef.startsWith('-')) {
-        triedRef = shortRef
-        const match = await tryCandidate(shortRef)
+        triedFullRef = ref
+        const match = await tryCandidate(ref, shortRef)
         if (match) {
           return match
         }
@@ -226,7 +226,7 @@ async function resolveBaseRefAndAheadBehind(
   ]
 
   for (const fallback of fallbacks) {
-    if (fallback.shortRef === triedRef) {
+    if (fallback.fullRef === triedFullRef) {
       continue
     }
     try {
@@ -237,7 +237,7 @@ async function resolveBaseRefAndAheadBehind(
       }
       continue
     }
-    const match = await tryCandidate(fallback.shortRef)
+    const match = await tryCandidate(fallback.fullRef, fallback.shortRef)
     if (match) {
       return match
     }
@@ -263,7 +263,11 @@ export async function inspectLocalGitRepo(
 
   let status: ParsedBranchStatus
   try {
-    const statusResult = await runGit(repo.path, ['status', '--porcelain=v2', '--branch'], gitOptions)
+    const statusResult = await runGit(
+      repo.path,
+      ['status', '--porcelain=v2', '--branch', '--untracked-files=no'],
+      gitOptions
+    )
     status = parseBranchStatus(statusResult.stdout)
   } catch (err) {
     return {
@@ -304,8 +308,7 @@ export async function inspectLocalGitRepo(
     const isDefaultBranch =
       !status.isDetached &&
       defaultBranchShort !== null &&
-      status.branchFull === defaultBranchShort &&
-      ahead === 0
+      status.branchFull === defaultBranchShort
 
     let diffArgs: string[]
     let diffBaselineLabel: string

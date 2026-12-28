@@ -2,7 +2,10 @@
  * Collector for Block 2 (Workspace Repos).
  * - Hides when no workspace or no Git repository exists.
  * - Degrades honestly for remote workspaces without executing any Git command.
- * - Always inspects the primary repo; lazy-skips additional repos when collapsed.
+ * - Caches repository discovery per workspace (60 s TTL, bypassed on manual refresh)
+ *   so steady-state 8 s polls stay well under the 40 ms latency budget.
+ * - Always inspects the primary repo; lazy-skips additional repos when collapsed
+ *   (re-checking collapse state right before starting additional repo Git commands).
  */
 
 import type {
@@ -11,6 +14,13 @@ import type {
   BlockCollectResult,
   BlockCollector
 } from '../../core/block-contract.ts'
+import {
+  ADDITIONAL_EXPANDED_STORAGE_KEY,
+  MAX_EXPANDED_LRU_ENTRIES,
+  sanitizeExpandedLruMap,
+  updateExpandedLruMap,
+  type ExpandedByWorkspaceMap
+} from './expanded-state.ts'
 import { inspectLocalGitRepo } from './git-inspector.ts'
 import { discoverWorkspaceRepos } from './repo-discovery.ts'
 import type {
@@ -20,44 +30,17 @@ import type {
   WorkspaceReposBlockData
 } from './types.ts'
 
-export const ADDITIONAL_EXPANDED_STORAGE_KEY = 'workspaceRepos.expandedByWorkspace'
-export const MAX_EXPANDED_LRU_ENTRIES = 50
+export {
+  ADDITIONAL_EXPANDED_STORAGE_KEY,
+  MAX_EXPANDED_LRU_ENTRIES,
+  sanitizeExpandedLruMap,
+  updateExpandedLruMap,
+  type ExpandedByWorkspaceMap
+}
+
 export const DEFAULT_WORKSPACE_REPOS_POLL_INTERVAL_MS = 8_000
 export const DEFAULT_WORKSPACE_REPOS_TIMEOUT_MS = 6_000
-
-export type ExpandedByWorkspaceMap = Record<string, boolean>
-
-export function sanitizeExpandedLruMap(raw: unknown): ExpandedByWorkspaceMap {
-  const result: ExpandedByWorkspaceMap = {}
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return result
-  }
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (key.length > 0 && typeof value === 'boolean') {
-      result[key] = value
-    }
-  }
-  return result
-}
-
-export function updateExpandedLruMap(
-  current: unknown,
-  workspaceId: string,
-  expanded: boolean,
-  maxEntries: number = MAX_EXPANDED_LRU_ENTRIES
-): ExpandedByWorkspaceMap {
-  const cap = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : MAX_EXPANDED_LRU_ENTRIES
-  const map = sanitizeExpandedLruMap(current)
-  const entries = Object.entries(map).filter(([key]) => key !== workspaceId)
-  entries.push([workspaceId, expanded])
-
-  const trimmed = entries.length > cap ? entries.slice(entries.length - cap) : entries
-  const next: ExpandedByWorkspaceMap = {}
-  for (const [key, value] of trimmed) {
-    next[key] = value
-  }
-  return next
-}
+export const DEFAULT_DISCOVERY_CACHE_TTL_MS = 60_000
 
 export interface WorkspaceReposCollectorOptions {
   readonly discoverRepos?: (
@@ -69,10 +52,17 @@ export interface WorkspaceReposCollectorOptions {
     options?: { readonly signal?: AbortSignal }
   ) => Promise<RepoEntryStatus>
   readonly isAdditionalExpanded?: (workspaceId: string) => boolean
-  readonly setAdditionalExpanded?: (workspaceId: string, expanded: boolean) => void
   readonly lookupBranchPr?: (repoPath: string, branch: string) => BranchPrInfo | null
   readonly pollIntervalMs?: number
   readonly timeoutMs?: number
+  readonly discoveryCacheTtlMs?: number
+  readonly now?: () => number
+}
+
+interface DiscoveryCacheEntry {
+  readonly key: string
+  readonly repos: readonly DiscoveredRepo[]
+  readonly cachedAt: number
 }
 
 function makeUncollectedStub(repo: DiscoveredRepo): RepoEntryStatus {
@@ -159,6 +149,9 @@ export function createWorkspaceReposCollector(
     options.inspectRepo ??
     ((repo: DiscoveredRepo, inspectOpts?: { readonly signal?: AbortSignal }) =>
       inspectLocalGitRepo(repo, inspectOpts))
+  const discoveryCacheTtlMs = options.discoveryCacheTtlMs ?? DEFAULT_DISCOVERY_CACHE_TTL_MS
+  const now = options.now ?? Date.now
+  let discoveryCache: DiscoveryCacheEntry | null = null
 
   return {
     id: 'workspace-repos',
@@ -170,7 +163,7 @@ export function createWorkspaceReposCollector(
     async collect(
       ctx: BlockCollectContext
     ): Promise<BlockCollectResult<WorkspaceReposBlockData>> {
-      const { scope, signal } = ctx
+      const { scope, signal, manual } = ctx
 
       if (!scope.workspaceId) {
         return {
@@ -187,7 +180,28 @@ export function createWorkspaceReposCollector(
         }
       }
 
-      const repos = await discoverRepos(scope, { signal })
+      const cacheKey = `${scope.workspaceId}::${scope.workspacePath}`
+      const currentMs = now()
+      let repos: readonly DiscoveredRepo[]
+      if (
+        !manual &&
+        discoveryCacheTtlMs > 0 &&
+        discoveryCache !== null &&
+        discoveryCache.key === cacheKey &&
+        currentMs - discoveryCache.cachedAt < discoveryCacheTtlMs
+      ) {
+        repos = discoveryCache.repos
+      } else {
+        repos = await discoverRepos(scope, { signal })
+        if (!signal.aborted && discoveryCacheTtlMs > 0) {
+          discoveryCache = {
+            key: cacheKey,
+            repos,
+            cachedAt: now()
+          }
+        }
+      }
+
       if (repos.length === 0) {
         return {
           status: 'hidden',
@@ -197,7 +211,6 @@ export function createWorkspaceReposCollector(
 
       const primaryRepo = repos.find((repo) => repo.isPrimary) ?? repos[0]!
       const additionalRepos = repos.filter((repo) => repo !== primaryRepo)
-      const additionalExpanded = options.isAdditionalExpanded?.(scope.workspaceId) ?? false
 
       let primaryEntry: RepoEntryStatus
       try {
@@ -206,6 +219,10 @@ export function createWorkspaceReposCollector(
         primaryEntry = makeFailedEntry(primaryRepo, err)
       }
       primaryEntry = attachBranchPr(primaryRepo, primaryEntry, options.lookupBranchPr)
+
+      // Re-read collapse state right before starting additional repo Git commands so
+      // collapsing mid-collection never launches unnecessary subprocesses.
+      const additionalExpanded = options.isAdditionalExpanded?.(scope.workspaceId) ?? false
 
       let additionalEntries: readonly RepoEntryStatus[]
       if (additionalRepos.length === 0) {
@@ -236,6 +253,10 @@ export function createWorkspaceReposCollector(
           additionalExpanded
         }
       }
+    },
+
+    dispose(): void {
+      discoveryCache = null
     }
   }
 }

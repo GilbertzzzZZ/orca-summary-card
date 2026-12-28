@@ -251,8 +251,8 @@ describe('Block 6: Machine parsers & helpers', () => {
     assert.equal(parseDfOutput('header only'), null)
   })
 
-  it('computes CPU percent from snapshot deltas and formats GB values', () => {
-    assert.equal(computeCpuPercent(null, { idle: 800, total: 1000 }), 20)
+  it('computes CPU percent strictly from valid snapshot deltas (no boot-lifetime average) and formats GB values', () => {
+    assert.equal(computeCpuPercent(null, { idle: 800, total: 1000 }), null)
     assert.equal(computeCpuPercent({ idle: 800, total: 1000 }, { idle: 920, total: 1400 }), 70)
     assert.equal(computeCpuPercent({ idle: 1000, total: 1000 }, { idle: 1000, total: 1000 }), null)
     assert.equal(computeCpuPercent({ idle: 100, total: 200 }, { idle: 50, total: 200 }), null)
@@ -265,17 +265,24 @@ describe('Block 6: Machine parsers & helpers', () => {
 })
 
 describe('Block 6: Machine collector & fault isolation', () => {
-  it('isolates single df failure so CPU and Memory remain available (status degraded)', async () => {
+  it('isolates single df failure so CPU (on valid delta) and Memory remain available, and degrades failed vm_stat/meminfo to N/A', async () => {
     const gib = 1024 ** 3
     const bus = new ContextBus('rt-test')
+    let cpuTick = 0
+    let currentTime = 1_700_000_000_000
     const collector = createMachineCollector({
-      now: () => 1_700_000_000_000,
+      now: () => currentTime,
       deps: {
         platform: 'darwin',
-        cpus: () => [makeCpuInfo(200, 50, 750)],
+        cpus: () => {
+          cpuTick += 1
+          return cpuTick === 1
+            ? [makeCpuInfo(200, 50, 750)]
+            : [makeCpuInfo(350, 150, 1500)]
+        },
         loadavg: () => [1.25, 1.1, 0.95],
         totalmem: () => 16 * gib,
-        freemem: () => 4 * gib,
+        freemem: () => 64 * 1024 * 1024,
         runCommand: async (command) => {
           if (command === 'df') {
             throw new Error('df timed out')
@@ -298,6 +305,20 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(collector.refreshOnScopeChange, true)
     assert.equal(collector.timeoutMs, MACHINE_COLLECTOR_TIMEOUT_MS)
 
+    // First collect establishes CPU baseline (must not fabricate % from boot lifetime or loadavg).
+    const warmup = await collector.collect({
+      scope: makeScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(warmup.data?.cpu.available, false)
+    assert.equal(warmup.data?.cpu.valueText, 'N/A')
+    assert.equal(warmup.data?.memory.available, true)
+    assert.equal(warmup.data?.disk.available, false)
+
+    // Second collect within baseline TTL computes true delta (deltaTotal=1000, deltaIdle=750 -> 25%).
+    currentTime += 8_000
     const result = await collector.collect({
       scope: makeScope(),
       signal: new AbortController().signal,
@@ -315,10 +336,59 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(result.data?.disk.available, false)
     assert.equal(result.data?.disk.percent, null)
     assert.equal(result.data?.disk.valueText, 'N/A')
+
+    // After > 30s sleep gap, stale CPU baseline expires cleanly to N/A instead of sleep-long average.
+    currentTime += 45_000
+    const postSleep = await collector.collect({
+      scope: makeScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(postSleep.data?.cpu.available, false)
+    assert.equal(postSleep.data?.cpu.valueText, 'N/A')
     collector.dispose?.()
+
+    // Darwin vm_stat failure and Linux /proc/meminfo failure must return N/A (never os.freemem()).
+    const darwinMemFail = await sampleLocalVitals({
+      prevCpuSample: { idle: 750, total: 1000 },
+      deps: {
+        platform: 'darwin',
+        cpus: () => [makeCpuInfo(350, 150, 1500)],
+        totalmem: () => 16 * gib,
+        freemem: () => 64 * 1024 * 1024,
+        runCommand: async (command) => {
+          if (command === 'vm_stat') {
+            throw new Error('vm_stat failed')
+          }
+          return { stdout: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/d 1000 400 600 40% /' }
+        }
+      }
+    })
+    assert.equal(darwinMemFail.memory.available, false)
+    assert.equal(darwinMemFail.memory.valueText, 'N/A')
+    assert.equal(darwinMemFail.disk.available, true)
+
+    const linuxMemFail = await sampleLocalVitals({
+      prevCpuSample: { idle: 750, total: 1000 },
+      deps: {
+        platform: 'linux',
+        cpus: () => [makeCpuInfo(350, 150, 1500)],
+        totalmem: () => 16 * gib,
+        freemem: () => 64 * 1024 * 1024,
+        readTextFile: async () => {
+          throw new Error('ENOENT')
+        },
+        runCommand: async () => ({
+          stdout: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/d 1000 400 600 40% /'
+        })
+      }
+    })
+    assert.equal(linuxMemFail.memory.available, false)
+    assert.equal(linuxMemFail.memory.valueText, 'N/A')
   })
 
-  it('returns remote-unavailable in 0 ms without invoking local commands', async () => {
+  it('returns remote-unavailable with data=null in 0 ms without invoking local commands', async () => {
     const bus = new ContextBus('rt-test')
     let commandCalls = 0
     const collector = createMachineCollector({
@@ -344,13 +414,9 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(commandCalls, 0)
     assert.equal(remoteRes.status, 'degraded')
     assert.equal(remoteRes.degradedReason, REMOTE_UNAVAILABLE_MESSAGE)
-    assert.equal(remoteRes.data?.state, 'remote-unavailable')
-    assert.equal(remoteRes.data?.hostLabel, 'remote-box')
-    assert.equal(remoteRes.data?.cpu.valueText, 'N/A')
-    assert.equal(remoteRes.data?.memory.valueText, 'N/A')
-    assert.equal(remoteRes.data?.disk.valueText, 'N/A')
+    assert.equal(remoteRes.data, null)
 
-    // Unconfirmed local host must also return remote-unavailable without running commands.
+    // Unconfirmed local host must also return degraded data=null without running commands.
     const unconfirmed = await collector.collect({
       scope: makeScope({ isRemote: false, hostConfirmedLocal: false }),
       signal: new AbortController().signal,
@@ -358,13 +424,20 @@ describe('Block 6: Machine collector & fault isolation', () => {
       manual: false
     })
     assert.equal(commandCalls, 0)
-    assert.equal(unconfirmed.data?.state, 'remote-unavailable')
+    assert.equal(unconfirmed.status, 'degraded')
+    assert.equal(unconfirmed.data, null)
     collector.dispose?.()
   })
 
   it('completes a live local sample in under 50 ms', async () => {
+    // Capture a first baseline sample, wait 15ms for OS CPU ticks, then measure live sampling latency.
+    const warmup = await sampleLocalVitals({ targetPath: process.cwd(), prevCpuSample: null })
+    await new Promise((resolve) => setTimeout(resolve, 15))
     const startedAt = performance.now()
-    const sample = await sampleLocalVitals({ targetPath: process.cwd() })
+    const sample = await sampleLocalVitals({
+      targetPath: process.cwd(),
+      prevCpuSample: warmup.cpuSample
+    })
     const elapsedMs = performance.now() - startedAt
 
     assert.ok(elapsedMs < 50, `Expected live sample < 50 ms, got ${elapsedMs.toFixed(2)} ms`)

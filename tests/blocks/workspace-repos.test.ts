@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -8,6 +8,7 @@ import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   createWorkspaceReposCollector,
   MAX_EXPANDED_LRU_ENTRIES,
+  sanitizeExpandedLruMap,
   updateExpandedLruMap
 } from '../../src/blocks/workspace-repos/collector.ts'
 import { inspectLocalGitRepo } from '../../src/blocks/workspace-repos/git-inspector.ts'
@@ -383,19 +384,73 @@ describe('Block 2: workspace-repos git-inspector', () => {
     const result = await runReadOnlyGit(repoDir, ['rev-parse', '--is-inside-work-tree'])
     assert.equal(result.stdout.trim(), 'true')
   })
+
+  it('passes --untracked-files=no to git status, avoids local ref shadowing, and keeps main default when ahead > 0', async () => {
+    const { repoDir } = initRepoWithOriginMain('acme-ref-shadow')
+
+    // Create an unpushed commit on main so ahead === 1, and a conflicting local branch named origin/main.
+    const baseSha = git(repoDir, ['rev-parse', 'HEAD'])
+    writeFileSync(path.join(repoDir, 'app.txt'), 'line 1\nline 2\nline 3\nunpushed\n', 'utf8')
+    git(repoDir, ['add', 'app.txt'])
+    git(repoDir, ['commit', '-m', 'unpushed on main'])
+    // Create a local branch literally named `origin/main` pointing at HEAD (ahead=0 if shadowed).
+    git(repoDir, ['branch', 'origin/main', 'HEAD'])
+    assert.notEqual(git(repoDir, ['rev-parse', 'HEAD']), baseSha)
+
+    const seenCommands: Array<readonly string[]> = []
+    const status = await inspectLocalGitRepo(
+      { id: 'acme-ref-shadow', name: 'acme-ref-shadow', path: repoDir, isPrimary: true },
+      {
+        runGit: async (cwd, args, opts) => {
+          seenCommands.push(args)
+          return runReadOnlyGit(cwd, args, opts)
+        }
+      }
+    )
+
+    assert.ok(
+      seenCommands.some(
+        (cmd) =>
+          cmd[0] === 'status' &&
+          cmd.includes('--untracked-files=no')
+      ),
+      'git status must include --untracked-files=no'
+    )
+    assert.ok(
+      seenCommands.some(
+        (cmd) => cmd[0] === 'rev-list' && cmd.some((arg) => arg.startsWith('refs/remotes/origin/'))
+      ),
+      'rev-list must use full refs/remotes/... ref to avoid local ref shadowing'
+    )
+    assert.equal(status.baseRef, 'origin/main')
+    assert.equal(status.ahead, 1)
+    assert.equal(status.behind, 0)
+    assert.equal(status.isDefaultBranch, true)
+    assert.equal(status.diffBaselineLabel, 'uncommitted')
+  })
 })
 
 describe('Block 2: workspace-repos discovery', () => {
-  it('normalizes worktree selectors per Orca CLI spec', () => {
+  it('normalizes worktree selectors per Orca CLI spec without double-prefixing id:', () => {
     assert.equal(normalizeWorktreeSelector('identity:abc'), 'identity:abc')
     assert.equal(normalizeWorktreeSelector('folder:my-task'), 'folder:my-task')
+    assert.equal(normalizeWorktreeSelector('id:ws-123'), 'id:ws-123')
     assert.equal(normalizeWorktreeSelector('ws-123'), 'id:ws-123')
   })
 
-  it('discovers git members from orca worktree show and filters non-git entries', async () => {
-    const wsPath = makeTempDir('ws-cli-primary-')
-    const docsPath = makeTempDir('ws-cli-docs-')
-    const notesPath = makeTempDir('ws-cli-notes-')
+  it('discovers git members from orca worktree show, verifies identity and .git containment, and rejects escaping symlinks', async () => {
+    const taskRoot = makeTempDir('ws-cli-root-')
+    const wsPath = path.join(taskRoot, 'acme-app')
+    const docsPath = path.join(taskRoot, 'acme-docs')
+    const notesPath = path.join(taskRoot, 'notes')
+    const outsideRepo = makeTempDir('ws-cli-outside-')
+    const escapeLink = path.join(taskRoot, 'escape-link')
+
+    mkdirSync(path.join(wsPath, '.git'), { recursive: true })
+    mkdirSync(path.join(docsPath, '.git'), { recursive: true })
+    mkdirSync(notesPath, { recursive: true })
+    mkdirSync(path.join(outsideRepo, '.git'), { recursive: true })
+    symlinkSync(outsideRepo, escapeLink)
 
     let seenArgs: readonly string[] = []
     const repos = await discoverWorkspaceRepos(
@@ -409,6 +464,7 @@ describe('Block 2: workspace-repos discovery', () => {
               worktree: {
                 id: 'ws-42',
                 path: wsPath,
+                taskFolderRoot: taskRoot,
                 taskFolderMembers: [
                   {
                     memberId: 'm-docs',
@@ -422,6 +478,18 @@ describe('Block 2: workspace-repos discovery', () => {
                     displayName: 'notes',
                     kind: 'folder',
                     checkoutPath: notesPath
+                  },
+                  {
+                    memberId: 'm-escape',
+                    displayName: 'escape-repo',
+                    kind: 'git',
+                    checkoutPath: escapeLink
+                  },
+                  {
+                    memberId: 'm-stale',
+                    displayName: 'stale-repo',
+                    kind: 'git',
+                    checkoutPath: path.join(taskRoot, 'does-not-exist')
                   },
                   {
                     memberId: 'm-app',
@@ -444,16 +512,46 @@ describe('Block 2: workspace-repos discovery', () => {
     assert.equal(repos[0]?.isPrimary, true)
     assert.equal(repos[1]?.name, 'acme-docs')
     assert.equal(repos[1]?.isPrimary, false)
+
+    // Mismatched CLI worktree identity is rejected and falls back cleanly.
+    const mismatched = await discoverWorkspaceRepos(
+      makeScope({ workspaceId: 'id:ws-expected', workspacePath: notesPath }),
+      {
+        runOrcaJson: async <T>(): Promise<T> =>
+          ({
+            ok: true,
+            result: {
+              worktree: {
+                id: 'ws-different',
+                path: wsPath,
+                taskFolderRoot: taskRoot,
+                taskFolderMembers: [
+                  { memberId: 'm-app', displayName: 'acme-app', kind: 'git', checkoutPath: wsPath }
+                ]
+              }
+            }
+          }) as T
+      }
+    )
+    assert.deepEqual(mismatched, [])
   })
 
-  it('discovers parent-directory .orca-task-folder.json only when checkoutPath owns workspace', async () => {
+  it('discovers .orca-task-folder.json from task folder root and parent dir while blocking non-git folders and escaping symlinks', async () => {
     const parentDir = makeTempDir('ws-task-parent-')
     const appDir = path.join(parentDir, 'acme-app')
     const libDir = path.join(parentDir, 'acme-lib')
+    const assetsDir = path.join(parentDir, 'assets')
     const outsiderDir = path.join(parentDir, 'unrelated-dir')
+    const externalRepo = makeTempDir('ws-task-external-')
+    const escapeLink = path.join(parentDir, 'escape-lib')
 
-    // Create directories and manifest in parent.
-    execFileSync('mkdir', ['-p', appDir, libDir, outsiderDir])
+    mkdirSync(path.join(appDir, '.git'), { recursive: true })
+    mkdirSync(path.join(libDir, '.git'), { recursive: true })
+    mkdirSync(assetsDir, { recursive: true })
+    mkdirSync(outsiderDir, { recursive: true })
+    mkdirSync(path.join(externalRepo, '.git'), { recursive: true })
+    symlinkSync(externalRepo, escapeLink)
+
     writeFileSync(
       path.join(parentDir, '.orca-task-folder.json'),
       JSON.stringify({
@@ -464,7 +562,8 @@ describe('Block 2: workspace-repos discovery', () => {
         members: [
           { memberId: 'm-app', displayName: 'acme-app', kind: 'git', checkoutPath: appDir },
           { memberId: 'm-lib', displayName: 'acme-lib', kind: 'git', checkoutPath: libDir },
-          { memberId: 'm-assets', displayName: 'assets', kind: 'folder', checkoutPath: path.join(parentDir, 'assets') }
+          { memberId: 'm-escape', displayName: 'escape-lib', kind: 'git', checkoutPath: escapeLink },
+          { memberId: 'm-assets', displayName: 'assets', kind: 'folder', checkoutPath: assetsDir }
         ]
       }),
       'utf8'
@@ -474,7 +573,7 @@ describe('Block 2: workspace-repos discovery', () => {
       throw new Error('cli unavailable')
     }
 
-    // Valid member gets primary + additional repos.
+    // Valid git member gets primary + validated additional repos (escaping symlink excluded).
     const found = await discoverWorkspaceRepos(
       makeScope({ workspaceId: 'ws-tf', workspacePath: appDir }),
       { runOrcaJson: cliFail }
@@ -485,7 +584,23 @@ describe('Block 2: workspace-repos discovery', () => {
     assert.equal(found[1]?.name, 'acme-lib')
     assert.equal(found[1]?.isPrimary, false)
 
-    // Unrelated sibling directory is rejected by checkoutPath ownership check.
+    // Task folder root itself discovers all valid child git repos when CLI is unavailable.
+    const fromRoot = await discoverWorkspaceRepos(
+      makeScope({ workspaceId: 'folder:tf-1', workspacePath: parentDir }),
+      { runOrcaJson: cliFail }
+    )
+    assert.equal(fromRoot.length, 2)
+    assert.equal(fromRoot[0]?.name, 'acme-app')
+    assert.equal(fromRoot[1]?.name, 'acme-lib')
+
+    // Plain non-git member directory does not hijack sibling git repos.
+    const plainMember = await discoverWorkspaceRepos(
+      makeScope({ workspaceId: 'ws-assets', workspacePath: assetsDir }),
+      { runOrcaJson: cliFail }
+    )
+    assert.deepEqual(plainMember, [])
+
+    // Unrelated sibling directory is rejected by ownership check.
     const rejected = await discoverWorkspaceRepos(
       makeScope({ workspaceId: 'ws-other', workspacePath: outsiderDir }),
       { runOrcaJson: cliFail }
@@ -627,7 +742,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(expandedRes.data?.additional[1]?.errorMessage, 'corrupt index')
   })
 
-  it('bounds expanded LRU storage map to MAX_EXPANDED_LRU_ENTRIES', () => {
+  it('bounds expanded LRU storage map on update and hydration, caches discovery within TTL, and skips additional repos if collapsed mid-run', async () => {
     let map: Record<string, boolean> = {}
     for (let i = 0; i < MAX_EXPANDED_LRU_ENTRIES + 5; i += 1) {
       map = updateExpandedLruMap(map, `ws-${i}`, i % 2 === 0)
@@ -635,6 +750,73 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(Object.keys(map).length, MAX_EXPANDED_LRU_ENTRIES)
     assert.equal('ws-0' in map, false)
     assert.equal(`ws-${MAX_EXPANDED_LRU_ENTRIES + 4}` in map, true)
+
+    // Hydration must also trim oversized persisted maps to MAX_EXPANDED_LRU_ENTRIES.
+    const oversized: Record<string, boolean> = {}
+    for (let i = 0; i < MAX_EXPANDED_LRU_ENTRIES + 12; i += 1) {
+      oversized[`ws-${i}`] = true
+    }
+    const hydrated = sanitizeExpandedLruMap(oversized)
+    assert.equal(Object.keys(hydrated).length, MAX_EXPANDED_LRU_ENTRIES)
+    assert.equal('ws-0' in hydrated, false)
+
+    let discoveryCalls = 0
+    let currentTime = 1_000
+    let expanded = true
+    const inspectedIds: string[] = []
+    const collector = createWorkspaceReposCollector({
+      now: () => currentTime,
+      discoveryCacheTtlMs: 60_000,
+      isAdditionalExpanded: () => expanded,
+      discoverRepos: async () => {
+        discoveryCalls += 1
+        return [
+          { id: 'r1', name: 'acme-app', path: '/tmp/acme-app', isPrimary: true },
+          { id: 'r2', name: 'acme-lib', path: '/tmp/acme-lib', isPrimary: false }
+        ]
+      },
+      inspectRepo: async (repo) => {
+        inspectedIds.push(repo.id)
+        if (repo.isPrimary) {
+          // Simulate user collapsing Additional Repos while primary repo inspection is running.
+          expanded = false
+        }
+        return {
+          repoId: repo.id,
+          name: repo.name,
+          isPrimary: repo.isPrimary,
+          collected: true,
+          branchLabel: 'main',
+          branchFull: 'main',
+          isDetached: false,
+          isDefaultBranch: true,
+          baseRef: 'origin/main',
+          ahead: 0,
+          behind: 0,
+          additions: 0,
+          deletions: 0,
+          changedFiles: 0,
+          diffBaselineLabel: 'uncommitted'
+        }
+      }
+    })
+
+    const scope = makeScope({ workspaceId: 'ws-cache', workspacePath: '/tmp/acme-app' })
+    const res1 = await collector.collect(makeCollectContext(scope))
+    assert.equal(discoveryCalls, 1)
+    assert.deepEqual(inspectedIds, ['r1'])
+    assert.equal(res1.data?.additionalExpanded, false)
+    assert.equal(res1.data?.additional[0]?.collected, false)
+
+    // Second poll within 60 s reuses discovery cache.
+    currentTime += 8_000
+    await collector.collect(makeCollectContext(scope))
+    assert.equal(discoveryCalls, 1)
+
+    // Manual refresh bypasses discovery cache.
+    await collector.collect({ ...makeCollectContext(scope), manual: true })
+    assert.equal(discoveryCalls, 2)
+    collector.dispose?.()
   })
 
   it('renders 2-row layout safely via textContent, opens PR synchronously, preserves banner, and persists toggle', async () => {
@@ -733,11 +915,10 @@ describe('Block 2: workspace-repos collector & view', () => {
 
     view.render(container as unknown as HTMLElement, snapshot, helpers)
 
-    // Degraded banner from PanelShell is preserved.
+    // Degraded banner from PanelShell is preserved, and duplicate inner header is omitted.
     assert.ok(container.findByClass('sc-block-degraded'))
-
-    // Header count and escaped HTML name via textContent.
-    assert.equal(container.findByClass('sc-wr-header')?.textContent, 'WORKSPACE REPOS (2)')
+    assert.equal(container.findByClass('sc-wr-header'), null)
+    assert.equal(container.findByClass('sc-wr-root')?.getAttribute('data-repo-count'), '2')
     assert.equal(container.findByClass('sc-wr-name')?.textContent, '<img src=x onerror=alert(1)>')
     assert.equal(container.findByClass('sc-wr-branch')?.textContent, 'feat/safe')
     assert.equal(container.findByClass('sc-wr-branch')?.getAttribute('title'), 'feat/safe-full')
@@ -767,5 +948,42 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.deepEqual(refreshedBlocks, ['workspace-repos'])
     assert.deepEqual(storage.get(ADDITIONAL_EXPANDED_STORAGE_KEY), { 'ws-view-1': true })
     assert.equal(container.findByClass('sc-wr-toggle')?.textContent, 'v Additional Repos (1)')
+
+    // Partial diff failure (ahead/behind succeeded, diff failed) surfaces error on row 2.
+    const partialErrView = createWorkspaceReposView({ documentRef: doc })
+    const partialContainer = new FakeElement('div')
+    partialErrView.render(
+      partialContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        data: {
+          ...data,
+          primary: {
+            ...data.primary,
+            additions: null,
+            deletions: null,
+            changedFiles: null,
+            errorMessage: 'git timeout'
+          },
+          additional: []
+        }
+      },
+      helpers
+    )
+    assert.equal(partialContainer.findByClass('sc-wr-sync')?.textContent, '↑2 ↓1')
+    assert.equal(partialContainer.findByClass('sc-wr-diff')?.textContent, 'git timeout')
+
+    // Failed IPC toggle rolls back optimistic expansion so UI never sticks on Pending...
+    const rollbackView = createWorkspaceReposView({
+      documentRef: doc,
+      onToggleAdditional: async () => {
+        throw new Error('ipc failed')
+      }
+    })
+    const rollbackContainer = new FakeElement('div')
+    rollbackView.render(rollbackContainer as unknown as HTMLElement, snapshot, helpers)
+    rollbackContainer.findByClass('sc-wr-toggle')?.click()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(rollbackContainer.findByClass('sc-wr-toggle')?.textContent, '> Additional Repos (1)')
   })
 })

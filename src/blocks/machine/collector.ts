@@ -5,6 +5,7 @@
  * without running any local commands.
  */
 
+import os from 'node:os'
 import type {
   BlockCollectContext,
   BlockCollectResult,
@@ -13,7 +14,7 @@ import type {
 import {
   DEFAULT_VITAL_COMMAND_TIMEOUT_MS,
   sampleLocalVitals,
-  UNAVAILABLE_METRIC,
+  snapshotCpuTimes,
   type CpuTimesSample,
   type LocalVitalsDeps,
   type LocalVitalsSample,
@@ -24,6 +25,7 @@ import type { MachineBlockData } from './types.ts'
 
 export const MACHINE_POLL_INTERVAL_MS = 8_000
 export const MACHINE_COLLECTOR_TIMEOUT_MS = 3_000
+export const CPU_BASELINE_MAX_AGE_MS = 30_000
 export const REMOTE_UNAVAILABLE_MESSAGE = 'Remote machine vitals unavailable'
 
 export interface MachineCollectorOptions {
@@ -52,6 +54,22 @@ export function createMachineCollector(
   const now = options.now ?? options.deps?.now ?? Date.now
   const commandTimeoutMs = options.commandTimeoutMs ?? DEFAULT_VITAL_COMMAND_TIMEOUT_MS
   let prevCpuSample: CpuTimesSample | null = null
+  let prevCpuSampledAt: number | null = null
+
+  // Prime a real host baseline at collector creation when using live os.cpus(),
+  // so the first panel render already has a true recent delta without blocking.
+  if (!options.sampleVitals && !options.deps?.cpus) {
+    try {
+      const initial = snapshotCpuTimes(os.cpus())
+      if (initial) {
+        prevCpuSample = initial
+        prevCpuSampledAt = now()
+      }
+    } catch {
+      prevCpuSample = null
+      prevCpuSampledAt = null
+    }
+  }
 
   return {
     id: 'machine',
@@ -64,25 +82,28 @@ export function createMachineCollector(
       if (ctx.scope.isRemote || !ctx.scope.hostConfirmedLocal) {
         return {
           status: 'degraded',
-          data: {
-            state: 'remote-unavailable',
-            hostLabel: ctx.scope.hostLabel,
-            cpu: UNAVAILABLE_METRIC,
-            memory: UNAVAILABLE_METRIC,
-            disk: UNAVAILABLE_METRIC,
-            loadAvg: null,
-            sampledAt: now()
-          },
+          data: null,
           degradedReason: REMOTE_UNAVAILABLE_MESSAGE
         }
       }
 
+      // Expire stale CPU baselines (e.g. after panel sleep/wake) so post-wake
+      // CPU readings never reflect long-dormant averages.
+      const currentTime = now()
+      const activePrevCpuSample =
+        prevCpuSample !== null &&
+        prevCpuSampledAt !== null &&
+        currentTime - prevCpuSampledAt <= CPU_BASELINE_MAX_AGE_MS
+          ? prevCpuSample
+          : null
+
       const sample = await sampleVitals({
         targetPath: ctx.scope.workspacePath,
         signal: ctx.signal,
-        prevCpuSample,
+        prevCpuSample: activePrevCpuSample,
         onCpuSample: (next) => {
           prevCpuSample = next
+          prevCpuSampledAt = now()
         },
         commandTimeoutMs,
         deps: options.deps
@@ -90,6 +111,7 @@ export function createMachineCollector(
 
       if (sample.cpuSample) {
         prevCpuSample = sample.cpuSample
+        prevCpuSampledAt = sample.sampledAt
       }
 
       const baseData: MachineBlockData = {
@@ -133,6 +155,7 @@ export function createMachineCollector(
 
     dispose(): void {
       prevCpuSample = null
+      prevCpuSampledAt = null
     }
   }
 }

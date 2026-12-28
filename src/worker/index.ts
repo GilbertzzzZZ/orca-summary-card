@@ -12,14 +12,14 @@ import {
 import { createTasksAndThreadsCollector } from '../blocks/tasks-and-threads/collector.ts'
 import type { SideChatsHostAdapter } from '../blocks/tasks-and-threads/side-chats-collector.ts'
 import type { AgentListEntry } from '../blocks/tasks-and-threads/types.ts'
+import { createWorkspaceReposCollector } from '../blocks/workspace-repos/collector.ts'
 import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   MAX_EXPANDED_LRU_ENTRIES,
-  createWorkspaceReposCollector,
   sanitizeExpandedLruMap,
   updateExpandedLruMap,
   type ExpandedByWorkspaceMap
-} from '../blocks/workspace-repos/collector.ts'
+} from '../blocks/workspace-repos/expanded-state.ts'
 import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
 import {
@@ -153,6 +153,8 @@ export async function createWorkerRuntime(
   let sideChatsTrailingRunning = false
   let quotaCacheSeq = 0
   let quotaTrailingRunning = false
+  let workspaceReposToggleSeq = 0
+  let workspaceReposTrailingRunning = false
   let statusBarController: StatusBarController | null = null
   let expandedReposMap: ExpandedByWorkspaceMap = {}
 
@@ -214,6 +216,42 @@ export async function createWorkerRuntime(
     void runLoop()
   }
 
+  const triggerWorkspaceReposRefresh = (): void => {
+    if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('workspace-repos')) {
+      return
+    }
+    workspaceReposToggleSeq += 1
+    if (workspaceReposTrailingRunning) {
+      return
+    }
+    workspaceReposTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let committedSeq = 0
+        while (!disposed && scheduler.isPanelActive() && committedSeq < workspaceReposToggleSeq) {
+          const target = workspaceReposToggleSeq
+          // Join any already-in-flight poll; if its snapshot still reflects the old collapse
+          // state, execute one fresh collect so the new expanded/collapsed state commits promptly.
+          const first = await isolator.collect('workspace-repos')
+          const activeWsId = bus.getScope().workspaceId
+          const desiredExpanded = activeWsId ? expandedReposMap[activeWsId] === true : false
+          const firstData = first?.data as { additionalExpanded?: boolean } | null | undefined
+          if (
+            !disposed &&
+            scheduler.isPanelActive() &&
+            (!firstData || firstData.additionalExpanded !== desiredExpanded)
+          ) {
+            await isolator.collect('workspace-repos')
+          }
+          committedSeq = target
+        }
+      } finally {
+        workspaceReposTrailingRunning = false
+      }
+    }
+    void runLoop()
+  }
+
   const useDefaultCollectors = options.collectors === undefined
   const collectors: readonly BlockCollector[] = useDefaultCollectors
     ? (() => {
@@ -225,15 +263,7 @@ export async function createWorkerRuntime(
         return [
           createContextCollector(),
           createWorkspaceReposCollector({
-            isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true,
-            setAdditionalExpanded: (workspaceId: string, expanded: boolean) => {
-              expandedReposMap = updateExpandedLruMap(
-                expandedReposMap,
-                workspaceId,
-                expanded,
-                MAX_EXPANDED_LRU_ENTRIES
-              )
-            }
+            isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true
           }),
           createTasksAndThreadsCollector({ sideChatsHost }),
           createQuotaCollector({
@@ -364,12 +394,16 @@ export async function createWorkerRuntime(
       if (!parsed) {
         throw makeInvalidParamsError('Invalid workspaceRepos.setExpanded request payload')
       }
+      const prevExpanded = expandedReposMap[parsed.workspaceId] === true
       expandedReposMap = updateExpandedLruMap(
         expandedReposMap,
         parsed.workspaceId,
         parsed.expanded,
         MAX_EXPANDED_LRU_ENTRIES
       )
+      if (prevExpanded !== parsed.expanded && bus.getScope().workspaceId === parsed.workspaceId) {
+        triggerWorkspaceReposRefresh()
+      }
       return { ok: true } as unknown as JsonValue
     })
   )
@@ -380,7 +414,7 @@ export async function createWorkerRuntime(
       const stored = (await orca.host.call('storage.get', {
         key: ADDITIONAL_EXPANDED_STORAGE_KEY
       })) as { value?: unknown } | null
-      expandedReposMap = sanitizeExpandedLruMap(stored?.value)
+      expandedReposMap = sanitizeExpandedLruMap(stored?.value, MAX_EXPANDED_LRU_ENTRIES)
     } catch {
       expandedReposMap = {}
     }

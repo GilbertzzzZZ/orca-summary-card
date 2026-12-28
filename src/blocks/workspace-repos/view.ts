@@ -2,6 +2,7 @@
  * Native-DOM view for Block 2 (Workspace Repos).
  * Renders each repository in a compact 2-row layout strictly via
  * `document.createElement` and `textContent` (zero `innerHTML`).
+ * Imports ONLY browser-safe modules (zero Node built-ins).
  */
 
 import type { BlockSnapshot, BlockView, BlockViewHelpers } from '../../core/block-contract.ts'
@@ -9,7 +10,7 @@ import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   MAX_EXPANDED_LRU_ENTRIES,
   updateExpandedLruMap
-} from './collector.ts'
+} from './expanded-state.ts'
 import type { RepoEntryStatus, WorkspaceReposBlockData } from './types.ts'
 
 export interface WorkspaceReposViewOptions {
@@ -87,7 +88,7 @@ function renderRepoEntry(
   topRow.appendChild(branchEl)
   item.appendChild(topRow)
 
-  // Row 2: left = ahead/behind or degraded label, middle = optional [PR #N], right = +add -del
+  // Row 2: left = ahead/behind or degraded label, middle = optional [PR #N], right = +add -del or diff error
   const bottomRow = doc.createElement('div')
   bottomRow.className = 'sc-wr-row sc-wr-row-bottom'
 
@@ -133,6 +134,12 @@ function renderRepoEntry(
     const baseline = repo.diffBaselineLabel ?? 'uncommitted'
     diffEl.setAttribute('title', `${fileCount} files changed (${baseline})`)
     bottomRow.appendChild(diffEl)
+  } else if (repo.ahead !== null && repo.behind !== null && repo.errorMessage) {
+    const diffErrEl = doc.createElement('span')
+    diffErrEl.className = 'sc-wr-diff sc-wr-error'
+    diffErrEl.textContent = repo.errorMessage
+    diffErrEl.setAttribute('title', repo.errorMessage)
+    bottomRow.appendChild(diffErrEl)
   }
 
   item.appendChild(bottomRow)
@@ -143,6 +150,8 @@ export function createWorkspaceReposView(
   options: WorkspaceReposViewOptions = {}
 ): BlockView<WorkspaceReposBlockData> {
   const localExpandedOverrides = new Map<string, boolean>()
+  const latestToggleSeqByWorkspace = new Map<string, number>()
+  const toggleChainByWorkspace = new Map<string, Promise<void>>()
 
   return {
     id: 'workspace-repos',
@@ -164,11 +173,7 @@ export function createWorkspaceReposView(
       const root = doc.createElement('div')
       root.className = 'sc-wr-root'
       root.setAttribute('data-workspace-repos-root', 'true')
-
-      const header = doc.createElement('div')
-      header.className = 'sc-wr-header'
-      header.textContent = `WORKSPACE REPOS (${data.totalCount})`
-      root.appendChild(header)
+      root.setAttribute('data-repo-count', String(data.totalCount))
 
       const drawBody = (
         bodyContainer: HTMLElement,
@@ -188,40 +193,72 @@ export function createWorkspaceReposView(
           toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
           toggleBtn.textContent = `${expanded ? 'v' : '>'} Additional Repos (${data.additional.length})`
           toggleBtn.addEventListener('click', () => {
+            const wsId = data.workspaceId
             const nextExpanded = !expanded
-            localExpandedOverrides.set(data.workspaceId, nextExpanded)
+            const seq = (latestToggleSeqByWorkspace.get(wsId) ?? 0) + 1
+            latestToggleSeqByWorkspace.set(wsId, seq)
+            localExpandedOverrides.set(wsId, nextExpanded)
             drawBody(bodyContainer, nextExpanded)
 
-            void (async () => {
-              try {
-                const existing = await helpers.getStorage<Record<string, boolean>>(
-                  ADDITIONAL_EXPANDED_STORAGE_KEY
-                )
-                const nextMap = updateExpandedLruMap(
-                  existing,
-                  data.workspaceId,
-                  nextExpanded,
-                  MAX_EXPANDED_LRU_ENTRIES
-                )
-                await helpers.setStorage(ADDITIONAL_EXPANDED_STORAGE_KEY, nextMap)
-              } catch {
-                // Storage persistence is best-effort.
-              }
-
-              try {
-                await options.onToggleAdditional?.(data.workspaceId, nextExpanded)
-              } catch {
-                // Callback error must not break view interaction.
-              }
-
-              if (nextExpanded) {
-                try {
-                  await helpers.requestRefresh('workspace-repos')
-                } catch {
-                  // Refresh failure is isolated by the shell.
+            const prevChain = toggleChainByWorkspace.get(wsId) ?? Promise.resolve()
+            const nextChain = prevChain
+              .catch(() => {})
+              .then(async () => {
+                // Skip superseded toggles so rapid clicks never write out of order.
+                if (latestToggleSeqByWorkspace.get(wsId) !== seq) {
+                  return
                 }
-              }
-            })()
+
+                let syncedToWorker = true
+                if (options.onToggleAdditional) {
+                  try {
+                    await options.onToggleAdditional(wsId, nextExpanded)
+                  } catch {
+                    syncedToWorker = false
+                  }
+                }
+
+                if (!syncedToWorker) {
+                  // Roll back local optimistic override when worker IPC fails so UI does
+                  // not remain stuck on uncollected `Pending...` stubs.
+                  if (latestToggleSeqByWorkspace.get(wsId) === seq) {
+                    localExpandedOverrides.delete(wsId)
+                    drawBody(bodyContainer, data.additionalExpanded)
+                  }
+                  return
+                }
+
+                if (latestToggleSeqByWorkspace.get(wsId) !== seq) {
+                  return
+                }
+
+                try {
+                  const existing = await helpers.getStorage<Record<string, boolean>>(
+                    ADDITIONAL_EXPANDED_STORAGE_KEY
+                  )
+                  if (latestToggleSeqByWorkspace.get(wsId) !== seq) {
+                    return
+                  }
+                  const nextMap = updateExpandedLruMap(
+                    existing,
+                    wsId,
+                    nextExpanded,
+                    MAX_EXPANDED_LRU_ENTRIES
+                  )
+                  await helpers.setStorage(ADDITIONAL_EXPANDED_STORAGE_KEY, nextMap)
+                } catch {
+                  // Storage persistence is best-effort.
+                }
+
+                if (nextExpanded && latestToggleSeqByWorkspace.get(wsId) === seq) {
+                  try {
+                    await helpers.requestRefresh('workspace-repos')
+                  } catch {
+                    // Refresh failure is isolated by the shell.
+                  }
+                }
+              })
+            toggleChainByWorkspace.set(wsId, nextChain)
           })
           bodyContainer.appendChild(toggleBtn)
 

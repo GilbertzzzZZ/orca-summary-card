@@ -125,28 +125,37 @@ export function snapshotCpuTimes(cpus: readonly os.CpuInfo[]): CpuTimesSample | 
 
 /**
  * Computes CPU busy percentage from two cumulative os.cpus() snapshots.
- * When prev is null, falls back to the instantaneous non-idle ratio of curr.
+ * Returns null when no prior baseline exists or delta is invalid (never
+ * substitutes boot-lifetime averages or load-average heuristics).
  */
 export function computeCpuPercent(
   prev: CpuTimesSample | null,
   curr: CpuTimesSample | null
 ): number | null {
-  if (!curr || !Number.isFinite(curr.total) || !Number.isFinite(curr.idle) || curr.total <= 0) {
+  if (
+    !prev ||
+    !curr ||
+    !Number.isFinite(prev.total) ||
+    !Number.isFinite(prev.idle) ||
+    !Number.isFinite(curr.total) ||
+    !Number.isFinite(curr.idle) ||
+    curr.total <= 0
+  ) {
     return null
-  }
-
-  if (!prev) {
-    const busy = curr.total - curr.idle
-    return roundOneDecimal(clampPercent((busy / curr.total) * 100))
   }
 
   const deltaTotal = curr.total - prev.total
   const deltaIdle = curr.idle - prev.idle
-  if (!Number.isFinite(deltaTotal) || !Number.isFinite(deltaIdle) || deltaTotal <= 0) {
+  if (
+    !Number.isFinite(deltaTotal) ||
+    !Number.isFinite(deltaIdle) ||
+    deltaTotal <= 0 ||
+    deltaIdle < 0
+  ) {
     return null
   }
 
-  const busy = deltaTotal - deltaIdle
+  const busy = Math.max(0, deltaTotal - deltaIdle)
   return roundOneDecimal(clampPercent((busy / deltaTotal) * 100))
 }
 
@@ -334,16 +343,12 @@ function readLoadAvg(loadavgFn: () => readonly number[]): readonly [number, numb
 
 function sampleCpuMetric(
   cpusFn: () => readonly os.CpuInfo[],
-  loadAvg: readonly [number, number, number] | null,
   prevSample: CpuTimesSample | null
 ): { readonly metric: MachineMetricBar; readonly sample: CpuTimesSample | null } {
   try {
     const cpus = cpusFn()
     const sample = snapshotCpuTimes(cpus)
-    let percent = computeCpuPercent(prevSample, sample)
-    if (percent === null && loadAvg && cpus.length > 0) {
-      percent = roundOneDecimal(clampPercent((loadAvg[0] / cpus.length) * 100))
-    }
+    const percent = computeCpuPercent(prevSample, sample)
     if (percent === null) {
       return { metric: UNAVAILABLE_METRIC, sample }
     }
@@ -387,24 +392,16 @@ async function sampleMemoryMetric(
       const result = await runCmd('vm_stat', [], { timeoutMs, signal })
       usage = parseDarwinVmStat(result.stdout, totalBytes)
     } catch {
-      if (signal?.aborted) {
-        return UNAVAILABLE_METRIC
-      }
-      usage = null
+      return UNAVAILABLE_METRIC
     }
   } else if (platform === 'linux') {
     try {
       const content = await readTextFile('/proc/meminfo')
       usage = parseLinuxMeminfo(content)
     } catch {
-      if (signal?.aborted) {
-        return UNAVAILABLE_METRIC
-      }
-      usage = null
+      return UNAVAILABLE_METRIC
     }
-  }
-
-  if (!usage) {
+  } else {
     try {
       usage = readOsFallbackMemory(totalmem, freemem)
     } catch {
@@ -457,7 +454,7 @@ export async function sampleLocalVitals(
   const targetPath = rawTarget && rawTarget.length > 0 ? rawTarget : (homedirFn() || '/')
 
   const loadAvg = readLoadAvg(loadavgFn)
-  const cpuOutcome = sampleCpuMetric(cpusFn, loadAvg, prevCpuSample ?? null)
+  const cpuOutcome = sampleCpuMetric(cpusFn, prevCpuSample ?? null)
   if (cpuOutcome.sample) {
     if (useModuleSample) {
       modulePrevCpuSample = cpuOutcome.sample
