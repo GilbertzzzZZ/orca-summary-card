@@ -1,0 +1,94 @@
+---
+status: active
+---
+
+# 区块 4 设计：Tasks & Threads（当前任务、同工作区对话与家族树）
+
+所属整体设计：[Summary Card 整体设计](../summary-card.md)
+
+## 区块定位
+
+把当前 thread 正在推进的步骤、同工作区其他可识别对话以及纵向父子血缘集中呈现，并用水平分隔符清晰拆成两组，避免同工作区活动与纵向家族树混在一起。
+
+## 呈现内容与交互设计
+
+本区块由水平分隔符拆为上下两组；两组均无数据时整个区块自动隐藏，仅一组有数据时不显示分隔符。
+
+### 上组：当前任务与同工作区对话（`TASKS & SIDE CHATS`）
+
+- **`Current Task`**：
+  - 只显示当前有效对话段（当前 `epoch` 且晚于 `/clear` 边界 `context_boundary`）正在进行的那一组任务步骤，不显示历史或已删除计划；无任务时自动隐藏。
+  - 默认收起为两行：头行 `Current Task` + 完成数 `已完成/总数` + 展开箭头 `>`，副行显示当前正在执行的步骤（全部完成时显示 `All done`）。
+  - 点击头行原地展开或收起全部步骤清单（标明完成、进行中、待办与跳过状态）。
+- **`Side chats`**：
+  - 批次 2 先诚实展示「同工作区其他可识别对话」（按可靠会话身份排除当前会话，最多显示前 5 条，其余折叠）；批次 5 获得父子关系数据后再补齐严格平级过滤。
+  - 每行显示状态圆点、截断标题与状态词（`Working` / `Waiting` / `Done`），无其他对话时自动隐藏。
+
+### 下组：线程家族树（`THREAD TREE`）
+
+- 与上组之间使用水平分隔符隔开，将 `Parent`（祖先链）与多级 `Subthreads` 合为一棵连续树。
+- **已确认规则（方案 A）**：
+  - 当前 thread 以实心圆点 `●` 与 `(Now)` 高亮定位。
+  - 向下从当前 thread 出发递归展示分叉子线程与会话内子代理，附状态圆点与状态词。
+  - 向上祖先展示：当前处于第 1 层时直接作为树根；处于第 2–3 层时完整展示 `Root → Parent → Current`；处于第 4 层及以上时保留根祖先与直接父级，中间层折叠为 `... (N ancestors, click to expand)`，点击可展开完整祖先链。
+- 既无父级也无子线程时，下组整组自动隐藏。
+
+## 数据来源评估（原则 1）
+
+| 数据项 | 分类 | Orca 现成来源 | 说明 |
+| --- | --- | --- | --- |
+| 同工作区 `Side chats` 列表与状态 | 仅呈现 · 直接调用 | Host API `agents.list` + 事件 `agent.status.changed` | 官方推送，最多返回 50 条且不含父子关系，批次 2 先按同工作区其他对话展示 |
+| `Current Task` 步骤摘要（对标 Orca 原生 `Tasks` 栏） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `agent-session-domain.db`（`journal_chat_state` + `journal_items`） | **已核实未暴露**：官方 Host API 无此字段，`orca agent read --json` 裁掉了工具参数；须统一约束 `epoch`、`hidden=0`、`root=1`、`sequence > context_boundary` 读取 `tool-call`（`todowrite`/`update_plan`/`update_steps`）与 `status` 计划帧（Codex `notification:turn/plan/updated`、Antigravity `plan`/`plan_update`/`plan_removed`），按 `(sequence, sequence_index, ordinal)` 顺序回放并处理失败调用、清除与截断帧 |
+| `Thread Tree` 祖先链与子孙关系（已确认范围） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `agent_session_records`、`journal_item_subagent_names` 与 `journal_items` | 第一版仅覆盖 `forkedFrom`（`record.forkedFrom?.sessionId`）与会话内子代理；每个会话内子代理须按 `subagent_id` 读取对应独立块状态（不直接以行级 `live_work` 推断整组状态），无法确认时显示 `unknown` |
+
+## 性能与维护损耗评估（原则 2）
+
+- **严禁全表扫描与精确索引约定**：
+  - `Current Task` 两步索引查：（1）主键查 `journal_chat_state` 取 `epoch` 与 `context_boundary`；（2）两类查询统一约束 `(session_id, epoch, hidden=0, root=1, sequence > context_boundary)` 分别读取 `tool-call` 与 `status` 计划帧，按 `(sequence, sequence_index, ordinal)` 排序回放并施加单次读取行数（≤ 200 行）与字节（≤ 512 KiB）预算，超限标示摘要不完整；以 `EXPLAIN QUERY PLAN` 实测确认走索引（验收上限 < 10 ms）。
+  - `Thread Tree` 祖先链按 `session_id` 主键逐级向上查（O(深度)，每步约 0.02 ms）；**禁止在切换 thread 时全表扫描 `agent_session_records`**，分叉子孙采用有上限的后台低频增量索引缓存，超上限时诚实提示截断。
+  - 会话内子代理按 `(session_id, epoch, ...)` 走 `journal_item_subagent_names` 与 `journal_items_producer_parent` 索引，按子代理标识独立解析各子代理块状态，无法区分时显示 `unknown`；同样受单次行/字节同步读取预算约束。
+  - WAL 指纹统一由 `sqlite-readonly.ts` 同时校验 `.db` + `.db-wal`，并随 `ui.presence` 面板关闭自动休眠。
+- **诚实口径与降级预案**：
+  - `Current Task` 第一版定位为「基于本机 Orca 会话库的尽力同步任务摘要」，不虚称在任意未来版本 100% 永不偏差；若 Orca 升级改动表结构或运行时无 `node:sqlite`，仅降级/隐藏对应子模块，绝不影响 `Side chats` 与其他 6 个区块。
+
+## 独立故障隔离边界（原则 3）
+
+- 区块 4 内部拆为三个互不阻塞的子采集器：`side-chats`（官方 API）、`current-task`（DB 索引查询）、`thread-tree`（DB 主键与有界缓存查询）。
+- 任一子采集器报错、超体积或表结构不兼容，仅隐藏或降级该子部分，并设循环引用深度保护（上限 16 层）防损坏数据死循环。
+- 远程工作区无法读取远端 `agent-session-domain.db` 时，自动仅保留官方接口可达的 `Side chats`，不报误导性错误。
+
+## 状态示意
+
+```text
+# 第 3 层常规态（上组 + 分隔符 + 下组）
++--------------------------------------------------+
+| TASKS & SIDE CHATS                               |
+| Current Task                               2/4 > |
+| > Align quota bar and repo row layout            |
+| Side chats                                       |
+|   (o) docs-sync                            Done  |
+|   (*) research-orca-api                 Working  |
+| - - - - - - - - - - - - - - - - - - - - - - - -  |
+| THREAD TREE (L3)                                 |
+| ┌ Team Leader - Plugins                          |
+| │ └─ Worker - Summary Card                       |
+| │    └─ ● feat: summary card layout plan  (Now)  |
+| │       ├─ (*) check-quota-schema       Working  |
+| │       │  └─ (o) verify-bucket-fields     Done  |
+| │       └─ (!) check-git-diff           Waiting  |
++--------------------------------------------------+
+
+# 第 5 层祖先折叠态
++--------------------------------------------------+
+| THREAD TREE (L5)                                 |
+| ┌ Team Leader - Plugins                          |
+| │ └─ ... (2 ancestors, click to expand)          |
+| │    └─ Worker - Quota Research                  |
+| │       └─ ● verify-bucket-fields         (Now)  |
+| │          └─ (*) parse-cli-json        Working  |
++--------------------------------------------------+
+```
+
+## 待确认项
+
+- 无（点击 `Side chats` 或 `Thread Tree` 节点第一版已确认保持纯只读，不申请额外 `workspace:write` 权限）。
