@@ -14,6 +14,7 @@ import type {
   BlockCollectResult,
   BlockCollector
 } from '../../core/block-contract.ts'
+import type { BranchPrTarget, GitHubRepoSlug } from '../../core/github-cache.ts'
 import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   MAX_EXPANDED_LRU_ENTRIES,
@@ -21,7 +22,7 @@ import {
   updateExpandedLruMap,
   type ExpandedByWorkspaceMap
 } from './expanded-state.ts'
-import { inspectLocalGitRepo } from './git-inspector.ts'
+import { inspectLocalGitRepo, inspectRepoGitHubSlug } from './git-inspector.ts'
 import { discoverWorkspaceRepos, isDiscoveredRepoStillValid } from './repo-discovery.ts'
 import type {
   BranchPrInfo,
@@ -41,6 +42,7 @@ export {
 export const DEFAULT_WORKSPACE_REPOS_POLL_INTERVAL_MS = 8_000
 export const DEFAULT_WORKSPACE_REPOS_TIMEOUT_MS = 6_000
 export const DEFAULT_DISCOVERY_CACHE_TTL_MS = 60_000
+const MAX_REPO_SLUG_CACHE_ENTRIES = 100
 
 export interface WorkspaceReposCollectorOptions {
   readonly discoverRepos?: (
@@ -53,6 +55,14 @@ export interface WorkspaceReposCollectorOptions {
   ) => Promise<RepoEntryStatus>
   readonly isAdditionalExpanded?: (workspaceId: string) => boolean
   readonly lookupBranchPr?: (repoPath: string, branch: string) => BranchPrInfo | null
+  readonly registerBranchTargets?: (
+    workspaceId: string,
+    targets: readonly BranchPrTarget[]
+  ) => void
+  readonly inspectGitHubSlug?: (
+    repoPath: string,
+    options?: { readonly signal?: AbortSignal }
+  ) => Promise<GitHubRepoSlug | null>
   readonly validateCachedRepo?: (repo: DiscoveredRepo) => boolean
   readonly pollIntervalMs?: number
   readonly timeoutMs?: number
@@ -109,19 +119,22 @@ function makeFailedEntry(repo: DiscoveredRepo, err: unknown): RepoEntryStatus {
   }
 }
 
+function isBranchEligibleForPr(entry: RepoEntryStatus): boolean {
+  return (
+    entry.collected &&
+    !entry.isDefaultBranch &&
+    !entry.isDetached &&
+    Boolean(entry.branchFull) &&
+    !entry.errorMessage
+  )
+}
+
 function attachBranchPr(
   repo: DiscoveredRepo,
   entry: RepoEntryStatus,
   lookupBranchPr?: (repoPath: string, branch: string) => BranchPrInfo | null
 ): RepoEntryStatus {
-  if (
-    !lookupBranchPr ||
-    !entry.collected ||
-    entry.isDefaultBranch ||
-    entry.isDetached ||
-    !entry.branchFull ||
-    entry.errorMessage
-  ) {
+  if (!lookupBranchPr || !isBranchEligibleForPr(entry)) {
     return entry
   }
 
@@ -139,6 +152,24 @@ function attachBranchPr(
   }
 }
 
+function touchSlugCache(
+  cache: Map<string, GitHubRepoSlug | null>,
+  repoPath: string,
+  slug: GitHubRepoSlug | null
+): void {
+  if (cache.has(repoPath)) {
+    cache.delete(repoPath)
+  }
+  cache.set(repoPath, slug)
+  while (cache.size > MAX_REPO_SLUG_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value
+    if (oldest === undefined) {
+      break
+    }
+    cache.delete(oldest)
+  }
+}
+
 export function createWorkspaceReposCollector(
   options: WorkspaceReposCollectorOptions = {}
 ): BlockCollector<WorkspaceReposBlockData> {
@@ -150,12 +181,38 @@ export function createWorkspaceReposCollector(
     options.inspectRepo ??
     ((repo: DiscoveredRepo, inspectOpts?: { readonly signal?: AbortSignal }) =>
       inspectLocalGitRepo(repo, inspectOpts))
+  const inspectGitHubSlug =
+    options.inspectGitHubSlug ??
+    ((repoPath: string, slugOpts?: { readonly signal?: AbortSignal }) =>
+      inspectRepoGitHubSlug(repoPath, slugOpts))
   const discoveryCacheTtlMs = options.discoveryCacheTtlMs ?? DEFAULT_DISCOVERY_CACHE_TTL_MS
   const now = options.now ?? Date.now
   const validateCachedRepo =
     options.validateCachedRepo ??
     (options.discoverRepos ? () => true : (repo: DiscoveredRepo) => isDiscoveredRepoStillValid(repo))
   let discoveryCache: DiscoveryCacheEntry | null = null
+  const slugCache = new Map<string, GitHubRepoSlug | null>()
+
+  const resolveRepoSlug = async (
+    repoPath: string,
+    signal: AbortSignal
+  ): Promise<GitHubRepoSlug | null> => {
+    if (slugCache.has(repoPath)) {
+      const cached = slugCache.get(repoPath) ?? null
+      touchSlugCache(slugCache, repoPath, cached)
+      return cached
+    }
+    let resolved: GitHubRepoSlug | null = null
+    try {
+      resolved = await inspectGitHubSlug(repoPath, { signal })
+    } catch {
+      return null
+    }
+    if (!signal.aborted) {
+      touchSlugCache(slugCache, repoPath, resolved)
+    }
+    return resolved
+  }
 
   return {
     id: 'workspace-repos',
@@ -198,6 +255,7 @@ export function createWorkspaceReposCollector(
         repos = discoveryCache.repos
       } else {
         discoveryCache = null
+        slugCache.clear()
         repos = await discoverRepos(scope, { signal })
         if (!signal.aborted && discoveryCacheTtlMs > 0) {
           discoveryCache = {
@@ -209,6 +267,13 @@ export function createWorkspaceReposCollector(
       }
 
       if (repos.length === 0) {
+        if (options.registerBranchTargets && !signal.aborted) {
+          try {
+            options.registerBranchTargets(scope.workspaceId, [])
+          } catch {
+            // Registration failure must not break local Git status.
+          }
+        }
         return {
           status: 'hidden',
           data: null
@@ -224,13 +289,12 @@ export function createWorkspaceReposCollector(
       } catch (err) {
         primaryEntry = makeFailedEntry(primaryRepo, err)
       }
-      primaryEntry = attachBranchPr(primaryRepo, primaryEntry, options.lookupBranchPr)
 
       // Re-read collapse state right before starting additional repo Git commands so
       // collapsing mid-collection never launches unnecessary subprocesses.
       const additionalExpanded = options.isAdditionalExpanded?.(scope.workspaceId) ?? false
 
-      let additionalEntries: readonly RepoEntryStatus[]
+      let additionalEntries: RepoEntryStatus[]
       if (additionalRepos.length === 0) {
         additionalEntries = []
       } else if (!additionalExpanded) {
@@ -238,16 +302,61 @@ export function createWorkspaceReposCollector(
       } else {
         additionalEntries = await Promise.all(
           additionalRepos.map(async (repo) => {
-            let entry: RepoEntryStatus
             try {
-              entry = await inspectRepo(repo, { signal })
+              return await inspectRepo(repo, { signal })
             } catch (err) {
-              entry = makeFailedEntry(repo, err)
+              return makeFailedEntry(repo, err)
             }
-            return attachBranchPr(repo, entry, options.lookupBranchPr)
           })
         )
       }
+
+      if (options.registerBranchTargets && !signal.aborted) {
+        const eligiblePairs: Array<{ readonly repo: DiscoveredRepo; readonly entry: RepoEntryStatus }> = []
+        if (isBranchEligibleForPr(primaryEntry)) {
+          eligiblePairs.push({ repo: primaryRepo, entry: primaryEntry })
+        }
+        for (let i = 0; i < additionalRepos.length; i += 1) {
+          const repo = additionalRepos[i]!
+          const entry = additionalEntries[i]!
+          if (isBranchEligibleForPr(entry)) {
+            eligiblePairs.push({ repo, entry })
+          }
+        }
+
+        const targets: BranchPrTarget[] = []
+        if (eligiblePairs.length > 0) {
+          const resolvedSlugs = await Promise.all(
+            eligiblePairs.map((pair) => resolveRepoSlug(pair.repo.path, signal))
+          )
+          for (let i = 0; i < eligiblePairs.length; i += 1) {
+            const slug = resolvedSlugs[i]
+            if (!slug) {
+              continue
+            }
+            const pair = eligiblePairs[i]!
+            targets.push({
+              repoPath: pair.repo.path,
+              owner: slug.owner,
+              repo: slug.repo,
+              headRefName: pair.entry.branchFull
+            })
+          }
+        }
+
+        if (!signal.aborted) {
+          try {
+            options.registerBranchTargets(scope.workspaceId, targets)
+          } catch {
+            // Registration failure must not break local Git status.
+          }
+        }
+      }
+
+      primaryEntry = attachBranchPr(primaryRepo, primaryEntry, options.lookupBranchPr)
+      additionalEntries = additionalEntries.map((entry, idx) =>
+        attachBranchPr(additionalRepos[idx]!, entry, options.lookupBranchPr)
+      )
 
       return {
         status: 'ready',
@@ -263,6 +372,7 @@ export function createWorkspaceReposCollector(
 
     dispose(): void {
       discoveryCache = null
+      slugCache.clear()
     }
   }
 }

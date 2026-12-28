@@ -1,0 +1,312 @@
+/**
+ * Collector for Block 3 (Issues & PRs).
+ * Combines Orca native workspace references with cached GitHub GraphQL metadata
+ * and persisted Issue read-state baselines.
+ *
+ * Guarantees:
+ * - Hides when no workspace is active or when 0 issues and 0 PRs are linked.
+ * - Degrades immediately for remote/unconfirmed workspaces (0 ms, no CLI call).
+ * - Preserves all native Orca references (and clickable links) when GitHub is offline.
+ * - Enforces deterministic priority sorting for Issues and PRs.
+ */
+
+import type {
+  ActiveScope,
+  BlockCollectContext,
+  BlockCollectResult,
+  BlockCollector
+} from '../../core/block-contract.ts'
+import {
+  makeGitHubItemKey,
+  type GitHubBatchReadRequest,
+  type GitHubBatchReadResult,
+  type GitHubItemMetadata
+} from '../../core/github-cache.ts'
+import { computeUnreadComments, makeIssueReadKey } from './read-state.ts'
+import { readWorkspaceReferences } from './reference-reader.ts'
+import type {
+  IssueItemViewModel,
+  IssuesAndPrsBlockData,
+  NormalizedReference,
+  PrItemViewModel
+} from './types.ts'
+
+export const DEFAULT_ISSUES_AND_PRS_POLL_INTERVAL_MS = 30_000
+export const DEFAULT_ISSUES_AND_PRS_TIMEOUT_MS = 8_000
+
+export interface GitHubBatchCacheLike {
+  readBatch(request: GitHubBatchReadRequest): Promise<GitHubBatchReadResult>
+}
+
+export interface IssuesAndPrsCollectorOptions {
+  readonly githubCache?: GitHubBatchCacheLike
+  readonly readReferences?: (
+    scope: ActiveScope,
+    options?: { readonly signal?: AbortSignal }
+  ) => Promise<readonly NormalizedReference[]>
+  readonly getReadCount?: (readKey: string) => number | undefined
+  readonly pollIntervalMs?: number
+  readonly timeoutMs?: number
+}
+
+function parseTimestamp(raw: string | null): number {
+  if (!raw) {
+    return Number.NEGATIVE_INFINITY
+  }
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY
+}
+
+function compareIssues(a: IssueItemViewModel, b: IssueItemViewModel): number {
+  if (a.inCurrentThread !== b.inCurrentThread) {
+    return a.inCurrentThread ? -1 : 1
+  }
+  const aUnread = a.unreadCount > 0
+  const bUnread = b.unreadCount > 0
+  if (aUnread !== bUnread) {
+    return aUnread ? -1 : 1
+  }
+  const aOpen = a.state === 'OPEN'
+  const bOpen = b.state === 'OPEN'
+  if (aOpen !== bOpen) {
+    return aOpen ? -1 : 1
+  }
+  const timeDiff = parseTimestamp(b.updatedAt) - parseTimestamp(a.updatedAt)
+  if (timeDiff !== 0) {
+    return timeDiff
+  }
+  return (b.number ?? -1) - (a.number ?? -1)
+}
+
+function comparePrs(a: PrItemViewModel, b: PrItemViewModel): number {
+  if (a.inCurrentThread !== b.inCurrentThread) {
+    return a.inCurrentThread ? -1 : 1
+  }
+  const aFail = a.ciStatus === 'FAIL'
+  const bFail = b.ciStatus === 'FAIL'
+  if (aFail !== bFail) {
+    return aFail ? -1 : 1
+  }
+  const aUnmerged = a.state === 'OPEN' || a.state === 'DRAFT'
+  const bUnmerged = b.state === 'OPEN' || b.state === 'DRAFT'
+  if (aUnmerged !== bUnmerged) {
+    return aUnmerged ? -1 : 1
+  }
+  const timeDiff = parseTimestamp(b.updatedAt) - parseTimestamp(a.updatedAt)
+  if (timeDiff !== 0) {
+    return timeDiff
+  }
+  return (b.number ?? -1) - (a.number ?? -1)
+}
+
+function toIssueViewModel(
+  ref: NormalizedReference,
+  meta: GitHubItemMetadata | undefined,
+  getReadCount?: (readKey: string) => number | undefined
+): IssueItemViewModel {
+  const readKey = ref.githubRef
+    ? makeIssueReadKey(ref.githubRef.owner, ref.githubRef.repo, ref.githubRef.number)
+    : null
+
+  if (meta && meta.kind === 'issue') {
+    let lastReadCount: number | undefined
+    if (readKey && getReadCount) {
+      try {
+        lastReadCount = getReadCount(readKey)
+      } catch {
+        lastReadCount = undefined
+      }
+    }
+    return {
+      id: ref.id,
+      readKey,
+      number: ref.number ?? meta.number,
+      label: ref.label,
+      provider: ref.provider,
+      title: meta.title,
+      state: meta.state,
+      url: meta.url || ref.url,
+      assignees: meta.assignees,
+      commentCount: meta.commentCount,
+      unreadCount: readKey ? computeUnreadComments(meta.commentCount, lastReadCount) : 0,
+      updatedAt: meta.updatedAt,
+      inCurrentThread: ref.inCurrentThread,
+      githubEnriched: true
+    }
+  }
+
+  return {
+    id: ref.id,
+    readKey,
+    number: ref.number,
+    label: ref.label,
+    provider: ref.provider,
+    title: ref.title,
+    state: null,
+    url: ref.url,
+    assignees: [],
+    commentCount: null,
+    unreadCount: 0,
+    updatedAt: null,
+    inCurrentThread: ref.inCurrentThread,
+    githubEnriched: false
+  }
+}
+
+function toPrViewModel(
+  ref: NormalizedReference,
+  meta: GitHubItemMetadata | undefined
+): PrItemViewModel {
+  if (meta && meta.kind === 'pr') {
+    return {
+      id: ref.id,
+      number: ref.number ?? meta.number,
+      label: ref.label,
+      provider: ref.provider,
+      title: meta.title,
+      state: meta.state,
+      ciStatus: meta.ciStatus,
+      url: meta.url || ref.url,
+      updatedAt: meta.updatedAt,
+      inCurrentThread: ref.inCurrentThread,
+      githubEnriched: true
+    }
+  }
+
+  return {
+    id: ref.id,
+    number: ref.number,
+    label: ref.label,
+    provider: ref.provider,
+    title: ref.title,
+    state: null,
+    ciStatus: null,
+    url: ref.url,
+    updatedAt: null,
+    inCurrentThread: ref.inCurrentThread,
+    githubEnriched: false
+  }
+}
+
+export function createIssuesAndPrsCollector(
+  options: IssuesAndPrsCollectorOptions = {}
+): BlockCollector<IssuesAndPrsBlockData> {
+  const readRefs =
+    options.readReferences ??
+    ((scope: ActiveScope, readOpts?: { readonly signal?: AbortSignal }) =>
+      readWorkspaceReferences(scope, readOpts))
+
+  return {
+    id: 'issues-and-prs',
+    keepAliveWhenPanelClosed: false,
+    refreshOnScopeChange: true,
+    pollIntervalMs: options.pollIntervalMs ?? DEFAULT_ISSUES_AND_PRS_POLL_INTERVAL_MS,
+    timeoutMs: options.timeoutMs ?? DEFAULT_ISSUES_AND_PRS_TIMEOUT_MS,
+
+    async collect(
+      ctx: BlockCollectContext
+    ): Promise<BlockCollectResult<IssuesAndPrsBlockData>> {
+      const { scope, signal, manual } = ctx
+
+      if (!scope.workspaceId) {
+        return {
+          status: 'hidden',
+          data: null
+        }
+      }
+
+      if (scope.isRemote || !scope.hostConfirmedLocal) {
+        return {
+          status: 'degraded',
+          data: null,
+          degradedReason: 'Remote workspace references unavailable'
+        }
+      }
+
+      const references = await readRefs(scope, { signal })
+      const issueRefs = references.filter((ref) => ref.kind === 'issue')
+      const prRefs = references.filter((ref) => ref.kind === 'pr')
+
+      if (issueRefs.length === 0 && prRefs.length === 0) {
+        return {
+          status: 'hidden',
+          data: null
+        }
+      }
+
+      const githubRefs = references
+        .map((ref) => ref.githubRef)
+        .filter((ref): ref is NonNullable<typeof ref> => ref !== null)
+
+      let batch: GitHubBatchReadResult | null = null
+      if (options.githubCache && githubRefs.length > 0) {
+        batch = await options.githubCache.readBatch({
+          scopeKey: scope.scopeKey,
+          workspaceId: scope.workspaceId,
+          refs: githubRefs,
+          manual,
+          signal
+        })
+      }
+
+      const issues = issueRefs
+        .map((ref) => {
+          const meta =
+            batch && ref.githubRef
+              ? batch.items.get(
+                  makeGitHubItemKey(
+                    ref.githubRef.owner,
+                    ref.githubRef.repo,
+                    ref.githubRef.kind,
+                    ref.githubRef.number
+                  )
+                )
+              : undefined
+          return toIssueViewModel(ref, meta, options.getReadCount)
+        })
+        .sort(compareIssues)
+
+      const prs = prRefs
+        .map((ref) => {
+          const meta =
+            batch && ref.githubRef
+              ? batch.items.get(
+                  makeGitHubItemKey(
+                    ref.githubRef.owner,
+                    ref.githubRef.repo,
+                    ref.githubRef.kind,
+                    ref.githubRef.number
+                  )
+                )
+              : undefined
+          return toPrViewModel(ref, meta)
+        })
+        .sort(comparePrs)
+
+      const offline = batch?.offline === true
+      const offlineReason = offline ? (batch?.offlineReason ?? 'GitHub offline') : null
+      const refreshing = batch?.refreshing ?? false
+
+      const data: IssuesAndPrsBlockData = {
+        issues,
+        prs,
+        offline,
+        offlineReason,
+        refreshing
+      }
+
+      if (offline) {
+        return {
+          status: 'degraded',
+          data,
+          degradedReason: offlineReason ?? 'GitHub offline'
+        }
+      }
+
+      return {
+        status: 'ready',
+        data
+      }
+    }
+  }
+}

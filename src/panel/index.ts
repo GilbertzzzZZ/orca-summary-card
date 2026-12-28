@@ -1,5 +1,6 @@
 import type { JsonValue } from 'orca/host'
 import { createContextView } from '../blocks/context/view.ts'
+import { createIssuesAndPrsView } from '../blocks/issues-and-prs/view.ts'
 import { createMachineView } from '../blocks/machine/view.ts'
 import { createQuotaView } from '../blocks/quota/view.ts'
 import { createTasksAndThreadsView } from '../blocks/tasks-and-threads/view.ts'
@@ -750,6 +751,15 @@ export function mountPanel(views?: Readonly<Partial<Record<BlockId, BlockView<an
         await orcaApi.plugin.request(IPC_METHODS.WORKSPACE_REPOS_SET_EXPANDED, {
           workspaceId,
           expanded
+        })
+      }
+    }),
+    'issues-and-prs': createIssuesAndPrsView({
+      documentRef: document,
+      onIssueRead: async (readKey, commentCount) => {
+        await orcaApi.plugin.request(IPC_METHODS.ISSUES_MARK_READ, {
+          readKey,
+          commentCount
         })
       }
     }),

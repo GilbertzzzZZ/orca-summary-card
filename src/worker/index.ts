@@ -1,6 +1,14 @@
 import type { Disposable, JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { BlockCollector, BlockSnapshot } from '../core/block-contract.ts'
 import { createContextCollector } from '../blocks/context/collector.ts'
+import { createIssuesAndPrsCollector } from '../blocks/issues-and-prs/collector.ts'
+import {
+  ISSUES_READ_STATE_STORAGE_KEY,
+  MAX_READ_STATE_ENTRIES,
+  sanitizeReadStateMap,
+  updateReadStateMap,
+  type IssueReadStateMap
+} from '../blocks/issues-and-prs/read-state.ts'
 import { createMachineCollector } from '../blocks/machine/collector.ts'
 import { createQuotaCollector, type WorkspaceAgentEntry } from '../blocks/quota/collector.ts'
 import {
@@ -22,10 +30,12 @@ import {
 } from '../blocks/workspace-repos/expanded-state.ts'
 import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
+import { GitHubCache } from '../core/github-cache.ts'
 import {
   IPC_EVENTS,
   IPC_METHODS,
   parseBlockRefreshRequest,
+  parseIssueMarkReadRequest,
   parsePresenceRequest,
   parseWorkspaceReposToggleRequest,
   sanitizeSnapshotMapForIpc,
@@ -155,8 +165,12 @@ export async function createWorkerRuntime(
   let quotaTrailingRunning = false
   let workspaceReposToggleSeq = 0
   let workspaceReposTrailingRunning = false
+  let githubCacheSeq = 0
+  let githubTrailingRunning = false
   let statusBarController: StatusBarController | null = null
+  let githubCache: GitHubCache | null = null
   let expandedReposMap: ExpandedByWorkspaceMap = {}
+  let issueReadStateMap: IssueReadStateMap = {}
 
   const triggerSideChatsRefresh = (): void => {
     if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('tasks-and-threads')) {
@@ -252,6 +266,40 @@ export async function createWorkerRuntime(
     void runLoop()
   }
 
+  const triggerGitHubCacheRefresh = (updatedScopeKey: string | null): void => {
+    if (disposed || !scheduler.isPanelActive()) {
+      return
+    }
+    if (updatedScopeKey !== null && bus.getScope().scopeKey !== updatedScopeKey) {
+      return
+    }
+    githubCacheSeq += 1
+    if (githubTrailingRunning) {
+      return
+    }
+    githubTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let committedSeq = 0
+        while (!disposed && scheduler.isPanelActive() && committedSeq < githubCacheSeq) {
+          const target = githubCacheSeq
+          const tasks: Array<Promise<unknown>> = []
+          if (isolator.getCollector('issues-and-prs')) {
+            tasks.push(isolator.collect('issues-and-prs'))
+          }
+          if (isolator.getCollector('workspace-repos')) {
+            tasks.push(isolator.collect('workspace-repos'))
+          }
+          await Promise.all(tasks)
+          committedSeq = target
+        }
+      } finally {
+        githubTrailingRunning = false
+      }
+    }
+    void runLoop()
+  }
+
   const useDefaultCollectors = options.collectors === undefined
   const collectors: readonly BlockCollector[] = useDefaultCollectors
     ? (() => {
@@ -260,10 +308,24 @@ export async function createWorkerRuntime(
           bus,
           host: createStatusBarHostAdapter(orca)
         })
+        githubCache = new GitHubCache({
+          onCacheUpdated: (scopeKey) => {
+            triggerGitHubCacheRefresh(scopeKey)
+          }
+        })
+        const sharedGitHubCache = githubCache
         return [
           createContextCollector(),
           createWorkspaceReposCollector({
-            isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true
+            isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true,
+            registerBranchTargets: (workspaceId, targets) => {
+              sharedGitHubCache.registerBranchTargets(workspaceId, targets)
+            },
+            lookupBranchPr: (repoPath, branch) => sharedGitHubCache.lookupBranchPr(repoPath, branch)
+          }),
+          createIssuesAndPrsCollector({
+            githubCache: sharedGitHubCache,
+            getReadCount: (readKey: string) => issueReadStateMap[readKey]
           }),
           createTasksAndThreadsCollector({ sideChatsHost }),
           createQuotaCollector({
@@ -408,6 +470,26 @@ export async function createWorkerRuntime(
     })
   )
 
+  disposables.push(
+    orca.panels.handle(IPC_METHODS.ISSUES_MARK_READ, (input: JsonValue | undefined) => {
+      const parsed = parseIssueMarkReadRequest(input)
+      if (!parsed) {
+        throw makeInvalidParamsError('Invalid issuesAndPrs.markRead request payload')
+      }
+      const prev = issueReadStateMap[parsed.readKey]
+      issueReadStateMap = updateReadStateMap(
+        issueReadStateMap,
+        parsed.readKey,
+        parsed.commentCount,
+        MAX_READ_STATE_ENTRIES
+      )
+      if (prev !== parsed.commentCount && isolator.getCollector('issues-and-prs')) {
+        triggerGitHubCacheRefresh(null)
+      }
+      return { ok: true } as unknown as JsonValue
+    })
+  )
+
   if (useDefaultCollectors) {
     // Hydrate persisted Additional Repos collapse state (non-fatal if storage is unavailable).
     try {
@@ -417,6 +499,16 @@ export async function createWorkerRuntime(
       expandedReposMap = sanitizeExpandedLruMap(stored?.value, MAX_EXPANDED_LRU_ENTRIES)
     } catch {
       expandedReposMap = {}
+    }
+
+    // Hydrate persisted Issue read-state baselines (non-fatal if storage is unavailable).
+    try {
+      const storedRead = (await orca.host.call('storage.get', {
+        key: ISSUES_READ_STATE_STORAGE_KEY
+      })) as { value?: unknown } | null
+      issueReadStateMap = sanitizeReadStateMap(storedRead?.value, MAX_READ_STATE_ENTRIES)
+    } catch {
+      issueReadStateMap = {}
     }
   }
 
@@ -454,6 +546,7 @@ export async function createWorkerRuntime(
         sideChatsRefreshTimer = null
       }
       statusBarController?.dispose()
+      githubCache?.dispose()
       scheduler.dispose()
       isolator.dispose()
       bus.dispose()

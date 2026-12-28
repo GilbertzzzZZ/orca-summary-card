@@ -11,7 +11,10 @@ import {
   sanitizeExpandedLruMap,
   updateExpandedLruMap
 } from '../../src/blocks/workspace-repos/collector.ts'
-import { inspectLocalGitRepo } from '../../src/blocks/workspace-repos/git-inspector.ts'
+import {
+  inspectLocalGitRepo,
+  inspectRepoGitHubSlug
+} from '../../src/blocks/workspace-repos/git-inspector.ts'
 import {
   discoverWorkspaceRepos,
   normalizeWorktreeSelector
@@ -29,6 +32,7 @@ import type {
   BlockViewHelpers,
   SharedReadBus
 } from '../../src/core/block-contract.ts'
+import type { BranchPrTarget } from '../../src/core/github-cache.ts'
 import {
   buildReadOnlyGitArgs,
   buildReadOnlyGitEnv,
@@ -427,6 +431,26 @@ describe('Block 2: workspace-repos git-inspector', () => {
     assert.equal(status.behind, 0)
     assert.equal(status.isDefaultBranch, true)
     assert.equal(status.diffBaselineLabel, 'uncommitted')
+  })
+
+  it('extracts GitHub owner/repo slug from local HTTPS and SSH remotes and returns null otherwise', async () => {
+    const repoDir = makeTempDir('ws-repos-slug-')
+    execFileSync('git', ['init', '--initial-branch=main', repoDir], { encoding: 'utf8' })
+
+    // Missing origin remote returns null.
+    assert.equal(await inspectRepoGitHubSlug(repoDir), null)
+
+    // HTTPS remote.
+    git(repoDir, ['remote', 'add', 'origin', 'https://github.com/acme/app.git'])
+    assert.deepEqual(await inspectRepoGitHubSlug(repoDir), { owner: 'acme', repo: 'app' })
+
+    // SSH remote.
+    git(repoDir, ['remote', 'set-url', 'origin', 'git@github.com:acme/app.git'])
+    assert.deepEqual(await inspectRepoGitHubSlug(repoDir), { owner: 'acme', repo: 'app' })
+
+    // Non-GitHub remote returns null.
+    git(repoDir, ['remote', 'set-url', 'origin', 'https://gitlab.example.com/acme/app.git'])
+    assert.equal(await inspectRepoGitHubSlug(repoDir), null)
   })
 })
 
@@ -1072,5 +1096,249 @@ describe('Block 2: workspace-repos collector & view', () => {
     rollbackContainer.findByClass('sc-wr-toggle')?.click()
     await new Promise((resolve) => setTimeout(resolve, 20))
     assert.equal(rollbackContainer.findByClass('sc-wr-toggle')?.textContent, '> Additional Repos (1)')
+  })
+
+  it('registers branch targets only for non-default expanded repos, caches slug lookups, clears stale targets, and renders clickable [PR #N]', async () => {
+    let expanded = false
+    let primaryBranch = 'feat/branch-pr'
+    let currentTime = 10_000
+    const slugCalls: string[] = []
+    const registeredLog: Array<{ workspaceId: string; targets: readonly BranchPrTarget[] }> = []
+
+    const repos: readonly DiscoveredRepo[] = [
+      { id: 'r-primary', name: 'acme-app', path: '/tmp/acme-app', isPrimary: true },
+      { id: 'r-docs', name: 'acme-docs', path: '/tmp/acme-docs', isPrimary: false },
+      { id: 'r-main', name: 'acme-main', path: '/tmp/acme-main', isPrimary: false }
+    ]
+
+    const registeredSlugMap = new Map<string, { owner: string; repo: string }>()
+    const cachedPrMap = new Map<string, { number: number; url: string; state: 'OPEN' | 'DRAFT' }>([
+      ['acme/app::feat/branch-pr', { number: 42, url: 'https://github.com/acme/app/pull/42', state: 'OPEN' }],
+      ['acme/docs::feat/docs-pr', { number: 7, url: 'https://github.com/acme/docs/pull/7', state: 'DRAFT' }]
+    ])
+
+    const collector = createWorkspaceReposCollector({
+      now: () => currentTime,
+      discoveryCacheTtlMs: 60_000,
+      discoverRepos: async () => repos,
+      isAdditionalExpanded: () => expanded,
+      inspectGitHubSlug: async (repoPath) => {
+        slugCalls.push(repoPath)
+        if (repoPath === '/tmp/acme-app') return { owner: 'acme', repo: 'app' }
+        if (repoPath === '/tmp/acme-docs') return { owner: 'acme', repo: 'docs' }
+        if (repoPath === '/tmp/acme-main') return { owner: 'acme', repo: 'main' }
+        return null
+      },
+      registerBranchTargets: (workspaceId, targets) => {
+        registeredLog.push({ workspaceId, targets })
+        for (const t of targets) {
+          registeredSlugMap.set(t.repoPath, { owner: t.owner, repo: t.repo })
+        }
+      },
+      // Simulate GitHubCache ordering: lookup relies on repoSlug populated by registerBranchTargets.
+      lookupBranchPr: (repoPath, branch) => {
+        const slug = registeredSlugMap.get(repoPath)
+        if (!slug) return null
+        return cachedPrMap.get(`${slug.owner}/${slug.repo}::${branch}`) ?? null
+      },
+      inspectRepo: async (repo): Promise<RepoEntryStatus> => {
+        if (repo.id === 'r-primary') {
+          return {
+            repoId: repo.id,
+            name: repo.name,
+            isPrimary: true,
+            collected: true,
+            branchLabel: primaryBranch,
+            branchFull: primaryBranch,
+            isDetached: false,
+            isDefaultBranch: primaryBranch === 'main',
+            baseRef: 'origin/main',
+            ahead: primaryBranch === 'main' ? 0 : 2,
+            behind: 0,
+            additions: primaryBranch === 'main' ? 0 : 12,
+            deletions: primaryBranch === 'main' ? 0 : 4,
+            changedFiles: primaryBranch === 'main' ? 0 : 1,
+            diffBaselineLabel: primaryBranch === 'main' ? 'uncommitted' : 'vs origin/main'
+          }
+        }
+        if (repo.id === 'r-docs') {
+          return {
+            repoId: repo.id,
+            name: repo.name,
+            isPrimary: false,
+            collected: true,
+            branchLabel: 'feat/docs-pr',
+            branchFull: 'feat/docs-pr',
+            isDetached: false,
+            isDefaultBranch: false,
+            baseRef: 'origin/main',
+            ahead: 1,
+            behind: 0,
+            additions: 5,
+            deletions: 1,
+            changedFiles: 1,
+            diffBaselineLabel: 'vs origin/main'
+          }
+        }
+        return {
+          repoId: repo.id,
+          name: repo.name,
+          isPrimary: false,
+          collected: true,
+          branchLabel: 'main',
+          branchFull: 'main',
+          isDetached: false,
+          isDefaultBranch: true,
+          baseRef: 'origin/main',
+          ahead: 0,
+          behind: 0,
+          additions: 0,
+          deletions: 0,
+          changedFiles: 0,
+          diffBaselineLabel: 'uncommitted'
+        }
+      }
+    })
+
+    const scope = makeScope({ workspaceId: 'ws-pr-link' })
+
+    // 1. Collapsed: only primary non-default repo is inspected & registered; collapsed additional repo is skipped.
+    const collapsed = await collector.collect(makeCollectContext(scope))
+    assert.deepEqual(slugCalls, ['/tmp/acme-app'])
+    assert.deepEqual(registeredLog.at(-1)?.targets, [
+      { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/branch-pr' }
+    ])
+    assert.equal(collapsed.data?.primary.branchPr?.number, 42)
+    assert.equal(collapsed.data?.additional[0]?.branchPr, undefined)
+
+    // 2. Expanded within discovery TTL: primary slug is cached, docs slug resolved once, default-branch main repo skipped.
+    expanded = true
+    currentTime += 8_000
+    const expandedRes = await collector.collect(makeCollectContext(scope))
+    assert.deepEqual(slugCalls, ['/tmp/acme-app', '/tmp/acme-docs'])
+    assert.deepEqual(registeredLog.at(-1)?.targets, [
+      { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/branch-pr' },
+      { repoPath: '/tmp/acme-docs', owner: 'acme', repo: 'docs', headRefName: 'feat/docs-pr' }
+    ])
+    assert.equal(expandedRes.data?.primary.branchPr?.number, 42)
+    assert.equal(expandedRes.data?.additional[0]?.branchPr?.number, 7)
+    assert.equal(expandedRes.data?.additional[1]?.branchPr, undefined)
+
+    // Verify rendered PR badges trigger synchronous openExternal for primary and expanded additional repos.
+    const openedUrls: string[] = []
+    const helpers: BlockViewHelpers = {
+      openExternal: async (url) => {
+        openedUrls.push(url)
+        return { opened: true }
+      },
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    }
+    const container = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: makeFakeDocument() }).render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'workspace-repos',
+        status: 'ready',
+        scopeKey: scope.scopeKey,
+        generation: 1,
+        version: 1,
+        updatedAt: currentTime,
+        data: expandedRes.data!
+      },
+      helpers
+    )
+    const prButtons = container.findAllByClass('sc-wr-pr-btn')
+    assert.equal(prButtons.length, 2)
+    assert.equal(prButtons[0]?.textContent, '[PR #42]')
+    assert.equal(prButtons[1]?.textContent, '[PR #7]')
+    prButtons[0]?.click()
+    prButtons[1]?.click()
+    assert.deepEqual(openedUrls, [
+      'https://github.com/acme/app/pull/42',
+      'https://github.com/acme/docs/pull/7'
+    ])
+
+    // 3. Manual refresh bypasses slug cache and re-inspects eligible repos.
+    slugCalls.length = 0
+    await collector.collect({ ...makeCollectContext(scope), manual: true })
+    assert.deepEqual(slugCalls, ['/tmp/acme-app', '/tmp/acme-docs'])
+
+    // 4. Default branch + collapsed additional repos clear stale targets with [] and skip slug inspection.
+    expanded = false
+    primaryBranch = 'main'
+    slugCalls.length = 0
+    currentTime += 61_000 // also expire discovery cache
+    const mainCollapsed = await collector.collect(makeCollectContext(scope))
+    assert.deepEqual(slugCalls, [])
+    assert.deepEqual(registeredLog.at(-1), { workspaceId: 'ws-pr-link', targets: [] })
+    assert.equal(mainCollapsed.data?.primary.branchPr, undefined)
+    assert.equal(mainCollapsed.data?.additional[0]?.branchPr, undefined)
+
+    collector.dispose?.()
+  })
+
+  it('hides [PR #N] on offline/cache miss while preserving full 2-row Git status', async () => {
+    const scope = makeScope({ workspaceId: 'ws-offline' })
+    const collector = createWorkspaceReposCollector({
+      discoverRepos: async () => [
+        { id: 'r-primary', name: 'acme-app', path: '/tmp/acme-app', isPrimary: true }
+      ],
+      inspectGitHubSlug: async () => ({ owner: 'acme', repo: 'app' }),
+      registerBranchTargets: () => {},
+      lookupBranchPr: () => null,
+      inspectRepo: async (repo): Promise<RepoEntryStatus> => ({
+        repoId: repo.id,
+        name: repo.name,
+        isPrimary: true,
+        collected: true,
+        branchLabel: 'feat/offline',
+        branchFull: 'feat/offline',
+        isDetached: false,
+        isDefaultBranch: false,
+        baseRef: 'origin/main',
+        ahead: 3,
+        behind: 1,
+        additions: 24,
+        deletions: 6,
+        changedFiles: 2,
+        diffBaselineLabel: 'vs origin/main'
+      })
+    })
+
+    const res = await collector.collect(makeCollectContext(scope))
+    assert.equal(res.status, 'ready')
+    assert.equal(res.data?.primary.branchPr, undefined)
+    assert.equal(res.data?.primary.ahead, 3)
+    assert.equal(res.data?.primary.behind, 1)
+    assert.equal(res.data?.primary.additions, 24)
+    assert.equal(res.data?.primary.deletions, 6)
+
+    const container = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: makeFakeDocument() }).render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'workspace-repos',
+        status: 'ready',
+        scopeKey: scope.scopeKey,
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: res.data!
+      },
+      {
+        openExternal: async () => ({ opened: true }),
+        requestRefresh: async () => {},
+        getStorage: async () => null,
+        setStorage: async () => {}
+      }
+    )
+
+    assert.equal(container.findByClass('sc-wr-pr-btn'), null)
+    assert.equal(container.findByClass('sc-wr-name')?.textContent, 'acme-app')
+    assert.equal(container.findByClass('sc-wr-branch')?.textContent, 'feat/offline')
+    assert.equal(container.findByClass('sc-wr-sync')?.textContent, '↑3 ↓1')
+    assert.equal(container.findByClass('sc-wr-diff')?.textContent, '+24 -6')
   })
 })

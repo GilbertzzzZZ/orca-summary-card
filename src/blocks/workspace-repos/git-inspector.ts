@@ -5,6 +5,7 @@
  * are always enforced. Never runs `git fetch`.
  */
 
+import { parseGitHubRepoUrl, type GitHubRepoSlug } from '../../core/github-cache.ts'
 import {
   CliError,
   runReadOnlyGit as defaultRunReadOnlyGit,
@@ -248,6 +249,26 @@ async function resolveBaseRefAndAheadBehind(
     ahead: null,
     behind: null,
     mergeBase: null
+  }
+}
+
+export async function inspectRepoGitHubSlug(
+  repoPath: string,
+  options: GitInspectOptions = {}
+): Promise<GitHubRepoSlug | null> {
+  if (!repoPath) {
+    return null
+  }
+  const runGit = options.runGit ?? defaultRunReadOnlyGit
+  const gitOptions: RunCommandOptions = {
+    timeoutMs: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+    signal: options.signal
+  }
+  try {
+    const result = await runGit(repoPath, ['config', '--get', 'remote.origin.url'], gitOptions)
+    return parseGitHubRepoUrl(result.stdout)
+  } catch {
+    return null
   }
 }
 

@@ -1,7 +1,7 @@
 /**
  * Data structures for Block 2 (Workspace Repos).
- * Stage 1 covers local Git status and repo discovery; `branchPr` is reserved
- * for Batch 4 to attach cached GitHub PR metadata without extra network calls.
+ * Covers local Git status, repo discovery, and cached GitHub branch PR metadata
+ * linked via `GitHubCache` without extra network requests.
  */
 
 export interface BranchPrInfo {
