@@ -21,6 +21,7 @@ interface LeaseRecord {
   readonly clientId: string
   readonly leaseGeneration: number
   ttlTimer: ReturnType<typeof setTimeout>
+  finishPending?: () => void
 }
 
 interface PendingPresence {
@@ -145,6 +146,7 @@ export class BlockScheduler {
     if (this.disposed || signal.aborted) {
       return Promise.resolve({
         ok: true,
+        runtimeId: this.bus.runtimeId,
         clientId: req.clientId,
         leaseGeneration: req.leaseGeneration,
         activePanels: this.leases.size
@@ -156,6 +158,7 @@ export class BlockScheduler {
       // Ignore delayed request from an older generation so it cannot regress the lease.
       return Promise.resolve({
         ok: true,
+        runtimeId: this.bus.runtimeId,
         clientId: req.clientId,
         leaseGeneration: req.leaseGeneration,
         activePanels: this.leases.size
@@ -165,6 +168,7 @@ export class BlockScheduler {
     const wasEmpty = this.leases.size === 0
     if (existing) {
       clearTimeout(existing.ttlTimer)
+      existing.finishPending?.()
     }
 
     const lease: LeaseRecord = {
@@ -183,10 +187,9 @@ export class BlockScheduler {
       this.onPanelWake()
     }
 
-    const pollMs =
-      req.pollMs !== undefined
-        ? Math.max(1, Math.min(20_000, Math.floor(req.pollMs)))
-        : this.defaultPollMs
+    const maxPollMs = Math.max(1, Math.min(20_000, Math.floor(this.presenceTtlMs * 0.8)))
+    const requestedPollMs = req.pollMs !== undefined ? Math.floor(req.pollMs) : this.defaultPollMs
+    const pollMs = Math.max(1, Math.min(maxPollMs, requestedPollMs))
 
     return new Promise<PresenceResponse>((resolve) => {
       let settled = false
@@ -201,15 +204,17 @@ export class BlockScheduler {
         this.pendingPresences.delete(pending)
         resolve({
           ok: true,
+          runtimeId: this.bus.runtimeId,
           clientId: req.clientId,
           leaseGeneration: req.leaseGeneration,
           activePanels: this.leases.size
         })
       }
 
+      lease.finishPending = finish
+
       const onAbort = () => {
-        const current = this.leases.get(key)
-        if (current && current.leaseGeneration === req.leaseGeneration) {
+        if (this.leases.get(key) === lease) {
           this.removeLease(key)
         }
         finish()
@@ -257,6 +262,7 @@ export class BlockScheduler {
       pending.cleanup()
       pending.resolve({
         ok: true,
+        runtimeId: this.bus.runtimeId,
         clientId: pending.clientId,
         leaseGeneration: pending.leaseGeneration,
         activePanels: 0
@@ -287,13 +293,28 @@ export class BlockScheduler {
   }
 
   private onPanelWake(): void {
-    this.lastActivityAt = this.now()
+    const now = this.now()
+    this.lastActivityAt = now
     if (this.idleCheckTimer !== null) {
       clearTimeout(this.idleCheckTimer)
       this.idleCheckTimer = null
     }
     for (const collector of this.isolator.getCollectors()) {
-      void this.isolator.collect(collector.id)
+      if (collector.keepAliveWhenPanelClosed === true) {
+        const existing = this.isolator.getSnapshot(collector.id)
+        const interval = collector.pollIntervalMs
+        const isFresh =
+          existing !== null &&
+          existing.status !== 'error' &&
+          interval !== undefined &&
+          interval > 0 &&
+          now - existing.updatedAt < interval
+        if (!isFresh) {
+          void this.isolator.collect(collector.id)
+        }
+      } else {
+        void this.isolator.collect(collector.id)
+      }
       this.syncBlockTimer(collector)
     }
   }

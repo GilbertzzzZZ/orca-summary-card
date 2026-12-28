@@ -1,5 +1,6 @@
 import type { JsonValue } from 'orca/host'
 import {
+  GLOBAL_SCOPE_KEY,
   PANEL_BLOCK_IDS,
   isBlockId,
   type ActiveScope,
@@ -13,8 +14,10 @@ import {
   IPC_METHODS,
   PRESENCE_POLL_MS,
   PRESENCE_REQUEST_TIMEOUT_MS,
+  safeTruncateErrorMessage,
   type BlockRefreshResponse,
   type BlockUpdatedEvent,
+  type PresenceResponse,
   type ScopeChangedEvent,
   type SnapshotGetAllResponse
 } from '../core/ipc.ts'
@@ -110,6 +113,7 @@ export class PanelShell {
 
   private noticeEl: HTMLElement | null = null
   private currentScope: ActiveScope | null = null
+  private workerRuntimeId: string | null = null
   private started = false
   private disposed = false
   private leaseGeneration = 0
@@ -186,17 +190,26 @@ export class PanelShell {
     // Subscribe before reading initial snapshots so concurrent pushes are not missed.
     this.subscriptions.push(
       this.bridge.on(IPC_EVENTS.BLOCK_UPDATED, (payload) => {
-        const snapshot = extractBlockUpdatedSnapshot(payload)
-        if (snapshot) {
-          this.renderBlock(snapshot.blockId, snapshot)
+        const parsed = extractBlockUpdatedEvent(payload)
+        if (!parsed) {
+          return
         }
+        if (this.observeWorkerRuntimeId(parsed.runtimeId)) {
+          void this.loadInitialSnapshots()
+        }
+        this.renderBlock(parsed.snapshot.blockId, parsed.snapshot)
       })
     )
     this.subscriptions.push(
       this.bridge.on(IPC_EVENTS.SCOPE_CHANGED, (payload) => {
-        const scope = extractScopeChanged(payload)
-        if (scope && (!this.currentScope || scope.generation >= this.currentScope.generation)) {
-          this.currentScope = scope
+        const parsed = extractScopeChangedEvent(payload)
+        if (!parsed) {
+          return
+        }
+        const restarted = this.observeWorkerRuntimeId(parsed.runtimeId ?? parsed.scope.runtimeId)
+        this.applyScopeChange(parsed.scope)
+        if (restarted) {
+          void this.loadInitialSnapshots()
         }
       })
     )
@@ -222,23 +235,30 @@ export class PanelShell {
         return
       }
       this.clearNotice()
-      if (
-        response.scope &&
-        (!this.currentScope || response.scope.generation >= this.currentScope.generation)
-      ) {
-        this.currentScope = response.scope
+      this.observeWorkerRuntimeId(response.runtimeId ?? response.scope?.runtimeId)
+      if (response.scope) {
+        this.applyScopeChange(response.scope)
       }
       for (const blockId of this.blockIds) {
         const snapshot = response.snapshots[blockId]
         if (snapshot) {
           this.renderBlock(blockId, snapshot)
+        } else if (this.currentScope) {
+          const prev = this.lastRendered.get(blockId)
+          if (
+            prev &&
+            prev.scopeKey !== GLOBAL_SCOPE_KEY &&
+            prev.scopeKey !== this.currentScope.scopeKey
+          ) {
+            this.clearBlock(blockId)
+          }
         }
       }
     } catch (err) {
       if (this.disposed) {
         return
       }
-      this.showNotice(`Failed to load summary card: ${formatErrorMessage(err)}`)
+      this.showNotice(`Failed to load summary card: ${safeTruncateErrorMessage(err)}`)
     }
   }
 
@@ -274,7 +294,7 @@ export class PanelShell {
       }
       const section = this.blockElements.get(blockId)
       if (section) {
-        this.renderStatusCard(blockId, section.body, 'error', formatErrorMessage(err))
+        this.renderStatusCard(blockId, section.body, 'error', safeTruncateErrorMessage(err))
         section.section.setAttribute('data-status', 'error')
       }
     }
@@ -356,7 +376,7 @@ export class PanelShell {
         blockId,
         elements.body,
         'error',
-        `Render failed: ${formatErrorMessage(err)}`
+        `Render failed: ${safeTruncateErrorMessage(err)}`
       )
       return false
     }
@@ -387,11 +407,78 @@ export class PanelShell {
     return this.presenceLoopPromise
   }
 
+  private observeWorkerRuntimeId(runtimeId: string | undefined): boolean {
+    if (!runtimeId) {
+      return false
+    }
+    if (this.workerRuntimeId === null) {
+      this.workerRuntimeId = runtimeId
+      return false
+    }
+    if (this.workerRuntimeId === runtimeId) {
+      return false
+    }
+    // Worker restarted with a fresh runtimeId: reset monotonic stamps so gen=1/v=1 snapshots are accepted.
+    this.workerRuntimeId = runtimeId
+    this.currentScope = null
+    this.clearAllBlocks()
+    return true
+  }
+
+  private applyScopeChange(scope: ActiveScope): void {
+    if (this.currentScope && scope.generation < this.currentScope.generation) {
+      return
+    }
+    const prevScopeKey = this.currentScope?.scopeKey ?? null
+    this.currentScope = scope
+    if (prevScopeKey !== null && prevScopeKey !== scope.scopeKey) {
+      for (const blockId of this.blockIds) {
+        const rendered = this.lastRendered.get(blockId)
+        if (
+          rendered &&
+          rendered.scopeKey !== GLOBAL_SCOPE_KEY &&
+          rendered.scopeKey !== scope.scopeKey
+        ) {
+          this.clearBlock(blockId)
+        }
+      }
+    }
+  }
+
+  private clearBlock(blockId: BlockId): void {
+    this.lastRendered.delete(blockId)
+    const elements = this.blockElements.get(blockId)
+    if (elements) {
+      clearChildren(elements.body)
+      setSectionHidden(elements.section, true)
+      elements.section.setAttribute('data-status', 'hidden')
+    }
+  }
+
+  private clearAllBlocks(): void {
+    for (const blockId of this.blockIds) {
+      this.clearBlock(blockId)
+    }
+    this.lastRendered.clear()
+  }
+
   private shouldAcceptSnapshot(
     blockId: BlockId,
     snapshot: BlockSnapshot,
     allowSameVersion: boolean
   ): boolean {
+    if (snapshot.scopeKey !== GLOBAL_SCOPE_KEY && this.currentScope !== null) {
+      if (snapshot.generation < this.currentScope.generation) {
+        return false
+      }
+      if (
+        snapshot.generation === this.currentScope.generation &&
+        snapshot.scopeKey !== this.currentScope.scopeKey
+      ) {
+        return false
+      }
+    }
+
     const prev = this.lastRendered.get(blockId)
     if (!prev) {
       return true
@@ -524,6 +611,7 @@ export class PanelShell {
 
   private async runPresenceLoop(): Promise<void> {
     let backoffMs = this.initialBackoffMs
+    let hadFailure = false
 
     while (!this.disposed) {
       const currentLease = this.leaseGeneration
@@ -531,7 +619,7 @@ export class PanelShell {
       this.presenceAbort = controller
 
       try {
-        await this.bridge.request(
+        const raw = await this.bridge.request(
           IPC_METHODS.PRESENCE,
           {
             clientId: this.clientId,
@@ -548,11 +636,17 @@ export class PanelShell {
         }
         this.leaseGeneration = currentLease + 1
         backoffMs = this.initialBackoffMs
+        const restarted = this.observeWorkerRuntimeId(extractPresenceRuntimeId(raw))
+        if (restarted || hadFailure) {
+          hadFailure = false
+          void this.loadInitialSnapshots()
+        }
         // Renew immediately after a normal long-poll return.
       } catch {
         if (this.disposed) {
           break
         }
+        hadFailure = true
         this.leaseGeneration = currentLease + 1
         try {
           await this.sleepFn(backoffMs, controller.signal)
@@ -652,14 +746,6 @@ function clearChildren(el: HTMLElement): void {
   }
 }
 
-function formatErrorMessage(err: unknown): string {
-  if (err instanceof Error && err.message) {
-    return err.message
-  }
-  const text = String(err)
-  return text.length > 0 ? text : 'Unknown error'
-}
-
 function safePreviewText(data: unknown): string {
   try {
     const raw = typeof data === 'string' ? data : JSON.stringify(data, null, 2)
@@ -717,28 +803,50 @@ function isBlockSnapshot(value: unknown): value is BlockSnapshot {
   )
 }
 
-function extractBlockUpdatedSnapshot(payload: unknown): BlockSnapshot | null {
+function extractBlockUpdatedEvent(
+  payload: unknown
+): { readonly runtimeId?: string; readonly snapshot: BlockSnapshot } | null {
   if (typeof payload !== 'object' || payload === null) {
     return null
   }
-  const maybe = (payload as Partial<BlockUpdatedEvent>).snapshot
-  return isBlockSnapshot(maybe) ? maybe : null
+  const rec = payload as Partial<BlockUpdatedEvent>
+  if (!isBlockSnapshot(rec.snapshot)) {
+    return null
+  }
+  return {
+    ...(typeof rec.runtimeId === 'string' && rec.runtimeId ? { runtimeId: rec.runtimeId } : {}),
+    snapshot: rec.snapshot
+  }
 }
 
-function extractScopeChanged(payload: unknown): ActiveScope | null {
+function extractScopeChangedEvent(
+  payload: unknown
+): { readonly runtimeId?: string; readonly scope: ActiveScope } | null {
   if (typeof payload !== 'object' || payload === null) {
     return null
   }
-  const scope = (payload as Partial<ScopeChangedEvent>).scope
+  const rec = payload as Partial<ScopeChangedEvent>
+  const scope = rec.scope
   if (
     typeof scope === 'object' &&
     scope !== null &&
     typeof scope.scopeKey === 'string' &&
     typeof scope.generation === 'number'
   ) {
-    return scope
+    return {
+      ...(typeof rec.runtimeId === 'string' && rec.runtimeId ? { runtimeId: rec.runtimeId } : {}),
+      scope
+    }
   }
   return null
+}
+
+function extractPresenceRuntimeId(raw: unknown): string | undefined {
+  if (typeof raw !== 'object' || raw === null) {
+    return undefined
+  }
+  const id = (raw as Partial<PresenceResponse>).runtimeId
+  return typeof id === 'string' && id ? id : undefined
 }
 
 function extractSnapshotGetAllResponse(raw: unknown): SnapshotGetAllResponse | null {

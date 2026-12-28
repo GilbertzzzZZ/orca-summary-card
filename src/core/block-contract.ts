@@ -26,14 +26,24 @@ export const PANEL_BLOCK_IDS: readonly BlockId[] = [
 
 export type BlockStatus = 'ready' | 'hidden' | 'degraded' | 'error'
 
-/** Hard per-block serialized payload cap (well under Orca's 256 KiB post / 1 MiB request limits). */
+/** Hard per-block serialized payload limits (well under Orca's 256 KiB / 10,000 objects / 100 depth caps). */
 export const MAX_BLOCK_SNAPSHOT_BYTES = 32 * 1024
+export const MAX_BLOCK_SNAPSHOT_OBJECTS = 1_000
+export const MAX_BLOCK_SNAPSHOT_DEPTH = 32
+export const MAX_BLOCK_ERROR_MESSAGE_CHARS = 512
+export const MAX_AGGREGATE_SNAPSHOT_BYTES = 220 * 1024
+export const MAX_AGGREGATE_SNAPSHOT_OBJECTS = 8_000
+
+/** Special scopeKey used by global (scope-independent) blocks such as Quota. */
+export const GLOBAL_SCOPE_KEY = 'global'
 
 /** Default per-block execution timeout before the fault isolator aborts the run. */
 export const DEFAULT_BLOCK_TIMEOUT_MS = 3_000
 
 /** Authoritative workspace, host, and thread identity owned by core context-bus. */
 export interface ActiveScope {
+  /** Unique identifier of the active worker process instance (changes on worker restart). */
+  readonly runtimeId: string
   readonly workspaceId: string | null
   readonly workspaceName: string | null
   readonly workspacePath: string | null
@@ -41,6 +51,8 @@ export interface ActiveScope {
   readonly hostId: string | null
   readonly hostLabel: string
   readonly isRemote: boolean
+  /** True only when the workspace host is confirmed local via workspaceIndex (or no workspace). */
+  readonly hostConfirmedLocal: boolean
   readonly sessionId: string | null
   readonly sessionTitle: string | null
   readonly agent: string | null
@@ -91,10 +103,14 @@ export interface SharedReadBus {
   getScope(): ActiveScope
   onScopeChange(listener: (scope: ActiveScope) => void): Unsubscribe
   /**
-   * Enriches the active scope's thread identity only if workspaceId still matches
-   * the authoritative workspace, preventing stale updates after a workspace switch.
+   * Enriches the active scope's thread identity only if workspaceId AND generation still match
+   * the authoritative confirmed-local workspace, preventing stale cross-generation overwrites.
    */
-  updateThreadIdentity(expectedWorkspaceId: string | null, patch: ThreadIdentityPatch): boolean
+  updateThreadIdentity(
+    expectedWorkspaceId: string | null,
+    expectedGeneration: number,
+    patch: ThreadIdentityPatch
+  ): boolean
   getQuotaSummary(): QuotaSummarySnapshot | null
   setQuotaSummary(summary: QuotaSummarySnapshot | null): void
   onQuotaSummaryChange(listener: (summary: QuotaSummarySnapshot | null) => void): Unsubscribe

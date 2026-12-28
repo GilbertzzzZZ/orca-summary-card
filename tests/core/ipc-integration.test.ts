@@ -273,6 +273,7 @@ describe('Worker <-> Panel IPC integration', () => {
       // snapshot.getAll is strictly in-memory and immediate.
       const initial = (await env.bridge.request(IPC_METHODS.SNAPSHOT_GET_ALL)) as SnapshotGetAllResponse
       assert.equal(initial.scope.workspaceName, 'demo-repo')
+      assert.equal(initial.runtimeId, runtime.bus.runtimeId)
 
       // Mount PanelShell -> presence probe wakes scheduler and pushes both blocks.
       const doc = createFakeDocument()
@@ -282,7 +283,7 @@ describe('Worker <-> Panel IPC integration', () => {
         bridge: env.bridge,
         documentRef: doc,
         blockIds: ['context', 'quota'],
-        pollMs: 1_000,
+        pollMs: 250,
         presenceTimeoutMs: 5_000
       })
 

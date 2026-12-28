@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import type { BlockId, BlockSnapshot, BlockView } from '../../src/core/block-contract.ts'
+import { GLOBAL_SCOPE_KEY, type BlockId, type BlockSnapshot, type BlockView } from '../../src/core/block-contract.ts'
 import { IPC_EVENTS, IPC_METHODS } from '../../src/core/ipc.ts'
 import { clampPercent, renderMeterBar } from '../../src/panel/components/meter-bar.ts'
 import { PanelShell, type PanelBridge, type PanelDisposable } from '../../src/panel/index.ts'
@@ -485,6 +485,144 @@ describe('PanelShell error boundary & staleness guard', () => {
       await loop
     }
     assert.equal(finishSecond !== null, true)
+  })
+
+  it('safely isolates null-prototype throws, clears stale workspace DOM on scope switch, and recovers after worker restart', async () => {
+    const { doc, createRoot } = createFakeDocument()
+    const root = createRoot()
+    let currentRuntimeId = 'rt-1'
+    let snapshotCalls = 0
+
+    const { bridge, emit } = createMockBridge({
+      onRequest(req) {
+        if (req.name === IPC_METHODS.SNAPSHOT_GET_ALL) {
+          snapshotCalls += 1
+          return Promise.resolve({
+            runtimeId: currentRuntimeId,
+            scope: {
+              runtimeId: currentRuntimeId,
+              workspaceId: currentRuntimeId === 'rt-1' ? 'ws-a' : 'ws-fresh',
+              workspaceName: currentRuntimeId === 'rt-1' ? 'alpha' : 'fresh-after-restart',
+              workspacePath: null,
+              branch: 'main',
+              hostId: 'local',
+              hostLabel: 'local',
+              hostConfirmedLocal: true,
+              isRemote: false,
+              sessionId: null,
+              sessionTitle: null,
+              agent: null,
+              scopeKey: currentRuntimeId === 'rt-1' ? 'local::ws-a::workspace' : 'local::ws-fresh::workspace',
+              generation: currentRuntimeId === 'rt-1' ? 5 : 1
+            },
+            snapshots: {
+              context: makeSnapshot(
+                'context',
+                { text: currentRuntimeId === 'rt-1' ? 'alpha-data' : 'restarted-gen1-data' },
+                {
+                  scopeKey: currentRuntimeId === 'rt-1' ? 'local::ws-a::workspace' : 'local::ws-fresh::workspace',
+                  generation: currentRuntimeId === 'rt-1' ? 5 : 1,
+                  version: 1
+                }
+              ),
+              quota: makeSnapshot(
+                'quota',
+                { text: 'global-quota-89%' },
+                {
+                  scopeKey: GLOBAL_SCOPE_KEY,
+                  generation: currentRuntimeId === 'rt-1' ? 5 : 1,
+                  version: 1
+                }
+              )
+            }
+          })
+        }
+        if (req.name === IPC_METHODS.PRESENCE) {
+          return new Promise((_resolve, reject) => {
+            req.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          })
+        }
+        return Promise.resolve(null)
+      }
+    })
+
+    const shell = new PanelShell({
+      rootElement: root as unknown as HTMLElement,
+      bridge,
+      views: {
+        context: makeTextView('context', 'Context', doc),
+        quota: makeTextView('quota', 'Quota', doc),
+        machine: {
+          id: 'machine',
+          title: 'Machine',
+          render() {
+            throw Object.create(null)
+          }
+        }
+      },
+      documentRef: doc
+    })
+
+    await shell.start()
+
+    // Null-prototype throw must not escape renderBlock.
+    assert.equal(
+      shell.renderBlock(
+        'machine',
+        makeSnapshot('machine', { text: 'x' }, { scopeKey: 'local::ws-a::workspace', generation: 5, version: 1 })
+      ),
+      false
+    )
+    const machineSection = root.findOne((el) => el.getAttribute('data-block-id') === 'machine')!
+    assert.equal(machineSection.getAttribute('data-status'), 'error')
+
+    // Switching workspace A -> B clears A's context DOM immediately while keeping global quota intact.
+    const contextSection = root.findOne((el) => el.getAttribute('data-block-id') === 'context')!
+    const quotaSection = root.findOne((el) => el.getAttribute('data-block-id') === 'quota')!
+    assert.match(contextSection.textContent, /alpha-data/)
+    assert.match(quotaSection.textContent, /global-quota-89%/)
+
+    emit(IPC_EVENTS.SCOPE_CHANGED, {
+      runtimeId: 'rt-1',
+      scope: {
+        runtimeId: 'rt-1',
+        workspaceId: 'ws-b',
+        workspaceName: 'beta',
+        workspacePath: null,
+        branch: 'feat',
+        hostId: 'local',
+        hostLabel: 'local',
+        hostConfirmedLocal: true,
+        isRemote: false,
+        sessionId: null,
+        sessionTitle: null,
+        agent: null,
+        scopeKey: 'local::ws-b::workspace',
+        generation: 6
+      }
+    })
+    assert.equal(contextSection.hidden, true)
+    assert.equal(contextSection.textContent.includes('alpha-data'), false)
+    assert.equal(quotaSection.hidden, false)
+    assert.match(quotaSection.textContent, /global-quota-89%/)
+
+    // Worker restarts with a new runtimeId (generation resets to 1): PanelShell must reset stamps and render gen=1.
+    currentRuntimeId = 'rt-2'
+    emit(IPC_EVENTS.BLOCK_UPDATED, {
+      runtimeId: 'rt-2',
+      snapshot: makeSnapshot(
+        'context',
+        { text: 'restarted-gen1-data' },
+        { scopeKey: 'local::ws-fresh::workspace', generation: 1, version: 1 }
+      )
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+
+    assert.ok(snapshotCalls >= 2)
+    assert.equal(contextSection.hidden, false)
+    assert.match(contextSection.textContent, /restarted-gen1-data/)
+    shell.dispose()
   })
 })
 

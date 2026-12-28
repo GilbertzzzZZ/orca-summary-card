@@ -308,9 +308,19 @@ function estimateRowBytes(row: SqliteRow): number {
   return total
 }
 
+function stripTrailingSemicolon(sql: string): string {
+  return sql.trim().replace(/;\s*$/, '')
+}
+
+function isWrappableSelect(trimmedSql: string): boolean {
+  return /^(?:SELECT|WITH)\b/i.test(trimmedSql) && !trimmedSql.includes(';')
+}
+
 /**
  * Iterates query results row-by-row and stops immediately once either the row
- * count or payload byte budget is exceeded.
+ * count or payload byte budget is exceeded. For SELECT/WITH queries, enforces
+ * SQL-level `LIMIT` and a 0-payload `SELECT 1 ... LIMIT 1 OFFSET ?` probe so
+ * an oversized `(maxRows + 1)`-th row is never materialized into memory.
  */
 export function queryBoundedRows<T extends SqliteRow = SqliteRow>(
   db: SqliteDatabaseLike,
@@ -324,11 +334,37 @@ export function queryBoundedRows<T extends SqliteRow = SqliteRow>(
     Math.floor(budget.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES)
   )
 
-  const stmt = db.prepare(sql)
+  const trimmedSql = stripTrailingSemicolon(sql)
   const rows: T[] = []
   let bytesRead = 0
   let truncated = false
 
+  if (isWrappableSelect(trimmedSql)) {
+    if (maxRows > 0) {
+      const boundedStmt = db.prepare(`SELECT * FROM (${trimmedSql}) LIMIT ?`)
+      for (const row of boundedStmt.iterate(...params, maxRows)) {
+        const rowBytes = estimateRowBytes(row)
+        if (bytesRead + rowBytes > maxPayloadBytes) {
+          truncated = true
+          break
+        }
+        rows.push(row as T)
+        bytesRead += rowBytes
+      }
+    }
+
+    if (!truncated && rows.length === maxRows) {
+      const probeStmt = db.prepare(`SELECT 1 AS _more FROM (${trimmedSql}) LIMIT 1 OFFSET ?`)
+      for (const _probe of probeStmt.iterate(...params, maxRows)) {
+        truncated = true
+        break
+      }
+    }
+
+    return { rows, truncated, bytesRead }
+  }
+
+  const stmt = db.prepare(sql)
   for (const row of stmt.iterate(...params)) {
     if (rows.length >= maxRows) {
       truncated = true

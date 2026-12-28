@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  GLOBAL_SCOPE_KEY,
   MAX_BLOCK_SNAPSHOT_BYTES,
   type BlockCollector,
   type BlockSnapshot
 } from '../../src/core/block-contract.ts'
 import { ContextBus } from '../../src/core/context-bus.ts'
 import { FaultIsolator } from '../../src/core/fault-isolator.ts'
+import { sanitizeSnapshotForIpc, sanitizeSnapshotMapForIpc } from '../../src/core/ipc.ts'
 
 function createDeferred<T>() {
   let resolve!: (value: T) => void
@@ -317,6 +319,171 @@ describe('FaultIsolator', () => {
     const snap = await isolator.collect('status-bar')
     assert.equal(snap?.status, 'ready')
     assert.equal(secondCalled, true)
+    isolator.dispose()
+  })
+
+  it('enforces object count, nesting depth, huge errorMessage truncation, and aggregate map budget', async () => {
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+
+    // Object count > 1,000 degrades cleanly.
+    isolator.register({
+      id: 'workspace-repos',
+      async collect() {
+        const items = Array.from({ length: 1_200 }, (_, i) => ({ id: i }))
+        return { status: 'ready', data: { items } }
+      }
+    })
+    const tooManyObjs = await isolator.collect('workspace-repos')
+    assert.equal(tooManyObjs?.status, 'degraded')
+    assert.equal(tooManyObjs?.data, null)
+    assert.match(tooManyObjs?.degradedReason ?? '', /object count/i)
+
+    // Nesting depth > 32 degrades cleanly.
+    isolator.register({
+      id: 'tasks-and-threads',
+      async collect() {
+        let nested: Record<string, unknown> = { leaf: true }
+        for (let i = 0; i < 40; i += 1) {
+          nested = { child: nested }
+        }
+        return { status: 'ready', data: nested }
+      }
+    })
+    const tooDeep = await isolator.collect('tasks-and-threads')
+    assert.equal(tooDeep?.status, 'degraded')
+    assert.equal(tooDeep?.data, null)
+    assert.match(tooDeep?.degradedReason ?? '', /nesting depth/i)
+
+    // 1 MiB error message is truncated and never overflows snapshot byte limit.
+    isolator.register({
+      id: 'issues-and-prs',
+      async collect() {
+        throw new Error('E'.repeat(1_024 * 1_024))
+      }
+    })
+    const hugeErr = await isolator.collect('issues-and-prs')
+    assert.equal(hugeErr?.status, 'error')
+    assert.ok((hugeErr?.errorMessage?.length ?? 0) <= 512)
+    assert.ok(Buffer.byteLength(JSON.stringify(hugeErr), 'utf8') < MAX_BLOCK_SNAPSHOT_BYTES)
+
+    // Aggregate map budget degrades trailing blocks when total bytes exceed ceiling.
+    const bigSnapA = sanitizeSnapshotForIpc({
+      blockId: 'context',
+      status: 'ready',
+      scopeKey: 's1',
+      generation: 1,
+      version: 1,
+      updatedAt: 1,
+      data: { pad: 'a'.repeat(10_000) }
+    })
+    const bigSnapB = sanitizeSnapshotForIpc({
+      blockId: 'machine',
+      status: 'ready',
+      scopeKey: 's1',
+      generation: 1,
+      version: 1,
+      updatedAt: 1,
+      data: { pad: 'b'.repeat(10_000) }
+    })
+    const boundedMap = sanitizeSnapshotMapForIpc(
+      { context: bigSnapA, machine: bigSnapB },
+      { maxTotalBytes: 12_000 }
+    )
+    assert.equal(boundedMap.context?.status, 'ready')
+    assert.equal(boundedMap.machine?.status, 'degraded')
+    assert.equal(boundedMap.machine?.data, null)
+    isolator.dispose()
+  })
+
+  it('keeps refreshOnScopeChange: false global blocks alive across workspace switches and filters scope-sensitive caches', async () => {
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const slowQuota = createDeferred<string>()
+    let quotaAborted = false
+
+    isolator.register({
+      id: 'quota',
+      refreshOnScopeChange: false,
+      async collect({ signal }) {
+        signal.addEventListener('abort', () => {
+          quotaAborted = true
+        })
+        const val = await slowQuota.promise
+        return { status: 'ready', data: { tier: val } }
+      }
+    })
+    isolator.register({
+      id: 'context',
+      refreshOnScopeChange: true,
+      async collect({ scope }) {
+        return { status: 'ready', data: { ws: scope.workspaceId } }
+      }
+    })
+
+    bus.applyWorkspaceContext({ workspaceId: 'ws-a', displayName: 'A' })
+    const pQuota = isolator.collect('quota')
+    await isolator.collect('context')
+    assert.equal(isolator.getSnapshot('context')?.data && (isolator.getSnapshot('context')!.data as { ws: string }).ws, 'ws-a')
+
+    // Switch to ws-b while quota is still in flight.
+    bus.applyWorkspaceContext({ workspaceId: 'ws-b', displayName: 'B' })
+    // Context snapshot from ws-a must be filtered out immediately so B never sees A's cache.
+    assert.equal(isolator.getSnapshot('context'), null)
+    assert.equal(isolator.getAllSnapshots().context, undefined)
+    assert.equal(quotaAborted, false)
+
+    // Slow global quota settles after scope switch and MUST still commit under GLOBAL_SCOPE_KEY.
+    slowQuota.resolve('pro-89%')
+    const quotaSnap = await pQuota
+    assert.equal(quotaSnap?.status, 'ready')
+    assert.equal(quotaSnap?.scopeKey, GLOBAL_SCOPE_KEY)
+    assert.deepEqual(quotaSnap?.data, { tier: 'pro-89%' })
+    assert.equal(isolator.getAllSnapshots().quota?.scopeKey, GLOBAL_SCOPE_KEY)
+    isolator.dispose()
+  })
+
+  it('aborts in-flight scope-sensitive runs across rapid A -> B -> C -> D switches and handles null-prototype throws', async () => {
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const abortedScopes: string[] = []
+
+    isolator.register({
+      id: 'workspace-repos',
+      refreshOnScopeChange: true,
+      collect({ scope, signal }) {
+        return new Promise<never>((_resolve, reject) => {
+          signal.addEventListener('abort', () => {
+            abortedScopes.push(scope.workspaceId ?? 'none')
+            reject(new Error('superseded'))
+          })
+        })
+      }
+    })
+
+    bus.applyWorkspaceContext({ workspaceId: 'ws-a', displayName: 'A' })
+    const pA = isolator.collect('workspace-repos')
+    bus.applyWorkspaceContext({ workspaceId: 'ws-b', displayName: 'B' })
+    const pB = isolator.collect('workspace-repos')
+    bus.applyWorkspaceContext({ workspaceId: 'ws-c', displayName: 'C' })
+    const pC = isolator.collect('workspace-repos')
+    bus.applyWorkspaceContext({ workspaceId: 'ws-d', displayName: 'D' })
+
+    await Promise.all([pA, pB, pC])
+    assert.deepEqual(abortedScopes, ['ws-a', 'ws-b', 'ws-c'])
+
+    // Null-prototype / malformed thrown values must never cause double-throw.
+    isolator.register({
+      id: 'machine',
+      collect() {
+        const weird = Object.create(null) as Record<string, unknown>
+        weird.message = null
+        throw weird
+      }
+    })
+    const weirdSnap = await isolator.collect('machine')
+    assert.equal(weirdSnap?.status, 'error')
+    assert.ok(typeof weirdSnap?.errorMessage === 'string' && weirdSnap.errorMessage.length > 0)
     isolator.dispose()
   })
 })

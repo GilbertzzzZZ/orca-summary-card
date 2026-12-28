@@ -345,4 +345,50 @@ describe('read-only enforcement and bounded queries', () => {
     assert.equal(byteCapRes.value.truncated, true)
     assert.ok(byteCapRes.value.bytesRead <= 500)
   })
+
+  it('never materializes an oversized (maxRows + 1)-th row when detecting truncation', async () => {
+    const dir = makeTempDir('orca-no-oversized-read-')
+    const dbPath = path.join(dir, 'big-next-row.db')
+    const setup = new DatabaseSync(dbPath)
+    setup.exec('CREATE TABLE blobs (id INTEGER PRIMARY KEY, body TEXT NOT NULL);')
+    const insert = setup.prepare('INSERT INTO blobs (id, body) VALUES (?, ?)')
+    insert.run(1, 'small-row')
+    insert.run(2, 'Z'.repeat(1_024 * 1_024))
+    setup.close()
+
+    let observedMaxRowSize = 0
+    const res = await withReadOnlyDatabase(dbPath, (realDb) => {
+      const spiedDb = {
+        prepare(sql: string) {
+          const stmt = realDb.prepare(sql)
+          return {
+            *iterate(...params: Parameters<typeof stmt.iterate>) {
+              for (const row of stmt.iterate(...params)) {
+                const body = (row as { body?: unknown }).body
+                if (typeof body === 'string') {
+                  observedMaxRowSize = Math.max(observedMaxRowSize, body.length)
+                }
+                yield row
+              }
+            }
+          }
+        },
+        close() {
+          realDb.close()
+        }
+      }
+      return queryBoundedRows<{ id: number; body: string }>(
+        spiedDb,
+        'SELECT id, body FROM blobs ORDER BY id;',
+        [],
+        { maxRows: 1, maxPayloadBytes: 1024 }
+      )
+    })
+
+    assert.equal(res.ok, true)
+    assert.equal(res.value.rows.length, 1)
+    assert.equal(res.value.rows[0]?.body, 'small-row')
+    assert.equal(res.value.truncated, true)
+    assert.ok(observedMaxRowSize < 100, `oversized row #2 should never be materialized, got ${observedMaxRowSize}`)
+  })
 })

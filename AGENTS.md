@@ -105,6 +105,7 @@ orca-summary-card/
 │           └── meter-bar.ts
 └── tests/                                     # 按 core / panel / blocks 分层的单元测试与故障注入测试
     ├── core/
+    │   ├── context-bus.test.ts
     │   ├── fault-isolator.test.ts
     │   ├── scheduler.test.ts
     │   ├── orca-cli.test.ts

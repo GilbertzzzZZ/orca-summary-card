@@ -1,7 +1,8 @@
-import { execFile, type ExecFileOptionsWithStringEncoding } from 'node:child_process'
+import { spawn, type ChildProcessByStdio } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
 import { access, stat } from 'node:fs/promises'
 import path from 'node:path'
+import type { Readable } from 'node:stream'
 
 export const DEFAULT_MAX_CONCURRENCY = 3
 export const DEFAULT_COMMAND_TIMEOUT_MS = 5_000
@@ -365,6 +366,26 @@ function makeAbortError(
   )
 }
 
+function signalProcessGroupOrChild(
+  child: ChildProcessByStdio<null, Readable, Readable>,
+  signal: NodeJS.Signals,
+  useProcessGroup: boolean
+): void {
+  if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal)
+      return
+    } catch {
+      // Fall back to signaling the direct child if the group already exited.
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {
+    // Process already exited.
+  }
+}
+
 function execFileOnce(
   command: string,
   args: readonly string[],
@@ -379,25 +400,29 @@ function execFileOnce(
     let settled = false
     let timedOut = false
     let aborted = false
+    let maxBufferExceeded = false
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+    const useProcessGroup = process.platform !== 'win32'
 
-    const execOptions: ExecFileOptionsWithStringEncoding = {
-      encoding: 'utf8',
-      maxBuffer: config.maxBufferBytes,
-      windowsHide: true,
-      ...(config.cwd !== undefined ? { cwd: config.cwd } : {}),
-      ...(config.env !== undefined ? { env: config.env } : {})
-    }
+    const stdoutChunks: Buffer[] = []
+    const stderrChunks: Buffer[] = []
+    let stdoutBytes = 0
+    let stderrBytes = 0
 
-    let child: ReturnType<typeof execFile> | undefined
+    let child: ChildProcessByStdio<null, Readable, Readable> | undefined
 
-    const cleanup = (): void => {
+    const readBuffers = (): { stdout: string; stderr: string } => ({
+      stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+      stderr: Buffer.concat(stderrChunks).toString('utf8')
+    })
+
+    const cleanup = (keepForceKill: boolean): void => {
       if (timeoutTimer !== undefined) {
         clearTimeout(timeoutTimer)
         timeoutTimer = undefined
       }
-      if (forceKillTimer !== undefined) {
+      if (!keepForceKill && forceKillTimer !== undefined) {
         clearTimeout(forceKillTimer)
         forceKillTimer = undefined
       }
@@ -406,26 +431,30 @@ function execFileOnce(
       }
     }
 
-    const terminateChild = (): void => {
-      if (!child || child.exitCode !== null || child.signalCode !== null) {
+    const terminateChildTree = (): void => {
+      if (!child) {
         return
       }
-      try {
-        child.kill('SIGTERM')
-      } catch {
-        // Process already exited.
+      const target = child
+      signalProcessGroupOrChild(target, 'SIGTERM', useProcessGroup)
+      target.stdout.destroy()
+      target.stderr.destroy()
+      if (forceKillTimer === undefined) {
+        forceKillTimer = setTimeout(() => {
+          forceKillTimer = undefined
+          signalProcessGroupOrChild(target, 'SIGKILL', useProcessGroup)
+        }, FORCE_KILL_GRACE_MS)
+        forceKillTimer.unref()
+      }
+    }
+
+    const rejectTerminal = (err: CliError, keepForceKill: boolean): void => {
+      if (settled) {
         return
       }
-      forceKillTimer = setTimeout(() => {
-        if (child && child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill('SIGKILL')
-          } catch {
-            // Best-effort forced termination.
-          }
-        }
-      }, FORCE_KILL_GRACE_MS)
-      forceKillTimer.unref()
+      settled = true
+      cleanup(keepForceKill)
+      reject(err)
     }
 
     const onAbort = (): void => {
@@ -433,7 +462,11 @@ function execFileOnce(
         return
       }
       aborted = true
-      terminateChild()
+      terminateChildTree()
+      rejectTerminal(
+        makeAbortError(command, args, config.signal?.reason, Date.now() - startedAt),
+        true
+      )
     }
 
     const onTimeout = (): void => {
@@ -441,7 +474,46 @@ function execFileOnce(
         return
       }
       timedOut = true
-      terminateChild()
+      const { stdout, stderr } = readBuffers()
+      terminateChildTree()
+      rejectTerminal(
+        new CliError(
+          'timeout',
+          `Command ${command} timed out after ${config.timeoutMs}ms`,
+          {
+            command,
+            args,
+            signal: 'SIGTERM',
+            stdout,
+            stderr,
+            durationMs: Date.now() - startedAt
+          }
+        ),
+        true
+      )
+    }
+
+    const onMaxBuffer = (): void => {
+      if (settled || maxBufferExceeded) {
+        return
+      }
+      maxBufferExceeded = true
+      const { stdout, stderr } = readBuffers()
+      terminateChildTree()
+      rejectTerminal(
+        new CliError(
+          'exec_failed',
+          `Command ${command} exceeded maxBuffer limit (${config.maxBufferBytes} bytes)`,
+          {
+            command,
+            args,
+            stdout,
+            stderr,
+            durationMs: Date.now() - startedAt
+          }
+        ),
+        true
+      )
     }
 
     if (config.signal) {
@@ -453,115 +525,15 @@ function execFileOnce(
     }
 
     try {
-      child = execFile(command, [...args], execOptions, (err, stdout, stderr) => {
-        if (settled) {
-          return
-        }
-        settled = true
-        cleanup()
-
-        const durationMs = Date.now() - startedAt
-        const out = typeof stdout === 'string' ? stdout : String(stdout ?? '')
-        const errOut = typeof stderr === 'string' ? stderr : String(stderr ?? '')
-
-        if (!err) {
-          resolve({
-            stdout: out,
-            stderr: errOut,
-            exitCode: 0,
-            durationMs,
-            commandUsed: command
-          })
-          return
-        }
-
-        const nodeErr = err as NodeJS.ErrnoException & {
-          code?: string | number | null
-          signal?: NodeJS.Signals | null
-        }
-
-        if (aborted) {
-          reject(makeAbortError(command, args, config.signal?.reason, durationMs))
-          return
-        }
-
-        if (timedOut) {
-          reject(
-            new CliError(
-              'timeout',
-              `Command ${command} timed out after ${config.timeoutMs}ms`,
-              {
-                command,
-                args,
-                signal: nodeErr.signal ?? null,
-                stdout: out,
-                stderr: errOut,
-                durationMs,
-                cause: err
-              }
-            )
-          )
-          return
-        }
-
-        if (nodeErr.code === 'ENOENT') {
-          reject(
-            new CliError('enoent', `Command not found: ${command}`, {
-              command,
-              args,
-              stdout: out,
-              stderr: errOut,
-              durationMs,
-              cause: err
-            })
-          )
-          return
-        }
-
-        if (nodeErr.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-          reject(
-            new CliError(
-              'exec_failed',
-              `Command ${command} exceeded maxBuffer limit (${config.maxBufferBytes} bytes)`,
-              {
-                command,
-                args,
-                signal: nodeErr.signal ?? null,
-                stdout: out,
-                stderr: errOut,
-                durationMs,
-                cause: err
-              }
-            )
-          )
-          return
-        }
-
-        const exitCode = typeof nodeErr.code === 'number' ? nodeErr.code : null
-        reject(
-          new CliError(
-            'exec_failed',
-            err.message || `Command ${command} failed`,
-            {
-              command,
-              args,
-              exitCode,
-              signal: nodeErr.signal ?? null,
-              stdout: out,
-              stderr: errOut,
-              durationMs,
-              cause: err
-            }
-          )
-        )
+      child = spawn(command, [...args], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        detached: useProcessGroup,
+        ...(config.cwd !== undefined ? { cwd: config.cwd } : {}),
+        ...(config.env !== undefined ? { env: config.env } : {})
       })
     } catch (syncErr) {
-      if (settled) {
-        return
-      }
-      settled = true
-      cleanup()
-      reject(
+      rejectTerminal(
         new CliError(
           'exec_failed',
           syncErr instanceof Error ? syncErr.message : String(syncErr),
@@ -571,8 +543,150 @@ function execFileOnce(
             durationMs: Date.now() - startedAt,
             cause: syncErr
           }
-        )
+        ),
+        false
       )
+      return
     }
+
+    child.stdout.on('data', (chunk: Buffer | string) => {
+      if (settled) {
+        return
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
+      stdoutBytes += buf.byteLength
+      if (stdoutBytes > config.maxBufferBytes) {
+        onMaxBuffer()
+        return
+      }
+      stdoutChunks.push(buf)
+    })
+
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      if (settled) {
+        return
+      }
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
+      stderrBytes += buf.byteLength
+      if (stderrBytes > config.maxBufferBytes) {
+        onMaxBuffer()
+        return
+      }
+      stderrChunks.push(buf)
+    })
+
+    child.on('error', (err) => {
+      if (settled) {
+        return
+      }
+      const durationMs = Date.now() - startedAt
+      const { stdout, stderr } = readBuffers()
+      const nodeErr = err as NodeJS.ErrnoException
+      if (nodeErr.code === 'ENOENT') {
+        rejectTerminal(
+          new CliError('enoent', `Command not found: ${command}`, {
+            command,
+            args,
+            stdout,
+            stderr,
+            durationMs,
+            cause: err
+          }),
+          false
+        )
+        return
+      }
+      rejectTerminal(
+        new CliError('exec_failed', err.message || `Command ${command} failed`, {
+          command,
+          args,
+          stdout,
+          stderr,
+          durationMs,
+          cause: err
+        }),
+        false
+      )
+    })
+
+    child.on('close', (code, signal) => {
+      if (settled) {
+        return
+      }
+      const durationMs = Date.now() - startedAt
+      const { stdout, stderr } = readBuffers()
+
+      // Check abort / timeout / maxBuffer BEFORE exit code 0 so a SIGTERM-catching process can never report success.
+      if (aborted) {
+        rejectTerminal(makeAbortError(command, args, config.signal?.reason, durationMs), true)
+        return
+      }
+      if (timedOut) {
+        rejectTerminal(
+          new CliError('timeout', `Command ${command} timed out after ${config.timeoutMs}ms`, {
+            command,
+            args,
+            exitCode: code,
+            signal,
+            stdout,
+            stderr,
+            durationMs
+          }),
+          true
+        )
+        return
+      }
+      if (maxBufferExceeded) {
+        rejectTerminal(
+          new CliError(
+            'exec_failed',
+            `Command ${command} exceeded maxBuffer limit (${config.maxBufferBytes} bytes)`,
+            {
+              command,
+              args,
+              exitCode: code,
+              signal,
+              stdout,
+              stderr,
+              durationMs
+            }
+          ),
+          true
+        )
+        return
+      }
+
+      if (code === 0 && signal === null) {
+        settled = true
+        cleanup(false)
+        resolve({
+          stdout,
+          stderr,
+          exitCode: 0,
+          durationMs,
+          commandUsed: command
+        })
+        return
+      }
+
+      rejectTerminal(
+        new CliError(
+          'exec_failed',
+          signal
+            ? `Command ${command} terminated by signal ${signal}`
+            : `Command ${command} exited with code ${code ?? 'unknown'}`,
+          {
+            command,
+            args,
+            exitCode: code,
+            signal,
+            stdout,
+            stderr,
+            durationMs
+          }
+        ),
+        false
+      )
+    })
   })
 }

@@ -7,8 +7,9 @@
   --sc-muted-fg: var(--orca-muted-foreground, #9aa1ad);
   --sc-card-bg: var(--orca-card, rgba(255, 255, 255, 0.03));
   --sc-border: var(--orca-border, rgba(255, 255, 255, 0.1));
-  --sc-accent: var(--orca-accent, #5ea1ff);
-  --sc-surface-hover: rgba(255, 255, 255, 0.07);
+  --sc-accent: var(--orca-ring, #5ea1ff);
+  --sc-focus-ring: var(--orca-ring, #5ea1ff);
+  --sc-surface-hover: var(--orca-accent, rgba(255, 255, 255, 0.07));
   --sc-track-bg: rgba(255, 255, 255, 0.12);
   --sc-warning: #e0a63b;
   --sc-warning-bg: rgba(224, 166, 59, 0.14);
@@ -28,8 +29,9 @@ html.light {
   --sc-muted-fg: var(--orca-muted-foreground, #5f6672);
   --sc-card-bg: var(--orca-card, rgba(0, 0, 0, 0.02));
   --sc-border: var(--orca-border, rgba(0, 0, 0, 0.12));
-  --sc-accent: var(--orca-accent, #1f6feb);
-  --sc-surface-hover: rgba(0, 0, 0, 0.06);
+  --sc-accent: var(--orca-ring, #1f6feb);
+  --sc-focus-ring: var(--orca-ring, #1f6feb);
+  --sc-surface-hover: var(--orca-accent, rgba(0, 0, 0, 0.06));
   --sc-track-bg: rgba(0, 0, 0, 0.1);
   --sc-warning: #9a6700;
   --sc-warning-bg: rgba(154, 103, 0, 0.1);
@@ -166,7 +168,7 @@ body {
 }
 
 .sc-retry-btn:focus-visible {
-  outline: 2px solid var(--sc-accent);
+  outline: 2px solid var(--sc-focus-ring);
   outline-offset: 1px;
 }
 

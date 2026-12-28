@@ -28,6 +28,14 @@ export interface ContextBusHostAdapter {
   onWorkspaceRemoved?(listener: (payload: { workspaceId?: string; workspaceListId?: string }) => void): Unsubscribe
 }
 
+function safeDecodeComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
 export function isRemoteHostId(hostId: string | null): boolean {
   if (!hostId || hostId === 'local') {
     return false
@@ -35,19 +43,24 @@ export function isRemoteHostId(hostId: string | null): boolean {
   return hostId.startsWith('runtime:') || hostId.startsWith('ssh:')
 }
 
-export function resolveHostLabel(hostId: string | null): string {
+/**
+ * Resolves a human-readable host label.
+ * Per Orca workspace.list contract, `hostId: null` on a known indexed workspace entry
+ * denotes a local machine workspace; only an unindexed workspace has unknown host identity.
+ */
+export function resolveHostLabel(hostId: string | null, indexedEntry: boolean = true): string {
   if (hostId === 'local') {
     return 'local'
   }
   if (!hostId) {
-    return 'unknown'
+    return indexedEntry ? 'local' : 'unknown'
   }
   if (hostId.startsWith('runtime:')) {
-    const label = hostId.slice('runtime:'.length).trim()
+    const label = safeDecodeComponent(hostId.slice('runtime:'.length).trim())
     return label ? `remote (${label})` : 'remote'
   }
   if (hostId.startsWith('ssh:')) {
-    const label = hostId.slice('ssh:'.length).trim()
+    const label = safeDecodeComponent(hostId.slice('ssh:'.length).trim())
     return label || 'remote'
   }
   return hostId
@@ -56,9 +69,10 @@ export function resolveHostLabel(hostId: string | null): string {
 export function extractLocalWorkspacePath(
   workspaceId: string | null,
   explicitPath: string | null,
-  hostId: string | null
+  hostId: string | null,
+  hostConfirmedLocal: boolean = true
 ): string | null {
-  if (isRemoteHostId(hostId)) {
+  if (!hostConfirmedLocal || isRemoteHostId(hostId)) {
     return null
   }
   const candidate =
@@ -74,15 +88,24 @@ export function extractLocalWorkspacePath(
   return isRooted ? candidate : null
 }
 
-function makeInitialScope(): ActiveScope {
+function createRuntimeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  return `rt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+}
+
+function makeInitialScope(runtimeId: string): ActiveScope {
   return {
+    runtimeId,
     workspaceId: null,
     workspaceName: null,
     workspacePath: null,
     branch: null,
     hostId: null,
-    hostLabel: 'unknown',
+    hostLabel: 'local',
     isRemote: false,
+    hostConfirmedLocal: true,
     sessionId: null,
     sessionTitle: null,
     agent: null,
@@ -96,13 +119,20 @@ function makeInitialScope(): ActiveScope {
  * Owned by core so no block depends on another block's collector health.
  */
 export class ContextBus implements SharedReadBus {
-  private scope: ActiveScope = makeInitialScope()
+  readonly runtimeId: string
+  private scope: ActiveScope
   private quotaSummary: QuotaSummarySnapshot | null = null
   private workspaceIndex = new Map<string, WorkspaceListEntryInput>()
   private readonly scopeListeners = new Set<(scope: ActiveScope) => void>()
   private readonly quotaListeners = new Set<(summary: QuotaSummarySnapshot | null) => void>()
   private readonly disposables: Unsubscribe[] = []
   private syncToken = 0
+  private disposed = false
+
+  constructor(runtimeId?: string) {
+    this.runtimeId = runtimeId ?? createRuntimeId()
+    this.scope = makeInitialScope(this.runtimeId)
+  }
 
   getScope(): ActiveScope {
     return this.scope
@@ -120,6 +150,9 @@ export class ContextBus implements SharedReadBus {
   }
 
   setQuotaSummary(summary: QuotaSummarySnapshot | null): void {
+    if (this.disposed) {
+      return
+    }
     this.quotaSummary = summary
     for (const listener of this.quotaListeners) {
       try {
@@ -138,22 +171,33 @@ export class ContextBus implements SharedReadBus {
   }
 
   async start(host: ContextBusHostAdapter): Promise<void> {
-    this.dispose()
-    await this.refreshWorkspaceIndex(host)
+    this.cleanupSubscriptions()
+    this.disposed = false
+    const startToken = ++this.syncToken
+    await this.refreshWorkspaceIndex(host, startToken)
+    if (this.disposed || startToken !== this.syncToken) {
+      return
+    }
     try {
       const initial = await host.readContext()
+      if (this.disposed || startToken !== this.syncToken) {
+        return
+      }
       this.applyWorkspaceContext(initial)
     } catch {
       // Soft fallback to initial empty scope; events will update later.
     }
 
     const unsubChanged = host.onWorkspaceChanged((ctx) => {
+      if (this.disposed) {
+        return
+      }
       const token = ++this.syncToken
       this.applyWorkspaceContext(ctx)
       const wsId = ctx?.workspaceId ?? null
       if (wsId && !this.workspaceIndex.has(wsId)) {
-        void this.refreshWorkspaceIndex(host).then(() => {
-          if (token === this.syncToken) {
+        void this.refreshWorkspaceIndex(host, token).then((updated) => {
+          if (updated && !this.disposed && token === this.syncToken) {
             this.applyWorkspaceContext(ctx)
           }
         })
@@ -163,6 +207,11 @@ export class ContextBus implements SharedReadBus {
 
     if (host.onWorkspaceRemoved) {
       const unsubRemoved = host.onWorkspaceRemoved((payload) => {
+        if (this.disposed) {
+          return
+        }
+        // Invalidate any in-flight workspaceIndex refresh so it cannot resurrect a removed workspace.
+        this.syncToken += 1
         const removedIds = [payload.workspaceId, payload.workspaceListId].filter(
           (id): id is string => typeof id === 'string' && id.length > 0
         )
@@ -178,22 +227,37 @@ export class ContextBus implements SharedReadBus {
   }
 
   applyWorkspaceContext(ctx: WorkspaceContextInput | null): boolean {
+    if (this.disposed) {
+      return false
+    }
     const workspaceId = ctx?.workspaceId ?? null
     const entry = workspaceId ? this.workspaceIndex.get(workspaceId) ?? null : null
-    const hostId = entry ? entry.hostId : null
-    const isRemote = isRemoteHostId(hostId)
-    const hostLabel = entry ? resolveHostLabel(hostId) : workspaceId ? 'unknown' : 'local'
+    const hasWorkspace = workspaceId !== null
+    const indexed = entry !== null
+    const hostId = indexed ? (entry.hostId ?? 'local') : null
+    const isRemote = hasWorkspace ? (!indexed || isRemoteHostId(hostId)) : false
+    // Fail-closed: an unindexed workspace's host is unknown, never assume local filesystem access.
+    const hostConfirmedLocal = !hasWorkspace || (indexed && !isRemote)
+    const hostLabel = !hasWorkspace ? 'local' : resolveHostLabel(hostId, indexed)
     const workspaceName = ctx?.displayName ?? entry?.name ?? null
     const branch = ctx?.branch ?? entry?.branch ?? null
-    const workspacePath = extractLocalWorkspacePath(workspaceId, entry?.path ?? null, hostId)
+    const workspacePath = extractLocalWorkspacePath(
+      workspaceId,
+      entry?.path ?? null,
+      hostId,
+      hostConfirmedLocal
+    )
 
     const workspaceChanged =
-      workspaceId !== this.scope.workspaceId || hostId !== this.scope.hostId
+      workspaceId !== this.scope.workspaceId ||
+      hostId !== this.scope.hostId ||
+      hostConfirmedLocal !== this.scope.hostConfirmedLocal
     const nextSessionId = workspaceChanged ? null : this.scope.sessionId
     const nextSessionTitle = workspaceChanged ? null : this.scope.sessionTitle
     const nextAgent = workspaceChanged ? null : this.scope.agent
 
     return this.commitScope({
+      runtimeId: this.runtimeId,
       workspaceId,
       workspaceName,
       workspacePath,
@@ -201,20 +265,31 @@ export class ContextBus implements SharedReadBus {
       hostId,
       hostLabel,
       isRemote,
+      hostConfirmedLocal,
       sessionId: nextSessionId,
       sessionTitle: nextSessionTitle,
       agent: nextAgent
     })
   }
 
-  updateThreadIdentity(expectedWorkspaceId: string | null, patch: ThreadIdentityPatch): boolean {
-    if (this.scope.workspaceId !== expectedWorkspaceId) {
+  updateThreadIdentity(
+    expectedWorkspaceId: string | null,
+    expectedGeneration: number,
+    patch: ThreadIdentityPatch
+  ): boolean {
+    if (this.disposed) {
       return false
     }
-    if (this.scope.isRemote) {
+    if (
+      this.scope.workspaceId !== expectedWorkspaceId ||
+      this.scope.generation !== expectedGeneration ||
+      !this.scope.hostConfirmedLocal ||
+      this.scope.isRemote
+    ) {
       return false
     }
     return this.commitScope({
+      runtimeId: this.runtimeId,
       workspaceId: this.scope.workspaceId,
       workspaceName: this.scope.workspaceName,
       workspacePath: this.scope.workspacePath,
@@ -222,6 +297,7 @@ export class ContextBus implements SharedReadBus {
       hostId: this.scope.hostId,
       hostLabel: this.scope.hostLabel,
       isRemote: this.scope.isRemote,
+      hostConfirmedLocal: this.scope.hostConfirmedLocal,
       sessionId: patch.sessionId,
       sessionTitle: patch.sessionTitle,
       agent: patch.agent
@@ -229,6 +305,12 @@ export class ContextBus implements SharedReadBus {
   }
 
   dispose(): void {
+    this.disposed = true
+    this.syncToken += 1
+    this.cleanupSubscriptions()
+  }
+
+  private cleanupSubscriptions(): void {
     while (this.disposables.length > 0) {
       const fn = this.disposables.pop()
       try {
@@ -239,22 +321,29 @@ export class ContextBus implements SharedReadBus {
     }
   }
 
-  private async refreshWorkspaceIndex(host: ContextBusHostAdapter): Promise<void> {
+  private async refreshWorkspaceIndex(
+    host: ContextBusHostAdapter,
+    expectedToken: number
+  ): Promise<boolean> {
     try {
       const list = await host.listWorkspaces()
+      if (this.disposed || expectedToken !== this.syncToken) {
+        return false
+      }
       const next = new Map<string, WorkspaceListEntryInput>()
       for (const item of list) {
         next.set(item.id, item)
       }
       this.workspaceIndex = next
+      return true
     } catch {
-      // Keep previous index on transient errors.
+      return false
     }
   }
 
   private commitScope(nextFields: Omit<ActiveScope, 'scopeKey' | 'generation'>): boolean {
     const scopeKey = buildScopeKey({
-      hostId: nextFields.hostId,
+      hostId: nextFields.hostId ?? (nextFields.hostConfirmedLocal ? 'local' : 'unindexed'),
       workspaceId: nextFields.workspaceId,
       sessionId: nextFields.sessionId
     })
@@ -267,6 +356,7 @@ export class ContextBus implements SharedReadBus {
       prev.hostId === nextFields.hostId &&
       prev.hostLabel === nextFields.hostLabel &&
       prev.isRemote === nextFields.isRemote &&
+      prev.hostConfirmedLocal === nextFields.hostConfirmedLocal &&
       prev.sessionId === nextFields.sessionId &&
       prev.sessionTitle === nextFields.sessionTitle &&
       prev.agent === nextFields.agent &&

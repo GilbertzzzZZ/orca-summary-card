@@ -7,6 +7,7 @@ import {
   IPC_METHODS,
   parseBlockRefreshRequest,
   parsePresenceRequest,
+  sanitizeSnapshotMapForIpc,
   type BlockRefreshResponse,
   type BlockUpdatedEvent,
   type ScopeChangedEvent,
@@ -107,7 +108,7 @@ export async function createWorkerRuntime(
       return
     }
     try {
-      const payload: BlockUpdatedEvent = { snapshot }
+      const payload: BlockUpdatedEvent = { runtimeId: bus.runtimeId, snapshot }
       orca.panels.post(IPC_EVENTS.BLOCK_UPDATED, payload as unknown as JsonValue)
     } catch {
       // Never let a transient panel post failure crash the worker.
@@ -122,7 +123,7 @@ export async function createWorkerRuntime(
       return
     }
     try {
-      const payload: ScopeChangedEvent = { scope }
+      const payload: ScopeChangedEvent = { runtimeId: bus.runtimeId, scope }
       orca.panels.post(IPC_EVENTS.SCOPE_CHANGED, payload as unknown as JsonValue)
     } catch {
       // Best-effort scope notification.
@@ -157,8 +158,9 @@ export async function createWorkerRuntime(
   disposables.push(
     orca.panels.handle(IPC_METHODS.SNAPSHOT_GET_ALL, () => {
       const response: SnapshotGetAllResponse = {
+        runtimeId: bus.runtimeId,
         scope: bus.getScope(),
-        snapshots: isolator.getAllSnapshots()
+        snapshots: sanitizeSnapshotMapForIpc(isolator.getAllSnapshots())
       }
       return response as unknown as JsonValue
     })

@@ -350,4 +350,63 @@ describe('BlockScheduler', () => {
     await p
     scheduler.dispose()
   })
+
+  it('does not evict a newer same-generation lease on abort, clamps pollMs below TTL, and skips fresh keepAlive on wake', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator, {
+      presenceTtlMs: 1_000,
+      defaultPollMs: 5_000
+    })
+
+    let quotaPolls = 0
+    scheduler.register({
+      id: 'quota',
+      pollIntervalMs: 60_000,
+      keepAliveWhenPanelClosed: true,
+      refreshOnScopeChange: false,
+      async collect() {
+        quotaPolls += 1
+        return { status: 'ready', data: { quotaPolls } }
+      }
+    })
+    scheduler.start()
+    await flushMicrotasks()
+    assert.equal(quotaPolls, 1)
+
+    // Opening panel while keepAlive snapshot is fresh (< 60s) must NOT immediately double-collect quota.
+    const ac1 = new AbortController()
+    const p1 = scheduler.handlePresence(
+      { clientId: 'panel-dup', leaseGeneration: 1, pollMs: 10_000 },
+      'panel-dup',
+      ac1.signal
+    )
+    await flushMicrotasks()
+    assert.equal(quotaPolls, 1)
+
+    // Second request arrives with the SAME leaseGeneration 1 and supersedes the first.
+    const ac2 = new AbortController()
+    const p2 = scheduler.handlePresence(
+      { clientId: 'panel-dup', leaseGeneration: 1, pollMs: 10_000 },
+      'panel-dup',
+      ac2.signal
+    )
+    const firstRes = await p1
+    assert.equal(firstRes.runtimeId, bus.runtimeId)
+
+    // Aborting the superseded same-generation request must NOT evict the active lease.
+    ac1.abort()
+    assert.equal(scheduler.isPanelActive(), true)
+    assert.equal(scheduler.getActivePanelCount(), 1)
+
+    // Requested pollMs=10_000 must be clamped to <= 800ms (80% of 1_000ms TTL).
+    t.mock.timers.tick(800)
+    const secondRes = await p2
+    assert.equal(secondRes.ok, true)
+    assert.equal(secondRes.runtimeId, bus.runtimeId)
+    assert.equal(scheduler.isPanelActive(), true)
+
+    scheduler.dispose()
+  })
 })

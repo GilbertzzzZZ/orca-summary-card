@@ -283,3 +283,35 @@ test('runCommand handles timeout, external abort, maxBuffer overflow, and non-ze
       err.stderr === 'boom'
   )
 })
+
+test('runCommand rejects with timeout even when child catches SIGTERM and exits 0, and frees pool when grandchild holds stdout', async () => {
+  // Child traps SIGTERM and explicitly exits 0: must STILL report timeout, never success.
+  await assert.rejects(
+    () =>
+      runCommand(
+        process.execPath,
+        ['-e', 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);'],
+        { timeoutMs: 80 }
+      ),
+    (err: unknown) => err instanceof CliError && err.code === 'timeout'
+  )
+
+  // Child spawns a grandchild inheriting stdout; timeout must kill the process group and release pool slot promptly.
+  const runner = createCliRunner({ maxConcurrency: 1 })
+  const started = Date.now()
+  await assert.rejects(
+    () =>
+      runner.runCommand(
+        '/bin/sh',
+        ['-c', 'sleep 30 & wait'],
+        { timeoutMs: 100 }
+      ),
+    (err: unknown) => err instanceof CliError && err.code === 'timeout'
+  )
+  assert.ok(Date.now() - started < 2_000, 'timeout must settle promptly despite grandchild')
+  assert.equal(runner.pool.activeCount, 0)
+
+  // Verify pool slot is immediately usable for the next command.
+  const followUp = await runner.runCommand(process.execPath, ['-e', 'process.stdout.write("ok")'])
+  assert.equal(followUp.stdout, 'ok')
+})

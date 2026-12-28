@@ -98,6 +98,7 @@ orca-summary-card/
 │
 ├── tests/                                     # 按 core / panel / blocks 分层的单元测试与故障注入测试
 │   ├── core/
+│   │   ├── context-bus.test.ts                # 未索引 fail-closed、删除竞态、代次守卫与宿主标签解码 [PR 1]
 │   │   ├── fault-isolator.test.ts             # 抛错/超时/熔断/体积上限/跨代次丢弃测试 [PR 1]
 │   │   ├── scheduler.test.ts                  # ui.presence 续租休眠、>120s 持续可见与闲置退避测试 [PR 1]
 │   │   ├── orca-cli.test.ts                   # 并发池、PATH 回退、禁 Git 写锁参数测试 [PR 1]
