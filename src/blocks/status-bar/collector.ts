@@ -245,6 +245,9 @@ export function createStatusBarController(
     if (failedWorkspaces.size > 0 || baselineFailed) {
       reasons.push('status read incomplete')
     }
+    if (!baselineInitialized) {
+      reasons.push('baseline sync pending')
+    }
     return reasons
   }
 
@@ -313,24 +316,30 @@ export function createStatusBarController(
   }
 
   const drainPublishQueue = async (): Promise<void> => {
-    while (!disposed && !hostUpdateDisabled && pendingPayload !== null) {
-      const next = pendingPayload
-      pendingPayload = null
-      if (payloadsEqual(lastPayload, next)) {
-        continue
-      }
-      inFlightPayload = next
-      try {
-        await host.updateStatusBar(next)
-        if (!disposed) {
-          lastPayload = next
-        }
-      } catch {
-        hostUpdateDisabled = true
+    try {
+      while (!disposed && !hostUpdateDisabled && pendingPayload !== null) {
+        const next = pendingPayload
         pendingPayload = null
-      } finally {
-        inFlightPayload = null
+        if (payloadsEqual(lastPayload, next)) {
+          continue
+        }
+        inFlightPayload = next
+        try {
+          await host.updateStatusBar(next)
+          if (!disposed) {
+            lastPayload = next
+          }
+        } catch {
+          hostUpdateDisabled = true
+          pendingPayload = null
+        } finally {
+          inFlightPayload = null
+        }
       }
+    } finally {
+      // Clear synchronously inside finally before returning so no concurrent publish()
+      // can ever await an already-exiting drain promise and drop pendingPayload.
+      publishDrainPromise = null
     }
   }
 
@@ -354,12 +363,7 @@ export function createStatusBarController(
     }
     pendingPayload = payload
     if (!publishDrainPromise) {
-      const drain = drainPublishQueue().finally(() => {
-        if (publishDrainPromise === drain) {
-          publishDrainPromise = null
-        }
-      })
-      publishDrainPromise = drain
+      publishDrainPromise = drainPublishQueue()
     }
     await publishDrainPromise
   }

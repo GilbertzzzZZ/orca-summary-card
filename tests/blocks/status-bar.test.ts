@@ -638,6 +638,67 @@ describe('Status Bar block', () => {
     assert.equal(afterManual.data?.waitingCountUncertain, false)
     assert.equal(controller.getLastPayload()?.text, 'Waiting 0')
 
+    // Pre-baseline quota update must show Waiting 0+ until baseline completes.
+    const { bus: busPre } = createFakeBus()
+    const hostPre = createFakeHost({ workspaces: { truncated: false, workspaces: [] } })
+    const preCtrl = createStatusBarController({ bus: busPre, host: hostPre.host, debounceMs: 10 })
+    preCtrl.attachListeners()
+    busPre.setQuotaSummary({
+      available: true,
+      provider: 'claude',
+      windowLabel: '5h',
+      remainingPercent: 80,
+      resetsAt: null,
+      stale: false,
+      updatedAt: 1_000
+    })
+    await wait(10)
+    assert.equal(preCtrl.getLastPayload()?.text, 'Quota 80% · Waiting 0+')
+
+    // Same-tick publish right after updateStatusBar resolves must not be dropped in drain cleanup.
+    let resolveInFlight!: () => void
+    let ticks = 0
+    const hostRace = createFakeHost({
+      workspaces: { truncated: false, workspaces: [] },
+      onUpdate() {
+        ticks += 1
+        if (ticks === 2) {
+          return new Promise<void>((r) => {
+            resolveInFlight = r
+          })
+        }
+        return undefined
+      }
+    })
+    const { bus: busRace } = createFakeBus()
+    const raceCtrl = createStatusBarController({ bus: busRace, host: hostRace.host, debounceMs: 10 })
+    await raceCtrl.start()
+    busRace.setQuotaSummary({
+      available: true,
+      provider: 'claude',
+      windowLabel: '5h',
+      remainingPercent: 70,
+      resetsAt: null,
+      stale: false,
+      updatedAt: 1_000
+    })
+    await wait(5)
+    resolveInFlight()
+    await Promise.resolve()
+    busRace.setQuotaSummary({
+      available: true,
+      provider: 'claude',
+      windowLabel: '5h',
+      remainingPercent: 60,
+      resetsAt: null,
+      stale: false,
+      updatedAt: 2_000
+    })
+    await wait(15)
+    assert.equal(raceCtrl.getLastPayload()?.text, 'Quota 60% · Waiting 0')
+
+    preCtrl.dispose()
+    raceCtrl.dispose()
     controller.dispose()
   })
 })

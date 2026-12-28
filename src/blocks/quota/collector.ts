@@ -53,6 +53,7 @@ export interface QuotaCollectorOptions {
 interface QuotaCacheEntry {
   readonly parsed: ParsedQuotaCache
   readonly fetchedAt: number
+  readonly refreshDueAt: number
 }
 
 interface FetchOutcome {
@@ -198,6 +199,7 @@ export function createQuotaCollector(
     }
 
     const run = async (): Promise<FetchOutcome> => {
+      const fetchStartedAt = now()
       try {
         const raw = await fetchAccountList(fetchController.signal)
         if (disposed || collectorAbort.signal.aborted) {
@@ -205,7 +207,11 @@ export function createQuotaCollector(
         }
         const fetchedAt = now()
         const parsed = parseAccountListRateLimits(raw, fetchedAt)
-        cache = { parsed, fetchedAt }
+        cache = {
+          parsed,
+          fetchedAt,
+          refreshDueAt: fetchStartedAt + cacheTtlMs
+        }
         lastError = null
         consecutiveFetchErrors = 0
         nextRetryAllowedAt = 0
@@ -357,7 +363,7 @@ export function createQuotaCollector(
 
     async collect(ctx: BlockCollectContext): Promise<BlockCollectResult<QuotaBlockData>> {
       const currentTime = now()
-      const cacheExpired = cache === null || currentTime - cache.fetchedAt >= cacheTtlMs
+      const cacheExpired = cache === null || currentTime >= cache.refreshDueAt
       const canRetryNow = ctx.manual || currentTime >= nextRetryAllowedAt
 
       // Never expose local active account quota for a remote workspace; return in 0 ms.
@@ -381,6 +387,12 @@ export function createQuotaCollector(
       if (cache === null || ctx.manual) {
         if (ctx.manual) {
           nextRetryAllowedAt = 0
+        } else if (!canRetryNow) {
+          return {
+            status: 'error',
+            data: null,
+            errorMessage: lastError ?? 'Failed to load quota'
+          }
         }
         const outcome = await startFetch(ctx.bus)
         if (!cache) {

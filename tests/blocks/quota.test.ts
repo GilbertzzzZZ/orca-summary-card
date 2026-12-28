@@ -718,6 +718,33 @@ describe('Block 5: Quota collector', () => {
     )
     assert.deepEqual(Object.keys(withMeta.providers), ['claude'])
 
+    // Cold-start failure must respect errorBackoffMs across rapid non-manual scope switches.
+    let coldFails = 0
+    const coldFailCollector = createQuotaCollector({
+      now: () => clock,
+      errorBackoffMs: 15_000,
+      fetchAccountList: async () => {
+        coldFails += 1
+        throw new Error('cold CLI error')
+      }
+    })
+    const cf1 = await coldFailCollector.collect({
+      scope: makeScope({ agent: 'claude', generation: 1 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    const cf2 = await coldFailCollector.collect({
+      scope: makeScope({ agent: 'codex', generation: 2 }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(cf1.status, 'error')
+    assert.equal(cf2.status, 'error')
+    assert.equal(coldFails, 1)
+
+    coldFailCollector.dispose?.()
     healthyRefreshCollector.dispose?.()
     badEnvelopeCollector.dispose?.()
     collector.dispose?.()

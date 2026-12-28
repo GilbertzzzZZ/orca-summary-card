@@ -139,28 +139,68 @@ export async function createWorkerRuntime(
 
   let disposed = false
   let sideChatsRefreshTimer: ReturnType<typeof setTimeout> | null = null
-  let sideChatsInFlight = false
-  let sideChatsNeedsTrailingRefresh = false
+  let sideChatsEventSeq = 0
+  let sideChatsTrailingRunning = false
+  let quotaCacheSeq = 0
+  let quotaTrailingRunning = false
   let statusBarController: StatusBarController | null = null
 
   const triggerSideChatsRefresh = (): void => {
     if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('tasks-and-threads')) {
       return
     }
-    if (sideChatsInFlight) {
-      sideChatsNeedsTrailingRefresh = true
+    const targetSeq = ++sideChatsEventSeq
+    if (sideChatsTrailingRunning) {
       return
     }
-    sideChatsInFlight = true
-    void isolator.collect('tasks-and-threads').finally(() => {
-      sideChatsInFlight = false
-      if (sideChatsNeedsTrailingRefresh && !disposed && scheduler.isPanelActive()) {
-        sideChatsNeedsTrailingRefresh = false
-        triggerSideChatsRefresh()
-      } else {
-        sideChatsNeedsTrailingRefresh = false
+    sideChatsTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let lastRunSeq = 0
+        while (!disposed && scheduler.isPanelActive() && lastRunSeq < sideChatsEventSeq) {
+          // Await any already-in-flight run (e.g. from panel wake), then run one fresh collect
+          // if a new event arrived before or during that run.
+          const beforeSeq = sideChatsEventSeq
+          await isolator.collect('tasks-and-threads')
+          if (lastRunSeq === 0 && targetSeq <= beforeSeq) {
+            await isolator.collect('tasks-and-threads')
+          }
+          lastRunSeq = beforeSeq
+        }
+      } finally {
+        sideChatsTrailingRunning = false
       }
-    })
+    }
+    void runLoop()
+  }
+
+  const triggerQuotaCacheCommit = (): void => {
+    if (disposed || !isolator.getCollector('quota')) {
+      return
+    }
+    quotaCacheSeq += 1
+    if (quotaTrailingRunning) {
+      return
+    }
+    quotaTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let committedSeq = 0
+        while (!disposed && committedSeq < quotaCacheSeq) {
+          const target = quotaCacheSeq
+          // First call may join an already-in-flight collect that started before cache updated;
+          // the follow-up collect guarantees FaultIsolator commits the post-cache snapshot.
+          await isolator.collect('quota')
+          if (!disposed) {
+            await isolator.collect('quota')
+          }
+          committedSeq = target
+        }
+      } finally {
+        quotaTrailingRunning = false
+      }
+    }
+    void runLoop()
   }
 
   const useDefaultCollectors = options.collectors === undefined
@@ -183,10 +223,7 @@ export async function createWorkerRuntime(
               }))
             },
             onCacheUpdated: () => {
-              // Refresh isolator snapshot even when panel is closed so reopening immediately serves fresh quota.
-              if (!disposed) {
-                void isolator.collect('quota')
-              }
+              triggerQuotaCacheCommit()
             }
           }),
           statusBarController.collector

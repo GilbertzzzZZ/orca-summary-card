@@ -345,6 +345,8 @@ function querySplitPartAlias(db: SqliteDatabaseLike, identityToken: string): str
 
 function querySplitPartPathCandidates(db: SqliteDatabaseLike, workspacePath: string): string[] {
   const normalizedNeedle = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '')
+  const jsonEscapedRaw = JSON.stringify(workspacePath).slice(1, -1)
+  const jsonEscapedNorm = JSON.stringify(normalizedNeedle).slice(1, -1)
   const result = queryBoundedRows(
     db,
     `SELECT DISTINCT part_key
@@ -356,7 +358,7 @@ function querySplitPartPathCandidates(db: SqliteDatabaseLike, workspacePath: str
          OR part_key LIKE '["activeTabIdByWorktree",%'
        )
        AND (instr(part_key, ?) > 0 OR instr(part_key, ?) > 0)`,
-    [DOMAIN_WORKSPACE_SESSION, workspacePath, normalizedNeedle],
+    [DOMAIN_WORKSPACE_SESSION, jsonEscapedRaw, jsonEscapedNorm],
     { maxRows: MAX_PATH_SCAN_ROWS, maxPayloadBytes: MAX_PATH_SCAN_BYTES }
   )
   const seen = new Set<string>()
