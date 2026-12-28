@@ -497,3 +497,129 @@ body {
 .sc-quota-reset-credits {
   font-size: 10px;
 }
+
+/* Block 2: Workspace Repos */
+.sc-wr-root,
+.sc-wr-body,
+.sc-wr-additional-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sc-wr-header {
+  font-size: 10px;
+  color: var(--sc-muted-fg);
+  letter-spacing: 0.04em;
+}
+
+.sc-wr-repo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sc-wr-additional-list {
+  padding-left: 8px;
+  border-left: 1px solid var(--sc-border);
+  margin-left: 2px;
+}
+
+.sc-wr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.sc-wr-row-bottom {
+  padding-left: 6px;
+  font-family: var(--sc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+}
+
+.sc-wr-name {
+  font-weight: 500;
+  color: var(--sc-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.sc-wr-branch {
+  font-family: var(--sc-font-mono);
+  font-size: 10px;
+  color: var(--sc-muted-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 55%;
+  flex-shrink: 0;
+}
+
+.sc-wr-detached {
+  color: var(--sc-warning);
+}
+
+.sc-wr-sync {
+  color: var(--sc-muted-fg);
+  white-space: nowrap;
+}
+
+.sc-wr-error {
+  color: var(--sc-danger);
+}
+
+.sc-wr-diff {
+  color: var(--sc-fg);
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+.sc-wr-pr-btn {
+  appearance: none;
+  padding: 0 4px;
+  font-family: var(--sc-font-mono);
+  font-size: 10px;
+  color: var(--sc-accent);
+  background: transparent;
+  border: 1px solid var(--sc-border);
+  border-radius: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.sc-wr-pr-btn:hover {
+  background: var(--sc-surface-hover);
+}
+
+.sc-wr-toggle {
+  appearance: none;
+  padding: 2px 4px;
+  font-size: 11px;
+  color: var(--sc-muted-fg);
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sc-wr-toggle:hover {
+  color: var(--sc-fg);
+  background: var(--sc-surface-hover);
+}
+
+/* Block 6: Machine */
+.sc-machine {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}

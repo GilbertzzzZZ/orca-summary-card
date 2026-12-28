@@ -17,7 +17,9 @@ export const IPC_METHODS = {
   /** Instant in-memory snapshot read; never awaits slow collectors. */
   SNAPSHOT_GET_ALL: 'snapshot.getAll',
   /** Explicit per-block manual retry/refresh request. */
-  BLOCK_REFRESH: 'block.refresh'
+  BLOCK_REFRESH: 'block.refresh',
+  /** Persists per-workspace Additional Repos collapse/expand state in worker cache. */
+  WORKSPACE_REPOS_SET_EXPANDED: 'workspaceRepos.setExpanded'
 } as const
 
 export const IPC_EVENTS = {
@@ -147,12 +149,34 @@ export function parsePresenceRequest(raw: unknown): PresenceRequest | null {
   }
 }
 
+export interface WorkspaceReposToggleRequest {
+  readonly workspaceId: string
+  readonly expanded: boolean
+}
+
 export function parseBlockRefreshRequest(raw: unknown): BlockRefreshRequest | null {
   if (typeof raw !== 'object' || raw === null) {
     return null
   }
   const blockId = (raw as Record<string, unknown>).blockId
   return isBlockId(blockId) ? { blockId } : null
+}
+
+export function parseWorkspaceReposToggleRequest(raw: unknown): WorkspaceReposToggleRequest | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.workspaceId !== 'string' || rec.workspaceId.trim() === '' || rec.workspaceId.length > 512) {
+    return null
+  }
+  if (typeof rec.expanded !== 'boolean') {
+    return null
+  }
+  return {
+    workspaceId: rec.workspaceId,
+    expanded: rec.expanded
+  }
 }
 
 /**

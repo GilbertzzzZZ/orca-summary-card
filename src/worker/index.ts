@@ -1,6 +1,7 @@
 import type { Disposable, JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { BlockCollector, BlockSnapshot } from '../core/block-contract.ts'
 import { createContextCollector } from '../blocks/context/collector.ts'
+import { createMachineCollector } from '../blocks/machine/collector.ts'
 import { createQuotaCollector, type WorkspaceAgentEntry } from '../blocks/quota/collector.ts'
 import {
   createStatusBarController,
@@ -11,6 +12,14 @@ import {
 import { createTasksAndThreadsCollector } from '../blocks/tasks-and-threads/collector.ts'
 import type { SideChatsHostAdapter } from '../blocks/tasks-and-threads/side-chats-collector.ts'
 import type { AgentListEntry } from '../blocks/tasks-and-threads/types.ts'
+import { createWorkspaceReposCollector } from '../blocks/workspace-repos/collector.ts'
+import {
+  ADDITIONAL_EXPANDED_STORAGE_KEY,
+  MAX_EXPANDED_LRU_ENTRIES,
+  sanitizeExpandedLruMap,
+  updateExpandedLruMap,
+  type ExpandedByWorkspaceMap
+} from '../blocks/workspace-repos/expanded-state.ts'
 import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
 import {
@@ -18,6 +27,7 @@ import {
   IPC_METHODS,
   parseBlockRefreshRequest,
   parsePresenceRequest,
+  parseWorkspaceReposToggleRequest,
   sanitizeSnapshotMapForIpc,
   type BlockRefreshResponse,
   type BlockUpdatedEvent,
@@ -143,7 +153,10 @@ export async function createWorkerRuntime(
   let sideChatsTrailingRunning = false
   let quotaCacheSeq = 0
   let quotaTrailingRunning = false
+  let workspaceReposToggleSeq = 0
+  let workspaceReposTrailingRunning = false
   let statusBarController: StatusBarController | null = null
+  let expandedReposMap: ExpandedByWorkspaceMap = {}
 
   const triggerSideChatsRefresh = (): void => {
     if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('tasks-and-threads')) {
@@ -203,6 +216,42 @@ export async function createWorkerRuntime(
     void runLoop()
   }
 
+  const triggerWorkspaceReposRefresh = (): void => {
+    if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('workspace-repos')) {
+      return
+    }
+    workspaceReposToggleSeq += 1
+    if (workspaceReposTrailingRunning) {
+      return
+    }
+    workspaceReposTrailingRunning = true
+    const runLoop = async (): Promise<void> => {
+      try {
+        let committedSeq = 0
+        while (!disposed && scheduler.isPanelActive() && committedSeq < workspaceReposToggleSeq) {
+          const target = workspaceReposToggleSeq
+          // Join any already-in-flight poll; if its snapshot still reflects the old collapse
+          // state, execute one fresh collect so the new expanded/collapsed state commits promptly.
+          const first = await isolator.collect('workspace-repos')
+          const activeWsId = bus.getScope().workspaceId
+          const desiredExpanded = activeWsId ? expandedReposMap[activeWsId] === true : false
+          const firstData = first?.data as { additionalExpanded?: boolean } | null | undefined
+          if (
+            !disposed &&
+            scheduler.isPanelActive() &&
+            (!firstData || firstData.additionalExpanded !== desiredExpanded)
+          ) {
+            await isolator.collect('workspace-repos')
+          }
+          committedSeq = target
+        }
+      } finally {
+        workspaceReposTrailingRunning = false
+      }
+    }
+    void runLoop()
+  }
+
   const useDefaultCollectors = options.collectors === undefined
   const collectors: readonly BlockCollector[] = useDefaultCollectors
     ? (() => {
@@ -213,6 +262,9 @@ export async function createWorkerRuntime(
         })
         return [
           createContextCollector(),
+          createWorkspaceReposCollector({
+            isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true
+          }),
           createTasksAndThreadsCollector({ sideChatsHost }),
           createQuotaCollector({
             listWorkspaceAgents: async (workspaceId: string): Promise<readonly WorkspaceAgentEntry[]> => {
@@ -226,6 +278,7 @@ export async function createWorkerRuntime(
               triggerQuotaCacheCommit()
             }
           }),
+          createMachineCollector(),
           statusBarController.collector
         ]
       })()
@@ -334,6 +387,38 @@ export async function createWorkerRuntime(
       return response as unknown as JsonValue
     })
   )
+
+  disposables.push(
+    orca.panels.handle(IPC_METHODS.WORKSPACE_REPOS_SET_EXPANDED, (input: JsonValue | undefined) => {
+      const parsed = parseWorkspaceReposToggleRequest(input)
+      if (!parsed) {
+        throw makeInvalidParamsError('Invalid workspaceRepos.setExpanded request payload')
+      }
+      const prevExpanded = expandedReposMap[parsed.workspaceId] === true
+      expandedReposMap = updateExpandedLruMap(
+        expandedReposMap,
+        parsed.workspaceId,
+        parsed.expanded,
+        MAX_EXPANDED_LRU_ENTRIES
+      )
+      if (prevExpanded !== parsed.expanded && bus.getScope().workspaceId === parsed.workspaceId) {
+        triggerWorkspaceReposRefresh()
+      }
+      return { ok: true } as unknown as JsonValue
+    })
+  )
+
+  if (useDefaultCollectors) {
+    // Hydrate persisted Additional Repos collapse state (non-fatal if storage is unavailable).
+    try {
+      const stored = (await orca.host.call('storage.get', {
+        key: ADDITIONAL_EXPANDED_STORAGE_KEY
+      })) as { value?: unknown } | null
+      expandedReposMap = sanitizeExpandedLruMap(stored?.value, MAX_EXPANDED_LRU_ENTRIES)
+    } catch {
+      expandedReposMap = {}
+    }
+  }
 
   await bus.start(createHostAdapter(orca))
   if (statusBarController) {

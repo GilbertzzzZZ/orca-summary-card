@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # 批次 3 实施 Plan：多仓库与本机资源区块（PR 3）
 
-Design: ../designs/blocks/workspace-repos.md, ../designs/blocks/machine.md
+Design: ../../designs/blocks/workspace-repos.md, ../../designs/blocks/machine.md
 
 ## 已确认默认口径（2026-12-28）
 

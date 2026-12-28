@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { GLOBAL_SCOPE_KEY, type BlockId, type BlockSnapshot, type BlockView } from '../../src/core/block-contract.ts'
 import { IPC_EVENTS, IPC_METHODS } from '../../src/core/ipc.ts'
 import { clampPercent, renderMeterBar } from '../../src/panel/components/meter-bar.ts'
@@ -839,5 +842,55 @@ describe('renderMeterBar', () => {
       null
     )
     assert.equal(noMarker.getAttribute('data-tone'), 'normal')
+  })
+})
+
+describe('HTML panel browser-import hygiene', () => {
+  it('transitively imports zero Node built-in modules from src/panel/index.ts', () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
+    const entryFile = path.join(repoRoot, 'src/panel/index.ts')
+    const visited = new Set<string>()
+    const queue = [entryFile]
+    const nodeBuiltinPattern =
+      /^(?:node:|fs(?:\/.*)?$|path$|os$|child_process$|crypto$|http$|https$|net$|tls$|stream$|url$|util$|worker_threads$|sqlite$)/
+
+    // Match runtime static imports / re-exports (skipping `import type` / `export type`).
+    const specifierPattern =
+      /(?:^|\n)\s*(?:import|export)\s+(?!type\b)(?:[\s\S]*?\sfrom\s+)?['"]([^'"]+)['"]/g
+
+    const offenders: string[] = []
+
+    while (queue.length > 0) {
+      const current = queue.pop()!
+      if (visited.has(current)) {
+        continue
+      }
+      visited.add(current)
+
+      const source = readFileSync(current, 'utf8')
+      for (const match of source.matchAll(specifierPattern)) {
+        const spec = match[1]
+        if (!spec) {
+          continue
+        }
+        if (nodeBuiltinPattern.test(spec)) {
+          offenders.push(`${path.relative(repoRoot, current)} -> ${spec}`)
+          continue
+        }
+        if (spec.startsWith('.')) {
+          const resolved = path.resolve(path.dirname(current), spec)
+          if (resolved.endsWith('.ts') || resolved.endsWith('.js')) {
+            queue.push(resolved)
+          }
+        }
+      }
+    }
+
+    assert.ok(visited.size >= 5, `Expected to traverse panel module graph, visited ${visited.size}`)
+    assert.deepEqual(
+      offenders,
+      [],
+      `Browser panel bundle must not import Node built-ins:\n${offenders.join('\n')}`
+    )
   })
 })
