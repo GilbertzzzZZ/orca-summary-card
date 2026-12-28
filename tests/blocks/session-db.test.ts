@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -34,13 +34,13 @@ function createSyntheticSessionDb(dbPath: string): DatabaseSync {
     CREATE TABLE journal_chat_state (
       session_id TEXT PRIMARY KEY,
       workspace_id TEXT,
-      epoch INTEGER,
+      epoch TEXT,
       last_sequence INTEGER,
       context_boundary INTEGER
     );
     CREATE TABLE journal_items (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       item_id TEXT NOT NULL,
       ordinal INTEGER NOT NULL,
       sequence INTEGER NOT NULL,
@@ -59,7 +59,7 @@ function createSyntheticSessionDb(dbPath: string): DatabaseSync {
     );
     CREATE TABLE journal_item_subagent_names (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       subagent_id TEXT NOT NULL,
       item_id TEXT NOT NULL,
       sequence INTEGER NOT NULL,
@@ -81,7 +81,7 @@ describe('Block 4 (Batch 5.1): SessionDbReader', () => {
         .prepare(
           'INSERT INTO journal_chat_state(session_id, workspace_id, epoch, last_sequence, context_boundary) VALUES (?, ?, ?, ?, ?)'
         )
-        .run('sess-1', 'ws-1', 2, 14, 5)
+        .run('sess-1', 'ws-1', '01a2bd70-0da6-7362-87e9-0fbd732f6737', 14, 5)
 
       let readerCalls = 0
       let nowMs = 1_000
@@ -103,7 +103,7 @@ describe('Block 4 (Batch 5.1): SessionDbReader', () => {
       assert.equal(first.ok, true)
       if (first.ok) {
         assert.equal(first.fromCache, false)
-        assert.equal(first.value?.epoch, 2)
+        assert.equal(first.value?.epoch, '01a2bd70-0da6-7362-87e9-0fbd732f6737')
         assert.equal(first.value?.contextBoundary, 5)
         assert.equal(first.value?.lastSequence, 14)
       }
@@ -157,6 +157,18 @@ describe('Block 4 (Batch 5.1): SessionDbReader', () => {
     } finally {
       writer.close()
     }
+
+    // After the last writer closes (leaving only `.db`), a read-only open MUST NOT create -wal/-shm files!
+    const beforeFiles = readdirSync(dir).sort()
+    assert.deepEqual(beforeFiles, ['agent-session-domain.db'])
+    const closedReader = new SessionDbReader({ dbPath })
+    const closedRead = await closedReader.readSessionCycle('sess-1', (ctx) => ctx.chatState)
+    assert.equal(closedRead.ok, true)
+    if (closedRead.ok) {
+      assert.equal(closedRead.value?.epoch, '01a2bd70-0da6-7362-87e9-0fbd732f6737')
+    }
+    const afterFiles = readdirSync(dir).sort()
+    assert.deepEqual(afterFiles, ['agent-session-domain.db'])
   })
 
   it('soft-degrades on schema mismatch, missing DB file, or missing node:sqlite driver', async () => {

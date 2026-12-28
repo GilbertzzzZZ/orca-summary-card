@@ -34,10 +34,12 @@ export interface SessionDbSchema {
   readonly hasProducerParent: boolean
 }
 
+export type SessionEpoch = string | number
+
 export interface JournalChatStateRow {
   readonly sessionId: string
   readonly workspaceId: string | null
-  readonly epoch: number | null
+  readonly epoch: SessionEpoch | null
   readonly lastSequence: number
   readonly contextBoundary: number
 }
@@ -135,6 +137,19 @@ export function probeSessionDbSchema(db: SqliteDatabaseLike): SessionDbSchema {
   }
 }
 
+function toEpochOrNull(value: unknown): SessionEpoch | null {
+  if (typeof value === 'string') {
+    return value.length > 0 ? value : null
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value
+  }
+  if (typeof value === 'bigint') {
+    return Number(value)
+  }
+  return null
+}
+
 function toFiniteNumberOrNull(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return value
@@ -176,7 +191,7 @@ export function readJournalChatState(
     return {
       sessionId: row.session_id,
       workspaceId: typeof row.workspace_id === 'string' ? row.workspace_id : null,
-      epoch: toFiniteNumberOrNull(row.epoch),
+      epoch: toEpochOrNull(row.epoch),
       lastSequence: toFiniteNumberOrNull(row.last_sequence) ?? 0,
       contextBoundary: toFiniteNumberOrNull(row.context_boundary) ?? 0
     }

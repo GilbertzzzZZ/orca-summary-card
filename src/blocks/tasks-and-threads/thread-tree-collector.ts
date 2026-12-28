@@ -18,6 +18,9 @@ import type { SessionDbContext, SessionDbReader } from './session-db.ts'
 import type { SideChatState, ThreadTreeData, ThreadTreeNode } from './types.ts'
 
 export const MAX_LINEAGE_DEPTH = 16
+/** Caps recursive nested `children` depth so JSON nesting stays safely below Orca's 32-level IPC ceiling. */
+export const MAX_DESCENDANT_NEST_DEPTH = 10
+export const MAX_TREE_TITLE_CHARS = 160
 export const MAX_FORK_INDEX_ROWS = 200
 export const MAX_FORK_INDEX_PAYLOAD_BYTES = 512 * 1024
 export const FORK_INDEX_REFRESH_MS = 30_000
@@ -129,21 +132,31 @@ function parseJsonObject(raw: unknown): Record<string, unknown> | null {
   }
 }
 
+function clampTitle(value: string, maxChars: number = MAX_TREE_TITLE_CHARS): string {
+  const collapsed = value.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= maxChars) {
+    return collapsed
+  }
+  return `${collapsed.slice(0, Math.max(1, maxChars - 1))}…`
+}
+
 function parseSessionRecord(raw: unknown): ParsedSessionRecord | null {
   const obj = parseJsonObject(raw)
   if (!obj) {
     return null
   }
-  const title =
+  const rawTitle =
     asNonEmptyString(obj.conversationName) ??
     asNonEmptyString(obj.title) ??
     asNonEmptyString(obj.name)
+  const title = rawTitle ? clampTitle(rawTitle) : null
 
   let parentSessionId: string | null = null
   let parentPlainName: string | null = null
   if (isRecord(obj.forkedFrom)) {
     parentSessionId = asNonEmptyString(obj.forkedFrom.sessionId)
-    parentPlainName = asNonEmptyString(obj.forkedFrom.plainName)
+    const rawPlain = asNonEmptyString(obj.forkedFrom.plainName)
+    parentPlainName = rawPlain ? clampTitle(rawPlain) : null
   }
 
   return { title, parentSessionId, parentPlainName }
@@ -262,13 +275,34 @@ export class ForkReverseIndexCache {
     let errorReason: string | undefined
 
     try {
+      // Bound the scanned window BEFORE filtering by `"forkedFrom"` so tables with tens of
+      // thousands of unforked sessions never degrade into a full-table scan.
       const res = queryBoundedRows<{ session_id?: unknown; record_json?: unknown }>(
         ctx.db,
-        'SELECT session_id, record_json FROM agent_session_records WHERE instr(record_json, \'"forkedFrom"\') > 0 ORDER BY rowid DESC',
-        [],
+        `SELECT session_id, record_json
+         FROM (
+           SELECT rowid, session_id, record_json
+           FROM agent_session_records
+           ORDER BY rowid DESC
+           LIMIT ?
+         )
+         WHERE instr(record_json, '"forkedFrom"') > 0`,
+        [this.maxForkRows],
         { maxRows: this.maxForkRows, maxPayloadBytes: this.maxPayloadBytes }
       )
       indexTruncated = res.truncated
+
+      if (!indexTruncated) {
+        const probe = queryBoundedRows<{ _more?: unknown }>(
+          ctx.db,
+          'SELECT 1 AS _more FROM agent_session_records ORDER BY rowid DESC LIMIT 1 OFFSET ?',
+          [this.maxForkRows],
+          { maxRows: 1, maxPayloadBytes: 1024 }
+        )
+        if (probe.rows.length > 0) {
+          indexTruncated = true
+        }
+      }
 
       for (const row of res.rows) {
         const childId = asNonEmptyString(row.session_id)
@@ -282,7 +316,7 @@ export class ForkReverseIndexCache {
         const list = childrenByParent.get(parsed.parentSessionId) ?? []
         list.push({
           sessionId: childId,
-          title: parsed.title ?? childId
+          title: parsed.title ?? clampTitle(childId)
         })
         childrenByParent.set(parsed.parentSessionId, list)
       }
@@ -326,7 +360,7 @@ function walkAncestors(
 
   if (!ctx.schema.hasSessionRecords) {
     return {
-      currentTitle: fallbackCurrentTitle ?? sessionId,
+      currentTitle: fallbackCurrentTitle ? clampTitle(fallbackCurrentTitle) : clampTitle(sessionId),
       ancestors: [],
       truncated: false,
       reasons
@@ -342,7 +376,9 @@ function walkAncestors(
     addReason(reasons, 'Session record lookup truncated')
   }
 
-  const currentTitle = currentLookup.record?.title ?? fallbackCurrentTitle ?? sessionId
+  const currentTitle =
+    currentLookup.record?.title ??
+    (fallbackCurrentTitle ? clampTitle(fallbackCurrentTitle) : clampTitle(sessionId))
   let nextParentId = currentLookup.record?.parentSessionId ?? null
   let nextParentPlainName = currentLookup.record?.parentPlainName ?? null
 
@@ -408,12 +444,12 @@ function extractSubagentBlockFromPayload(
     if (block.type !== 'subagent' || block.id !== subagentId) {
       continue
     }
-    const title =
+    const rawTitle =
       asNonEmptyString(block.label) ??
       asNonEmptyString(block.agentType) ??
       subagentId
     match = {
-      title,
+      title: clampTitle(rawTitle),
       state: normalizeSubagentState(block.state)
     }
   }
@@ -443,6 +479,7 @@ function readSubagentTreeNodes(
     ordinal?: unknown
   }[] = []
   try {
+    // Query DESC so maxRows=200 always retains the NEWEST subagent updates instead of the oldest.
     const res = queryBoundedRows<{
       subagent_id?: unknown
       item_id?: unknown
@@ -454,7 +491,7 @@ function readSubagentTreeNodes(
       `SELECT subagent_id, item_id, sequence, sequence_index, ordinal
        FROM journal_item_subagent_names
        WHERE session_id = ? AND epoch = ? AND hidden = 0
-       ORDER BY sequence ASC, sequence_index ASC, ordinal ASC`,
+       ORDER BY sequence DESC, sequence_index DESC, ordinal DESC`,
       [sessionId, epoch],
       { maxRows: MAX_SUBAGENT_NAME_ROWS, maxPayloadBytes: MAX_SUBAGENT_NAME_BYTES }
     )
@@ -471,17 +508,23 @@ function readSubagentTreeNodes(
     return { nodes: [], truncated, reasons }
   }
 
-  // Rows arrive in chronological ASC order; re-inserting keeps the latest reference per subagent_id.
-  const latestRefBySubagent = new Map<string, SubagentRef>()
+  // Rows arrive newest-first (DESC); keep the FIRST-seen (latest) reference per subagent_id.
+  const newestFirstBySubagent = new Map<string, SubagentRef>()
   for (const row of nameRows) {
     const subagentId = asNonEmptyString(row.subagent_id)
     const itemId = asNonEmptyString(row.item_id)
     if (!subagentId || !itemId) {
       continue
     }
-    latestRefBySubagent.delete(subagentId)
-    latestRefBySubagent.set(subagentId, { subagentId, itemId })
+    if (!newestFirstBySubagent.has(subagentId)) {
+      newestFirstBySubagent.set(subagentId, { subagentId, itemId })
+    }
   }
+
+  // Reverse into chronological presentation order while preserving each subagent's latest item ref.
+  const latestRefBySubagent = new Map<string, SubagentRef>(
+    Array.from(newestFirstBySubagent.entries()).reverse()
+  )
 
   if (latestRefBySubagent.size === 0) {
     return { nodes: [], truncated, reasons }
@@ -665,13 +708,17 @@ function readSubagentTreeNodes(
     }
   }
 
-  const nodes: ThreadTreeNode[] = []
-  for (const rootId of rootIds) {
+  // Allocate node budget to the NEWEST root subagents first so recent active subagents
+  // are never evicted by older completed ones, then preserve chronological display order.
+  const nodesNewestFirst: ThreadTreeNode[] = []
+  for (let i = rootIds.length - 1; i >= 0; i -= 1) {
+    const rootId = rootIds[i]!
     const node = buildSubagentNode(rootId, currentDepth + 1)
     if (node) {
-      nodes.push(node)
+      nodesNewestFirst.push(node)
     }
   }
+  const nodes = nodesNewestFirst.reverse()
 
   return { nodes, truncated, reasons }
 }
@@ -809,11 +856,12 @@ export function extractThreadTreeFromSessionDb(
   }
 
   const remainingNodeBudget = { count: Math.max(0, maxTreeNodes - 1) }
+  const maxDescendantDepth = Math.min(maxDepth, currentDepth + MAX_DESCENDANT_NEST_DEPTH)
 
   const forkedRes = expandForkedChildren(
     sessionId,
     currentDepth,
-    maxDepth,
+    maxDescendantDepth,
     forkIndex,
     visitedSessions,
     remainingNodeBudget,
@@ -828,7 +876,7 @@ export function extractThreadTreeFromSessionDb(
     ctx,
     sessionId,
     currentDepth,
-    maxDepth,
+    maxDescendantDepth,
     remainingNodeBudget
   )
   if (subagentRes.truncated) {
@@ -926,6 +974,74 @@ export async function collectThreadTree(
  * and recursive `kind === 'session'` descendants) so `Side chats` can strictly
  * exclude parent/child threads. In-session `subagent` IDs are excluded.
  */
+/**
+ * Decouples strict sibling filtering from display-capped Thread Tree rendering:
+ * walks each candidate sessionId's primary-key ancestor chain (memoized, bounded
+ * by `MAX_LINEAGE_DEPTH`) to exclude ALL real ancestors, current, and forked
+ * descendants from `Side chats` — even if > 40 nodes or outside the 200-row fork index.
+ */
+export function findLineageExcludedSessionIds(
+  ctx: SessionDbContext,
+  currentSessionId: string,
+  candidateSessionIds: readonly string[],
+  maxDepth: number = MAX_LINEAGE_DEPTH
+): ReadonlySet<string> {
+  const excluded = new Set<string>()
+  if (!currentSessionId) {
+    return excluded
+  }
+  excluded.add(currentSessionId)
+  if (!ctx.schema.hasSessionRecords) {
+    return excluded
+  }
+
+  const parentMemo = new Map<string, string | null>()
+  const lookupParent = (sid: string): string | null => {
+    if (parentMemo.has(sid)) {
+      return parentMemo.get(sid) ?? null
+    }
+    const res = readSessionRecordById(ctx.db, sid)
+    const parentId = res.record?.parentSessionId ?? null
+    parentMemo.set(sid, parentId)
+    return parentId
+  }
+
+  // 1. Exclude all ancestors of currentSessionId.
+  let cursor = lookupParent(currentSessionId)
+  let hops = 0
+  while (cursor && !excluded.has(cursor) && hops < maxDepth) {
+    excluded.add(cursor)
+    cursor = lookupParent(cursor)
+    hops += 1
+  }
+
+  // 2. For each candidate from agents.list (max 50), walk up its parent chain;
+  // if it reaches currentSessionId, it is a descendant and must be excluded.
+  for (const rawCandidate of candidateSessionIds) {
+    const candidate = asNonEmptyString(rawCandidate)
+    if (!candidate || excluded.has(candidate)) {
+      continue
+    }
+    const seen = new Set<string>([candidate])
+    let p = lookupParent(candidate)
+    let depth = 0
+    while (p && depth < maxDepth) {
+      if (p === currentSessionId) {
+        excluded.add(candidate)
+        break
+      }
+      if (seen.has(p)) {
+        break
+      }
+      seen.add(p)
+      p = lookupParent(p)
+      depth += 1
+    }
+  }
+
+  return excluded
+}
+
 export function collectLineageSessionIds(tree: ThreadTreeData | null): ReadonlySet<string> {
   const ids = new Set<string>()
   if (!tree) {

@@ -1,10 +1,13 @@
 import {
   DEFAULT_BLOCK_TIMEOUT_MS,
+  MAX_BLOCK_SNAPSHOT_BYTES,
+  MAX_BLOCK_SNAPSHOT_DEPTH,
+  MAX_BLOCK_SNAPSHOT_OBJECTS,
   type BlockCollectContext,
   type BlockCollector,
   type BlockCollectResult
 } from '../../core/block-contract.ts'
-import { safeTruncateErrorMessage } from '../../core/ipc.ts'
+import { measureHostPayloadCost, safeTruncateErrorMessage } from '../../core/ipc.ts'
 import { extractCurrentTaskFromSessionDb } from './current-task-collector.ts'
 import { SESSION_DB_POLL_INTERVAL_MS, type SessionDbReader } from './session-db.ts'
 import {
@@ -15,6 +18,7 @@ import {
 import {
   collectLineageSessionIds,
   extractThreadTreeFromSessionDb,
+  findLineageExcludedSessionIds,
   ForkReverseIndexCache
 } from './thread-tree-collector.ts'
 import type {
@@ -52,6 +56,29 @@ interface SharedDbCycleOutput {
   readonly currentTaskError: string | null
   readonly threadTree: ThreadTreeData | null
   readonly threadTreeError: string | null
+  readonly lineageExcludedIds: readonly string[]
+}
+
+const MAX_COMBINED_DATA_BYTES = MAX_BLOCK_SNAPSHOT_BYTES - 4_096
+const MAX_COMBINED_DATA_OBJECTS = MAX_BLOCK_SNAPSHOT_OBJECTS - 32
+const MAX_COMBINED_DATA_DEPTH = MAX_BLOCK_SNAPSHOT_DEPTH - 2
+
+function fitsWithinBlockBudget(data: TasksAndThreadsData): boolean {
+  try {
+    const serialized = JSON.stringify(data)
+    if (!serialized || Buffer.byteLength(serialized, 'utf8') > MAX_COMBINED_DATA_BYTES) {
+      return false
+    }
+    const cost = measureHostPayloadCost(
+      data,
+      MAX_COMBINED_DATA_BYTES,
+      MAX_COMBINED_DATA_OBJECTS,
+      MAX_COMBINED_DATA_DEPTH
+    )
+    return cost.ok
+  } catch {
+    return false
+  }
 }
 
 function runSubCollector<T>(
@@ -200,13 +227,32 @@ export function createTasksAndThreadsCollector(
       let rawAgents: readonly AgentListEntry[] | null = null
       let currentTask: CurrentTaskData | null = null
       let threadTree: ThreadTreeData | null = null
+      let dbLineageExcludedIds: ReadonlySet<string> | null = null
 
       if (useSharedDb && options.sessionDbReader) {
         const reader = options.sessionDbReader
         const sessionId = ctx.scope.sessionId?.trim() ?? ''
 
-        const dbPromise: Promise<SharedDbCycleOutput | null> = canReadLocalSessionDb
-          ? runSubCollector(async (): Promise<SharedDbCycleOutput | null> => {
+        // Resolve agents first (fast host RPC < 2ms) so candidate session IDs can be
+        // checked inside the SAME single read-only SQLite open for exact lineage exclusion.
+        try {
+          rawAgents = await agentsPromise
+        } catch (err) {
+          subErrors.sideChats = safeTruncateErrorMessage(err)
+        }
+
+        const candidateSessionIds: string[] = []
+        if (rawAgents) {
+          for (const entry of rawAgents) {
+            if (typeof entry.sessionId === 'string' && entry.sessionId.trim().length > 0) {
+              candidateSessionIds.push(entry.sessionId.trim())
+            }
+          }
+        }
+        const candidateSig = candidateSessionIds.slice().sort().join(',')
+
+        const dbResult = canReadLocalSessionDb
+          ? await runSubCollector(async (): Promise<SharedDbCycleOutput | null> => {
               const cycle = await reader.readSessionCycle<SharedDbCycleOutput>(
                 sessionId,
                 (dbCtx) => {
@@ -230,60 +276,73 @@ export function createTasksAndThreadsCollector(
                     ttErr = safeTruncateErrorMessage(err)
                   }
 
+                  const excluded = new Set<string>(collectLineageSessionIds(tt))
+                  try {
+                    for (const id of findLineageExcludedSessionIds(
+                      dbCtx,
+                      sessionId,
+                      candidateSessionIds
+                    )) {
+                      excluded.add(id)
+                    }
+                  } catch {
+                    // Best-effort PK lineage walk; keep display-tree lineage fallback.
+                  }
+
                   return {
                     currentTask: ct,
                     currentTaskError: ctErr,
                     threadTree: tt,
-                    threadTreeError: ttErr
+                    threadTreeError: ttErr,
+                    lineageExcludedIds: Array.from(excluded)
                   }
                 },
-                { cacheTag: 'combined', force: ctx.manual }
+                { cacheTag: `combined:${candidateSig}`, force: ctx.manual }
               )
 
               if (!cycle.ok) {
-                // Soft-hide DB sub-sections when DB or node:sqlite is unavailable;
-                // only surface an error if DB exists and failed unexpectedly.
                 if (cycle.unavailable) {
                   return {
                     currentTask: null,
                     currentTaskError: null,
                     threadTree: null,
-                    threadTreeError: null
+                    threadTreeError: null,
+                    lineageExcludedIds: []
                   }
                 }
                 return {
                   currentTask: null,
                   currentTaskError: cycle.reason,
                   threadTree: null,
-                  threadTreeError: cycle.reason
+                  threadTreeError: cycle.reason,
+                  lineageExcludedIds: []
                 }
               }
 
+              // Do not cache transient per-subcollector DB errors for 30s; retry next poll.
+              if (cycle.value.currentTaskError || cycle.value.threadTreeError) {
+                reader.invalidate()
+              }
+
               return cycle.value
-            }, 'Session DB')
-          : Promise.resolve(null)
+            }, 'Session DB').catch((err) => {
+              const reason = safeTruncateErrorMessage(err)
+              subErrors.currentTask = reason
+              subErrors.threadTree = reason
+              return null
+            })
+          : null
 
-        const [agentsSettled, dbSettled] = await Promise.allSettled([agentsPromise, dbPromise])
-
-        if (agentsSettled.status === 'fulfilled') {
-          rawAgents = agentsSettled.value
-        } else {
-          subErrors.sideChats = safeTruncateErrorMessage(agentsSettled.reason)
-        }
-
-        if (dbSettled.status === 'fulfilled' && dbSettled.value !== null) {
-          currentTask = dbSettled.value.currentTask
-          threadTree = dbSettled.value.threadTree
-          if (dbSettled.value.currentTaskError) {
-            subErrors.currentTask = dbSettled.value.currentTaskError
+        if (dbResult !== null) {
+          currentTask = dbResult.currentTask
+          threadTree = dbResult.threadTree
+          dbLineageExcludedIds = new Set(dbResult.lineageExcludedIds)
+          if (dbResult.currentTaskError) {
+            subErrors.currentTask = dbResult.currentTaskError
           }
-          if (dbSettled.value.threadTreeError) {
-            subErrors.threadTree = dbSettled.value.threadTreeError
+          if (dbResult.threadTreeError) {
+            subErrors.threadTree = dbResult.threadTreeError
           }
-        } else if (dbSettled.status === 'rejected') {
-          const reason = safeTruncateErrorMessage(dbSettled.reason)
-          subErrors.currentTask = reason
-          subErrors.threadTree = reason
         }
       } else {
         const [agentsSettled, currentTaskResult, threadTreeResult] = await Promise.allSettled([
@@ -319,8 +378,13 @@ export function createTasksAndThreadsCollector(
       const sessionStates = buildSessionStateMap(rawAgents)
       threadTree = overlayStatesOnTree(threadTree, sessionStates)
 
-      // Strict sibling filtering: exclude all ancestor/current/descendant lineage sessions from Side chats.
-      const lineageIds = collectLineageSessionIds(threadTree)
+      // Strict sibling filtering: combine PK-walked lineage exclusion with display-tree lineage.
+      const lineageIds = new Set<string>(collectLineageSessionIds(threadTree))
+      if (dbLineageExcludedIds) {
+        for (const id of dbLineageExcludedIds) {
+          lineageIds.add(id)
+        }
+      }
       let sideChats = null
       if (!subErrors.sideChats && rawAgents !== null) {
         try {
@@ -331,6 +395,21 @@ export function createTasksAndThreadsCollector(
         } catch (err) {
           subErrors.sideChats = safeTruncateErrorMessage(err)
         }
+      }
+
+      // Pre-IPC sub-section budget guard: if an oversized Thread Tree or Current Task would
+      // exceed Block 4's 32 KiB / depth IPC ceiling, isolate and degrade only that sub-section
+      // so sibling sub-sections survive intact.
+      let candidateData: TasksAndThreadsData = { currentTask, sideChats, threadTree }
+      if (!fitsWithinBlockBudget(candidateData) && threadTree !== null) {
+        threadTree = null
+        subErrors.threadTree = 'Thread Tree exceeded snapshot payload budget'
+        candidateData = { currentTask, sideChats, threadTree }
+      }
+      if (!fitsWithinBlockBudget(candidateData) && currentTask !== null) {
+        currentTask = null
+        subErrors.currentTask = 'Current Task exceeded snapshot payload budget'
+        candidateData = { currentTask, sideChats, threadTree }
       }
 
       const hasSubErrors = Object.keys(subErrors).length > 0

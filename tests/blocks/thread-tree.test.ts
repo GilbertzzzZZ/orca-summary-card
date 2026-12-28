@@ -38,13 +38,13 @@ function createSyntheticSessionDb(dbPath: string): DatabaseSync {
     CREATE TABLE journal_chat_state (
       session_id TEXT PRIMARY KEY,
       workspace_id TEXT,
-      epoch INTEGER,
+      epoch TEXT,
       last_sequence INTEGER,
       context_boundary INTEGER
     );
     CREATE TABLE journal_items (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       item_id TEXT NOT NULL,
       ordinal INTEGER NOT NULL,
       sequence INTEGER NOT NULL,
@@ -67,7 +67,7 @@ function createSyntheticSessionDb(dbPath: string): DatabaseSync {
     );
     CREATE TABLE journal_item_subagent_names (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       subagent_id TEXT NOT NULL,
       item_id TEXT NOT NULL,
       sequence INTEGER NOT NULL,
@@ -76,7 +76,8 @@ function createSyntheticSessionDb(dbPath: string): DatabaseSync {
       hidden INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX journal_item_subagent_names_visible
-      ON journal_item_subagent_names (session_id, epoch, hidden, sequence, sequence_index, ordinal, subagent_id, item_id);
+      ON journal_item_subagent_names (session_id, epoch, subagent_id, sequence, sequence_index, ordinal)
+      WHERE hidden = 0;
   `)
   return db
 }
@@ -95,7 +96,7 @@ function insertSessionRecord(
 function insertChatState(
   db: DatabaseSync,
   sessionId: string,
-  epoch: number,
+  epoch: string | number,
   lastSequence = 10,
   contextBoundary = 0
 ): void {
@@ -630,6 +631,69 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
           `expected ancestor walk + subagent query < 10 ms, got ${res.value.elapsedMs.toFixed(2)} ms`
         )
       }
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('retains newest subagent states beyond 200 rows, supports TEXT UUID epochs, clamps long titles, and bounds ForkReverseIndexCache scan window', async () => {
+    const dir = makeTempDir('tt-newest-subagents-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSyntheticSessionDb(dbPath)
+    const epochUuid = 'epoch-sub-uuid-999'
+    try {
+      insertSessionRecord(writer, 'sess-big', {
+        conversationName: 'A'.repeat(400)
+      })
+      insertChatState(writer, 'sess-big', epochUuid, 300, 0)
+
+      // Insert 210 subagent rows: earliest row has sub-latest as 'running', newest row (#210) has it 'completed'.
+      writer.exec('BEGIN')
+      const insItem = writer.prepare(
+        'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, sequence, sequence_index, hidden, root, kind, payload_json) VALUES (?, ?, ?, ?, ?, 0, 0, 1, ?, ?)'
+      )
+      const insName = writer.prepare(
+        'INSERT INTO journal_item_subagent_names (session_id, epoch, subagent_id, item_id, sequence, sequence_index, ordinal, hidden) VALUES (?, ?, ?, ?, ?, 0, ?, 0)'
+      )
+      for (let i = 1; i <= 210; i += 1) {
+        const subId = i === 1 || i === 210 ? 'sub-latest' : `sub-noise-${i}`
+        const state = i === 210 ? 'completed' : 'running'
+        const itemId = `item-${i}`
+        insItem.run(
+          'sess-big',
+          epochUuid,
+          itemId,
+          i,
+          i,
+          'message',
+          JSON.stringify({
+            body: {
+              kind: 'message',
+              blocks: [{ type: 'subagent', id: subId, label: i === 210 ? 'B'.repeat(300) : subId, state }]
+            }
+          })
+        )
+        insName.run('sess-big', epochUuid, subId, itemId, i, i)
+      }
+      // Also insert 500 unforked session records so ForkReverseIndexCache(maxForkRows=20) proves bounded window.
+      const insRec = writer.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      for (let j = 0; j < 500; j += 1) {
+        insRec.run(`unforked-${j}`, JSON.stringify({ conversationName: `Plain ${j}` }))
+      }
+      writer.exec('COMMIT')
+
+      const reader = new SessionDbReader({ dbPath })
+      const cache = new ForkReverseIndexCache({ maxForkRows: 20 })
+      const tree = await collectThreadTree(reader, 'sess-big', { forkIndexCache: cache })
+      assert.ok(tree)
+      // Title clamped <= 160 chars.
+      assert.ok(tree.current.title.length <= 160)
+      // Newest subagent update at row 210 ('completed' -> 'done') MUST win over row 1 ('running')!
+      const subLatest = tree.current.children.find((c) => c.sessionId === 'sub-latest')
+      assert.ok(subLatest)
+      assert.equal(subLatest.state, 'done')
+      assert.ok(subLatest.title.length <= 160)
+      assert.equal(tree.truncated, true)
     } finally {
       writer.close()
     }

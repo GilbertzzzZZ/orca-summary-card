@@ -37,13 +37,13 @@ function createSessionDbWithIndexes(dbPath: string): DatabaseSync {
     CREATE TABLE journal_chat_state (
       session_id TEXT PRIMARY KEY,
       workspace_id TEXT,
-      epoch INTEGER,
+      epoch TEXT,
       last_sequence INTEGER,
       context_boundary INTEGER
     );
     CREATE TABLE journal_items (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       item_id TEXT NOT NULL,
       ordinal INTEGER NOT NULL,
       sequence INTEGER NOT NULL,
@@ -56,6 +56,9 @@ function createSessionDbWithIndexes(dbPath: string): DatabaseSync {
     CREATE INDEX journal_items_root_position
       ON journal_items(session_id, epoch, sequence, sequence_index, ordinal)
       WHERE hidden = 0 AND root = 1;
+    CREATE INDEX journal_items_visible_position
+      ON journal_items(session_id, epoch, sequence, sequence_index, ordinal)
+      WHERE hidden = 0;
     CREATE INDEX journal_items_status_tool
       ON journal_items(session_id, epoch, sequence, sequence_index, ordinal)
       WHERE hidden = 0 AND root = 1 AND kind IN ('tool-call', 'diff');
@@ -65,7 +68,7 @@ function createSessionDbWithIndexes(dbPath: string): DatabaseSync {
     );
     CREATE TABLE journal_item_subagent_names (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       subagent_id TEXT NOT NULL,
       item_id TEXT NOT NULL,
       sequence INTEGER NOT NULL,
@@ -79,7 +82,7 @@ function createSessionDbWithIndexes(dbPath: string): DatabaseSync {
 
 interface InsertItemOptions {
   readonly sessionId?: string
-  readonly epoch?: number
+  readonly epoch?: string | number
   readonly itemId?: string
   readonly sequence: number
   readonly sequenceIndex?: number
@@ -95,7 +98,7 @@ let autoItemCounter = 0
 function insertChatState(
   db: DatabaseSync,
   sessionId: string,
-  epoch: number | null,
+  epoch: string | number | null,
   contextBoundary: number,
   lastSequence = 100
 ): void {
@@ -785,9 +788,10 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
         `Expected journal_items_status_tool index, got: ${toolDetails}`
       )
       assert.equal(
-        statusDetails.includes('journal_items_root_position'),
+        statusDetails.includes('journal_items_root_position') ||
+          statusDetails.includes('journal_items_visible_position'),
         true,
-        `Expected journal_items_root_position index, got: ${statusDetails}`
+        `Expected indexed lookup on journal_items, got: ${statusDetails}`
       )
 
       const reader = new SessionDbReader({ dbPath })
@@ -798,6 +802,128 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
       assert.ok(elapsedMs < 10, `Expected < 10 ms single-session query, got ${elapsedMs.toFixed(2)} ms`)
       assert.ok(res)
       assert.equal(res.steps[0]?.title, 'Indexed hot task')
+    } finally {
+      db.close()
+    }
+  })
+
+  it('decodes real Orca v1.4.324 TEXT UUID epoch, providerFrame.payload.head JSON, entries, planId-scoped plan_removed, and inProgress', async () => {
+    const dir = makeTempDir('ct-orca-host-format-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const db = createSessionDbWithIndexes(dbPath)
+    const epochUuid = 'epoch-uuid-a1b2c3d4'
+    try {
+      insertChatState(db, 'sess-real', epochUuid, 0, 20)
+
+      // 1. Antigravity `plan_update` encoded in `providerFrame.payload.head` with `entries` and camelCase `inProgress`.
+      insertItem(db, {
+        sessionId: 'sess-real',
+        epoch: epochUuid,
+        sequence: 2,
+        kind: 'status',
+        payload: {
+          body: {
+            kind: 'status',
+            providerFrame: {
+              provider: 'antigravity',
+              kind: 'plan_update',
+              payload: {
+                truncated: false,
+                head: JSON.stringify({
+                  plan: {
+                    planId: 'plan-alpha',
+                    type: 'items',
+                    entries: [
+                      { content: 'Step one', status: 'completed' },
+                      { content: 'Step two', status: 'inProgress' }
+                    ]
+                  }
+                })
+              }
+            }
+          }
+        }
+      })
+
+      // 2. Unrelated `plan_removed` for `plan-other` MUST NOT clear `plan-alpha`!
+      insertItem(db, {
+        sessionId: 'sess-real',
+        epoch: epochUuid,
+        sequence: 3,
+        kind: 'status',
+        payload: {
+          body: {
+            kind: 'status',
+            providerFrame: {
+              provider: 'antigravity',
+              kind: 'plan_removed',
+              payload: {
+                truncated: false,
+                head: JSON.stringify({ planId: 'plan-other' })
+              }
+            }
+          }
+        }
+      })
+
+      const reader = new SessionDbReader({ dbPath })
+      const active = await collectCurrentTask(reader, 'sess-real')
+      assert.ok(active)
+      assert.equal(active.completed, 1)
+      assert.equal(active.total, 2)
+      assert.equal(active.currentStepTitle, 'Step two')
+      assert.equal(active.steps[1]?.status, 'in_progress')
+
+      // 3. Matching `plan_removed` for `plan-alpha` clears it to null!
+      insertItem(db, {
+        sessionId: 'sess-real',
+        epoch: epochUuid,
+        sequence: 4,
+        kind: 'status',
+        payload: {
+          body: {
+            kind: 'status',
+            providerFrame: {
+              provider: 'antigravity',
+              kind: 'plan_removed',
+              payload: {
+                truncated: false,
+                head: JSON.stringify({ planId: 'plan-alpha' })
+              }
+            }
+          }
+        }
+      })
+      reader.invalidate()
+      const cleared = await collectCurrentTask(reader, 'sess-real')
+      assert.equal(cleared, null)
+
+      // 4. Codex `notification:turn/plan/updated` encoded inside `payload.head`.
+      insertItem(db, {
+        sessionId: 'sess-real',
+        epoch: epochUuid,
+        sequence: 5,
+        kind: 'status',
+        payload: {
+          body: {
+            kind: 'status',
+            providerFrame: {
+              provider: 'codex',
+              kind: 'notification:turn/plan/updated',
+              payload: {
+                truncated: false,
+                head: JSON.stringify({
+                  plan: [{ step: 'Codex head step', status: 'inProgress' }]
+                })
+              }
+            }
+          }
+        }
+      })
+      reader.invalidate()
+      const codexPlan = await collectCurrentTask(reader, 'sess-real')
+      assert.ok(codexPlan)
+      assert.equal(codexPlan.currentStepTitle, 'Codex head step')
     } finally {
       db.close()
     }

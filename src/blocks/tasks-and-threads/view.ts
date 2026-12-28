@@ -101,7 +101,11 @@ function renderCurrentTaskSection(
   subtitle.className = 'sc-current-task-subtitle'
   const subtitleText =
     data.currentStepTitle ??
-    (data.total > 0 && data.completed >= data.total ? 'All done' : 'No active step')
+    (data.truncated
+      ? 'Summary incomplete'
+      : data.total > 0 && data.completed >= data.total
+        ? 'All done'
+        : 'No active step')
   subtitle.textContent = subtitleText
   subtitle.setAttribute('title', subtitleText)
   section.appendChild(subtitle)

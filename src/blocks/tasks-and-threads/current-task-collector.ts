@@ -72,9 +72,14 @@ interface NormalizedJournalRow {
 }
 
 type PlanEvent =
-  | { readonly type: 'update'; readonly steps: readonly CurrentTaskStep[]; readonly stepsClamped: boolean }
-  | { readonly type: 'clear' }
-  | { readonly type: 'truncated' }
+  | {
+      readonly type: 'update'
+      readonly planId: string
+      readonly steps: readonly CurrentTaskStep[]
+      readonly stepsClamped: boolean
+    }
+  | { readonly type: 'clear'; readonly planId: string | null }
+  | { readonly type: 'truncated'; readonly planId: string | null }
 
 const REASON_READ_BUDGET = 'Task history exceeded read budget'
 const REASON_PLAN_FRAME_TRUNCATED = 'Plan frame truncated'
@@ -133,6 +138,7 @@ function normalizeStepStatus(raw: unknown): CurrentTaskStep['status'] {
       return 'done'
     case 'in_progress':
     case 'in-progress':
+    case 'inprogress':
     case 'running':
     case 'active':
       return 'in_progress'
@@ -180,14 +186,15 @@ function parseStepList(
   rawList: unknown,
   titleFields: readonly string[],
   maxSteps: number,
-  maxTitleLength: number
+  maxTitleLength: number,
+  planId: string
 ): PlanEvent | null {
   const arr = parseArrayOrJsonArray(rawList)
   if (!arr) {
     return null
   }
   if (arr.length === 0) {
-    return { type: 'clear' }
+    return { type: 'clear', planId }
   }
 
   const steps: CurrentTaskStep[] = []
@@ -214,6 +221,7 @@ function parseStepList(
   }
   return {
     type: 'update',
+    planId,
     steps,
     stepsClamped: validCount > maxSteps
   }
@@ -223,6 +231,24 @@ function normalizeToolName(rawName: string): string {
   const lower = rawName.trim().toLowerCase()
   const lastColon = lower.lastIndexOf(':')
   return lastColon >= 0 ? lower.slice(lastColon + 1) : lower
+}
+
+function normalizeAntigravityPlanId(raw: unknown): string | null {
+  if (typeof raw !== 'string') {
+    return null
+  }
+  const trimmed = raw.trim()
+  return trimmed.length > 0 ? `acp-plan:${trimmed}` : null
+}
+
+function decodeProviderFramePayload(framePayload: Record<string, unknown>): Record<string, unknown> {
+  if (typeof framePayload.head === 'string' && framePayload.head.trim().length > 0) {
+    const parsedHead = parseJsonObject(framePayload.head)
+    if (parsedHead) {
+      return parsedHead
+    }
+  }
+  return framePayload
 }
 
 function parseToolCallEvent(
@@ -251,12 +277,12 @@ function parseToolCallEvent(
   const toolName = normalizeToolName(container.name)
   switch (toolName) {
     case 'update_steps':
-      return parseStepList(input.steps, ['title'], maxSteps, maxTitleLength)
+      return parseStepList(input.steps, ['title', 'content'], maxSteps, maxTitleLength, 'tool-plan')
     case 'todowrite':
     case 'todo_write':
-      return parseStepList(input.todos, ['content', 'title', 'text'], maxSteps, maxTitleLength)
+      return parseStepList(input.todos, ['content', 'title', 'text'], maxSteps, maxTitleLength, 'tool-plan')
     case 'update_plan':
-      return parseStepList(input.plan, ['step', 'title', 'description', 'content'], maxSteps, maxTitleLength)
+      return parseStepList(input.plan, ['step', 'title', 'description', 'content'], maxSteps, maxTitleLength, 'tool-plan')
     default:
       return null
   }
@@ -278,37 +304,78 @@ function parseStatusFrameEvent(
   }
 
   const frameKind = providerFrame.kind
+  const framePayload = isRecord(providerFrame.payload) ? providerFrame.payload : null
+
   if (frameKind === 'plan_removed') {
-    return { type: 'clear' }
+    if (!framePayload) {
+      return { type: 'clear', planId: null }
+    }
+    if (framePayload.truncated === true) {
+      return { type: 'truncated', planId: null }
+    }
+    const decoded = decodeProviderFramePayload(framePayload)
+    const planId = normalizeAntigravityPlanId(decoded.planId)
+    return { type: 'clear', planId }
   }
 
-  const framePayload = isRecord(providerFrame.payload) ? providerFrame.payload : null
   if (!framePayload) {
     return null
   }
 
+  if (framePayload.truncated === true) {
+    return { type: 'truncated', planId: null }
+  }
+
+  const decoded = decodeProviderFramePayload(framePayload)
+
   if (frameKind === 'notification:turn/plan/updated') {
-    if (framePayload.truncated === true) {
-      return { type: 'truncated' }
-    }
     return parseStepList(
-      framePayload.plan,
+      decoded.plan,
       ['step', 'title', 'description', 'content'],
       maxSteps,
-      maxTitleLength
+      maxTitleLength,
+      'codex-plan'
     )
   }
 
-  if (frameKind === 'plan' || frameKind === 'plan_update') {
-    if (framePayload.truncated === true) {
-      return { type: 'truncated' }
-    }
-    const rawList = framePayload.steps ?? framePayload.plan ?? framePayload.todos
+  if (frameKind === 'plan') {
+    const rawList = decoded.entries ?? decoded.steps ?? decoded.plan ?? decoded.todos
     return parseStepList(
       rawList,
-      ['title', 'step', 'content', 'text', 'description'],
+      ['content', 'title', 'step', 'text', 'description'],
       maxSteps,
-      maxTitleLength
+      maxTitleLength,
+      'acp-plan-default'
+    )
+  }
+
+  if (frameKind === 'plan_update') {
+    // Host Antigravity format: { plan: { planId, type: 'items'|'markdown'|'file', entries: [...] } }
+    if (isRecord(decoded.plan)) {
+      const planObj = decoded.plan
+      const planId = normalizeAntigravityPlanId(planObj.planId) ?? 'acp-plan-default'
+      if (planObj.type === 'markdown' || planObj.type === 'file') {
+        return { type: 'clear', planId }
+      }
+      const rawEntries = planObj.entries ?? planObj.steps ?? planObj.todos
+      return parseStepList(
+        rawEntries,
+        ['content', 'title', 'step', 'text', 'description'],
+        maxSteps,
+        maxTitleLength,
+        planId
+      )
+    }
+
+    // Legacy / direct fallback: { planId?, entries|steps|plan|todos }
+    const planId = normalizeAntigravityPlanId(decoded.planId) ?? 'acp-plan-default'
+    const rawList = decoded.entries ?? decoded.steps ?? decoded.plan ?? decoded.todos
+    return parseStepList(
+      rawList,
+      ['content', 'title', 'step', 'text', 'description'],
+      maxSteps,
+      maxTitleLength,
+      planId
     )
   }
 
@@ -415,9 +482,11 @@ export function extractCurrentTaskFromSessionDb(
   ]
   merged.sort(compareChronological)
 
-  let activeSteps: readonly CurrentTaskStep[] | null = null
+  const activePlansById = new Map<
+    string,
+    { readonly steps: readonly CurrentTaskStep[]; readonly stepsClamped: boolean }
+  >()
   let frameTruncated = false
-  let stepsClamped = false
 
   for (const row of merged) {
     const payload = parseJsonObject(row.payloadJson)
@@ -432,21 +501,36 @@ export function extractCurrentTaskFromSessionDb(
       continue
     }
     if (event.type === 'update') {
-      activeSteps = event.steps
-      stepsClamped = event.stepsClamped
+      // Re-insert so Map iteration order tracks the most recently updated active plan last.
+      activePlansById.delete(event.planId)
+      activePlansById.set(event.planId, {
+        steps: event.steps,
+        stepsClamped: event.stepsClamped
+      })
       frameTruncated = false
     } else if (event.type === 'clear') {
-      activeSteps = null
-      stepsClamped = false
+      if (event.planId === null) {
+        activePlansById.clear()
+      } else {
+        activePlansById.delete(event.planId)
+      }
       frameTruncated = false
     } else {
       frameTruncated = true
     }
   }
 
-  if (!activeSteps || activeSteps.length === 0) {
+  let latestPlan: { readonly steps: readonly CurrentTaskStep[]; readonly stepsClamped: boolean } | null = null
+  for (const entry of activePlansById.values()) {
+    latestPlan = entry
+  }
+
+  if (!latestPlan || latestPlan.steps.length === 0) {
     return null
   }
+
+  const activeSteps = latestPlan.steps
+  const stepsClamped = latestPlan.stepsClamped
 
   const completed = activeSteps.filter((step) => step.status === 'done').length
   const total = activeSteps.length

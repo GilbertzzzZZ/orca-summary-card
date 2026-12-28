@@ -178,13 +178,13 @@ function createFullSessionDb(dbPath: string): DatabaseSync {
     CREATE TABLE journal_chat_state (
       session_id TEXT PRIMARY KEY,
       workspace_id TEXT,
-      epoch INTEGER,
+      epoch TEXT,
       last_sequence INTEGER,
       context_boundary INTEGER
     );
     CREATE TABLE journal_items (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       item_id TEXT NOT NULL,
       ordinal INTEGER NOT NULL,
       sequence INTEGER NOT NULL,
@@ -209,7 +209,7 @@ function createFullSessionDb(dbPath: string): DatabaseSync {
     );
     CREATE TABLE journal_item_subagent_names (
       session_id TEXT NOT NULL,
-      epoch INTEGER NOT NULL,
+      epoch TEXT NOT NULL,
       subagent_id TEXT NOT NULL,
       item_id TEXT NOT NULL,
       sequence INTEGER NOT NULL,
@@ -232,14 +232,14 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     try {
       writer
         .prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
-        .run('sess-cur', 'ws-1', 1, 10, 0)
+        .run('sess-cur', 'ws-1', 'epoch-uuid-1', 10, 0)
       writer
         .prepare(
           'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, sequence, sequence_index, hidden, root, kind, payload_json) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)'
         )
         .run(
           'sess-cur',
-          1,
+          'epoch-uuid-1',
           'item-1',
           1,
           2,
@@ -542,5 +542,102 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
     isolator.dispose()
     bus.dispose()
+  })
+
+  it('excludes deep/out-of-window descendants from Side chats via PK walk, isolates oversized Thread Tree before IPC, and avoids All done on truncated tasks', async () => {
+    const dir = makeTempDir('tt-pk-lineage-ipc-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createFullSessionDb(dbPath)
+    try {
+      // Create a 16-level deep descendant chain under sess-cur AND push sess-old-child out of ForkReverseIndexCache(maxForkRows=2).
+      writer
+        .prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+        .run('sess-cur', 'ws-1', 'epoch-deep', 5, 0)
+      writer
+        .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+        .run('sess-cur', JSON.stringify({ conversationName: 'Root Current' }))
+      writer
+        .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+        .run(
+          'sess-old-child',
+          JSON.stringify({
+            conversationName: 'Old Forked Child',
+            forkedFrom: { sessionId: 'sess-cur' }
+          })
+        )
+      let prev = 'sess-cur'
+      for (let d = 1; d <= 15; d += 1) {
+        const sid = `sess-depth-${d}`
+        writer
+          .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+          .run(sid, JSON.stringify({ conversationName: `Depth ${d}`, forkedFrom: { sessionId: prev } }))
+        prev = sid
+      }
+
+      const reader = new SessionDbReader({ dbPath })
+      // Fork index capped at 2 rows so sess-old-child is NOT in the display tree!
+      const tinyForkCache = new ForkReverseIndexCache({ maxForkRows: 2 })
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: 't-old', title: 'Old Forked Child', agent: 'codex', state: 'working', stateStartedAt: 10, sessionId: 'sess-old-child' },
+            { terminalId: 't-deep', title: 'Depth 15', agent: 'codex', state: 'working', stateStartedAt: 20, sessionId: 'sess-depth-15' },
+            { terminalId: 't-sib', title: 'True Sibling', agent: 'codex', state: 'done', stateStartedAt: 30, sessionId: 'sess-true-sibling' }
+          ]
+        },
+        sessionDbReader: reader,
+        forkIndexCache: tinyForkCache
+      })
+
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-cur' })))
+      assert.equal(res.status, 'ready')
+      // Even though sess-old-child fell outside maxForkRows=2 and sess-depth-15 exceeded nesting depth 10,
+      // PK-walked lineage exclusion removes BOTH from Side chats!
+      assert.deepEqual(
+        res.data?.sideChats?.items.map((i) => i.sessionId),
+        ['sess-true-sibling']
+      )
+      collector.dispose?.()
+    } finally {
+      writer.close()
+    }
+
+    // Truncated Current Task with all visible steps done must display "Summary incomplete", NOT "All done".
+    const doc = makeFakeDocument()
+    const view = createTasksAndThreadsView(doc)
+    const container = new FakeElement('div')
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'tasks-and-threads',
+        status: 'ready',
+        scopeKey: 'local::ws-1::trunc',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          currentTask: {
+            completed: 1,
+            total: 1,
+            currentStepTitle: null,
+            steps: [{ title: 'Done step', status: 'done' }],
+            truncated: true,
+            incompleteReason: 'Task history exceeded read budget'
+          },
+          sideChats: null,
+          threadTree: null
+        }
+      },
+      {
+        openExternal: async () => ({ opened: true }),
+        requestRefresh: async () => {},
+        getStorage: async () => null,
+        setStorage: async () => {}
+      }
+    )
+    assert.equal(
+      container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
+      'Summary incomplete'
+    )
   })
 })

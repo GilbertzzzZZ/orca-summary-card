@@ -1,6 +1,7 @@
-import { readFileSync, statSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 export const DEFAULT_BUSY_TIMEOUT_MS = 250
 export const DEFAULT_MAX_ROWS = 200
@@ -231,9 +232,45 @@ export type ReadOnlyDbResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly reason: string; readonly unavailable?: boolean }
 
+function isClosedWalDatabaseFile(dbPath: string): boolean {
+  if (!dbPath || dbPath === ':memory:' || dbPath.startsWith('file:')) {
+    return false
+  }
+  if (existsSync(`${dbPath}-wal`) || existsSync(`${dbPath}-shm`)) {
+    return false
+  }
+  let fd: number | null = null
+  try {
+    fd = openSync(dbPath, 'r')
+    const header = Buffer.alloc(20)
+    const bytesRead = readSync(fd, header, 0, 20, 0)
+    if (bytesRead < 20) {
+      return false
+    }
+    // SQLite header: magic "SQLite format 3\0" and write/read version bytes 18 & 19 === 2 for WAL mode.
+    return (
+      header.subarray(0, 16).toString('utf8') === 'SQLite format 3\0' &&
+      header[18] === 2 &&
+      header[19] === 2
+    )
+  } catch {
+    return false
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close error.
+      }
+    }
+  }
+}
+
 /**
  * Opens a strictly read-only SQLite connection with a short busy timeout and
  * guarantees closure in `finally` before returning.
+ * For closed WAL-mode databases without companion `-wal`/`-shm` files, opens via
+ * an immutable read-only URI so SQLite never creates `-wal` or `-shm` sidecars.
  */
 export async function withReadOnlyDatabase<T>(
   dbPath: string,
@@ -246,9 +283,12 @@ export async function withReadOnlyDatabase<T>(
   }
 
   const timeout = options.timeoutMs ?? DEFAULT_BUSY_TIMEOUT_MS
+  const openTarget = isClosedWalDatabaseFile(dbPath)
+    ? `${pathToFileURL(path.resolve(dbPath)).href}?mode=ro&immutable=1`
+    : dbPath
   let db: SqliteDatabaseLike | null = null
   try {
-    db = new driverResult.driver.DatabaseSync(dbPath, { readOnly: true, timeout })
+    db = new driverResult.driver.DatabaseSync(openTarget, { readOnly: true, timeout })
     const value = fn(db)
     return { ok: true, value }
   } catch (err) {
