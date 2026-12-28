@@ -11,6 +11,7 @@
   --sc-focus-ring: var(--orca-ring, #5ea1ff);
   --sc-surface-hover: var(--orca-accent, rgba(255, 255, 255, 0.07));
   --sc-track-bg: rgba(255, 255, 255, 0.12);
+  --sc-ok: #3fb950;
   --sc-warning: #e0a63b;
   --sc-warning-bg: rgba(224, 166, 59, 0.14);
   --sc-warning-border: rgba(224, 166, 59, 0.38);
@@ -33,6 +34,7 @@ html.light {
   --sc-focus-ring: var(--orca-ring, #1f6feb);
   --sc-surface-hover: var(--orca-accent, rgba(0, 0, 0, 0.06));
   --sc-track-bg: rgba(0, 0, 0, 0.1);
+  --sc-ok: #1a7f37;
   --sc-warning: #9a6700;
   --sc-warning-bg: rgba(154, 103, 0, 0.1);
   --sc-warning-border: rgba(154, 103, 0, 0.32);
@@ -393,7 +395,7 @@ body {
 }
 
 .sc-dot-done {
-  background: #3fb950;
+  background: var(--sc-ok);
 }
 
 .sc-side-chats-toggle,
@@ -496,8 +498,33 @@ body {
 .sc-quota {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
+}
+
+/* Stacked 2-row full-width meter bars so long model-bucket labels and
+   varying countdown widths never squeeze or misalign bar tracks. */
+.sc-quota .sc-meter-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  row-gap: 4px;
+  column-gap: 8px;
+}
+
+.sc-quota .sc-meter-label {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.sc-quota .sc-meter-value {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.sc-quota .sc-meter-track {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  height: 7px;
 }
 
 .sc-quota-identity {
@@ -822,4 +849,10 @@ body {
   flex-direction: column;
   gap: 5px;
   min-width: 0;
+}
+
+/* Fixed label & value tracks so CPU / Memory / Disk bar edges align cleanly. */
+.sc-machine .sc-meter-row {
+  grid-template-columns: 50px minmax(48px, 1fr) 82px;
+  column-gap: 8px;
 }

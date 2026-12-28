@@ -19,7 +19,9 @@ import {
   collectLineageSessionIds,
   extractThreadTreeFromSessionDb,
   findLineageExcludedSessionIds,
-  ForkReverseIndexCache
+  ForkReverseIndexCache,
+  resolveAgentNativeSessions,
+  type ResolvedNativeSession
 } from './thread-tree-collector.ts'
 import type {
   AgentListEntry,
@@ -57,6 +59,7 @@ interface SharedDbCycleOutput {
   readonly threadTree: ThreadTreeData | null
   readonly threadTreeError: string | null
   readonly lineageExcludedIds: readonly string[]
+  readonly resolvedNativeSessions: readonly ResolvedNativeSession[]
 }
 
 const MAX_COMBINED_DATA_BYTES = MAX_BLOCK_SNAPSHOT_BYTES - 4_096
@@ -136,7 +139,8 @@ function buildDegradedReason(
 }
 
 function buildSessionStateMap(
-  rawAgents: readonly AgentListEntry[] | null
+  rawAgents: readonly AgentListEntry[] | null,
+  resolvedByNativeId?: ReadonlyMap<string, ResolvedNativeSession>
 ): ReadonlyMap<string, SideChatState> {
   const map = new Map<string, SideChatState>()
   if (!rawAgents) {
@@ -147,9 +151,41 @@ function buildSessionStateMap(
     if (!sid) {
       continue
     }
-    map.set(sid, normalizeSideChatState(entry.state))
+    const normalized = normalizeSideChatState(entry.state)
+    map.set(sid, normalized)
+    const resolved = resolvedByNativeId?.get(sid)
+    if (resolved) {
+      map.set(resolved.orcaSessionId, normalized)
+    }
   }
   return map
+}
+
+function enrichRawAgentsWithTitles(
+  rawAgents: readonly AgentListEntry[],
+  resolvedByNativeId: ReadonlyMap<string, ResolvedNativeSession>
+): readonly AgentListEntry[] {
+  if (resolvedByNativeId.size === 0) {
+    return rawAgents
+  }
+  return rawAgents.map((entry) => {
+    const existingTitle = typeof entry.title === 'string' ? entry.title.trim() : ''
+    if (existingTitle.length > 0) {
+      return entry
+    }
+    const sid = typeof entry.sessionId === 'string' ? entry.sessionId.trim() : ''
+    if (!sid) {
+      return entry
+    }
+    const resolved = resolvedByNativeId.get(sid)
+    if (!resolved?.title) {
+      return entry
+    }
+    return {
+      ...entry,
+      title: resolved.title
+    }
+  })
 }
 
 function overlayStatesOnNode(
@@ -228,6 +264,7 @@ export function createTasksAndThreadsCollector(
       let currentTask: CurrentTaskData | null = null
       let threadTree: ThreadTreeData | null = null
       let dbLineageExcludedIds: ReadonlySet<string> | null = null
+      const resolvedByNativeId = new Map<string, ResolvedNativeSession>()
 
       if (useSharedDb && options.sessionDbReader) {
         const reader = options.sessionDbReader
@@ -276,12 +313,23 @@ export function createTasksAndThreadsCollector(
                     ttErr = safeTruncateErrorMessage(err)
                   }
 
+                  const resolvedNativeSessions = resolveAgentNativeSessions(
+                    dbCtx,
+                    candidateSessionIds
+                  )
+                  const nativeToOrca = new Map<string, string>()
+                  for (const item of resolvedNativeSessions) {
+                    nativeToOrca.set(item.nativeId, item.orcaSessionId)
+                  }
+
                   const excluded = new Set<string>(collectLineageSessionIds(tt))
                   try {
                     for (const id of findLineageExcludedSessionIds(
                       dbCtx,
                       sessionId,
-                      candidateSessionIds
+                      candidateSessionIds,
+                      undefined,
+                      nativeToOrca
                     )) {
                       excluded.add(id)
                     }
@@ -294,7 +342,8 @@ export function createTasksAndThreadsCollector(
                     currentTaskError: ctErr,
                     threadTree: tt,
                     threadTreeError: ttErr,
-                    lineageExcludedIds: Array.from(excluded)
+                    lineageExcludedIds: Array.from(excluded),
+                    resolvedNativeSessions
                   }
                 },
                 { cacheTag: `combined:${candidateSig}`, force: ctx.manual }
@@ -307,7 +356,8 @@ export function createTasksAndThreadsCollector(
                     currentTaskError: null,
                     threadTree: null,
                     threadTreeError: null,
-                    lineageExcludedIds: []
+                    lineageExcludedIds: [],
+                    resolvedNativeSessions: []
                   }
                 }
                 return {
@@ -315,7 +365,8 @@ export function createTasksAndThreadsCollector(
                   currentTaskError: cycle.reason,
                   threadTree: null,
                   threadTreeError: cycle.reason,
-                  lineageExcludedIds: []
+                  lineageExcludedIds: [],
+                  resolvedNativeSessions: []
                 }
               }
 
@@ -337,6 +388,9 @@ export function createTasksAndThreadsCollector(
           currentTask = dbResult.currentTask
           threadTree = dbResult.threadTree
           dbLineageExcludedIds = new Set(dbResult.lineageExcludedIds)
+          for (const item of dbResult.resolvedNativeSessions) {
+            resolvedByNativeId.set(item.nativeId, item)
+          }
           if (dbResult.currentTaskError) {
             subErrors.currentTask = dbResult.currentTaskError
           }
@@ -375,7 +429,7 @@ export function createTasksAndThreadsCollector(
       }
 
       // Overlay live states from `agents.list` onto forked session nodes in Thread Tree.
-      const sessionStates = buildSessionStateMap(rawAgents)
+      const sessionStates = buildSessionStateMap(rawAgents, resolvedByNativeId)
       threadTree = overlayStatesOnTree(threadTree, sessionStates)
 
       // Strict sibling filtering: combine PK-walked lineage exclusion with display-tree lineage.
@@ -388,8 +442,9 @@ export function createTasksAndThreadsCollector(
       let sideChats = null
       if (!subErrors.sideChats && rawAgents !== null) {
         try {
+          const enrichedAgents = enrichRawAgentsWithTitles(rawAgents, resolvedByNativeId)
           sideChats = await collectSideChats(options.sideChatsHost, ctx.scope, {
-            rawAgents,
+            rawAgents: enrichedAgents,
             ...(lineageIds.size > 0 ? { excludeSessionIds: lineageIds } : {})
           })
         } catch (err) {

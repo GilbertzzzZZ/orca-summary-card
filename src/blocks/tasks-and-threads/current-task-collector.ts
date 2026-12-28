@@ -412,7 +412,13 @@ function normalizeRows(
   return normalized
 }
 
-function compareChronological(a: NormalizedJournalRow, b: NormalizedJournalRow): number {
+interface RowPosition {
+  readonly sequence: number
+  readonly sequenceIndex: number
+  readonly ordinal: number
+}
+
+function comparePosition(a: RowPosition, b: RowPosition): number {
   if (a.sequence !== b.sequence) {
     return a.sequence - b.sequence
   }
@@ -420,6 +426,25 @@ function compareChronological(a: NormalizedJournalRow, b: NormalizedJournalRow):
     return a.sequenceIndex - b.sequenceIndex
   }
   return a.ordinal - b.ordinal
+}
+
+function extractOldestRawPosition(rows: readonly RawJournalItemRow[]): RowPosition | null {
+  let oldest: RowPosition | null = null
+  for (const row of rows) {
+    const pos: RowPosition = {
+      sequence: toFiniteNumber(row.sequence),
+      sequenceIndex: toFiniteNumber(row.sequence_index),
+      ordinal: toFiniteNumber(row.ordinal)
+    }
+    if (oldest === null || comparePosition(pos, oldest) < 0) {
+      oldest = pos
+    }
+  }
+  return oldest
+}
+
+function compareChronological(a: NormalizedJournalRow, b: NormalizedJournalRow): number {
+  return comparePosition(a, b)
 }
 
 function buildIncompleteReason(
@@ -491,7 +516,12 @@ export function extractCurrentTaskFromSessionDb(
 
   const activePlansById = new Map<
     string,
-    { readonly steps: readonly CurrentTaskStep[]; readonly stepsClamped: boolean }
+    {
+      readonly steps: readonly CurrentTaskStep[]
+      readonly stepsClamped: boolean
+      readonly kind: 'tool-call' | 'status'
+      readonly position: RowPosition
+    }
   >()
   let frameTruncated = false
 
@@ -512,7 +542,13 @@ export function extractCurrentTaskFromSessionDb(
       activePlansById.delete(event.planId)
       activePlansById.set(event.planId, {
         steps: event.steps,
-        stepsClamped: event.stepsClamped
+        stepsClamped: event.stepsClamped,
+        kind: row.kind,
+        position: {
+          sequence: row.sequence,
+          sequenceIndex: row.sequenceIndex,
+          ordinal: row.ordinal
+        }
       })
       frameTruncated = false
     } else if (event.type === 'clear') {
@@ -527,7 +563,12 @@ export function extractCurrentTaskFromSessionDb(
     }
   }
 
-  let latestPlan: { readonly steps: readonly CurrentTaskStep[]; readonly stepsClamped: boolean } | null = null
+  let latestPlan: {
+    readonly steps: readonly CurrentTaskStep[]
+    readonly stepsClamped: boolean
+    readonly kind: 'tool-call' | 'status'
+    readonly position: RowPosition
+  } | null = null
   for (const entry of activePlansById.values()) {
     latestPlan = entry
   }
@@ -546,7 +587,22 @@ export function extractCurrentTaskFromSessionDb(
     activeSteps.find((step) => step.status === 'pending')?.title ??
     null
 
-  const budgetTruncated = toolResult.truncated || statusResult.truncated
+  // Because both queries read newest-first (ORDER BY DESC), a truncated scan only threatens
+  // completeness if the OTHER stream stopped BEFORE reaching `latestPlan.position` (meaning a
+  // newer plan update or `plan_removed` in that stream could have been dropped). Older rows
+  // dropped before a complete replacement snapshot cannot alter the active step list.
+  const oldestToolPos = extractOldestRawPosition(toolResult.rows)
+  const oldestStatusPos = extractOldestRawPosition(statusResult.rows)
+  const toolGapAfterLatest =
+    latestPlan.kind === 'status' &&
+    toolResult.truncated &&
+    (oldestToolPos === null || comparePosition(oldestToolPos, latestPlan.position) >= 0)
+  const statusGapAfterLatest =
+    latestPlan.kind === 'tool-call' &&
+    statusResult.truncated &&
+    (oldestStatusPos === null || comparePosition(oldestStatusPos, latestPlan.position) >= 0)
+  const budgetTruncated = toolGapAfterLatest || statusGapAfterLatest
+
   const truncated = frameTruncated || budgetTruncated || stepsClamped
   const incompleteReason = buildIncompleteReason(frameTruncated, budgetTruncated, stepsClamped)
 

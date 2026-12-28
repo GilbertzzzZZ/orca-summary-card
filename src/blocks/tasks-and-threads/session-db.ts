@@ -30,6 +30,7 @@ export interface SessionDbSchema {
   readonly hasChatState: boolean
   readonly hasJournalItems: boolean
   readonly hasSessionRecords: boolean
+  readonly hasAdoptedNativeId: boolean
   readonly hasSubagentNames: boolean
   readonly hasProducerParent: boolean
 }
@@ -93,12 +94,17 @@ const REQUIRED_SUBAGENT_NAMES_COLS = [
 ] as const
 const REQUIRED_PRODUCER_COLS = ['producer_agent_id', 'producer_parent_ref', 'lifecycle_state'] as const
 
-function readTableColumns(db: SqliteDatabaseLike, tableName: string): Set<string> {
+function readTableColumns(
+  db: SqliteDatabaseLike,
+  tableName: string,
+  includeVirtual = false
+): Set<string> {
   const cols = new Set<string>()
+  const pragma = includeVirtual ? `PRAGMA table_xinfo(${tableName})` : `PRAGMA table_info(${tableName})`
   try {
     const res = queryBoundedRows<{ name?: unknown }>(
       db,
-      `PRAGMA table_info(${tableName})`,
+      pragma,
       [],
       { maxRows: 200, maxPayloadBytes: 64 * 1024 }
     )
@@ -124,14 +130,16 @@ function hasAllColumns(actual: ReadonlySet<string>, required: readonly string[])
 export function probeSessionDbSchema(db: SqliteDatabaseLike): SessionDbSchema {
   const chatStateCols = readTableColumns(db, 'journal_chat_state')
   const journalItemsCols = readTableColumns(db, 'journal_items')
-  const sessionRecordsCols = readTableColumns(db, 'agent_session_records')
+  const sessionRecordsCols = readTableColumns(db, 'agent_session_records', true)
   const subagentNamesCols = readTableColumns(db, 'journal_item_subagent_names')
 
   const hasJournalItems = hasAllColumns(journalItemsCols, REQUIRED_JOURNAL_ITEMS_COLS)
+  const hasSessionRecords = hasAllColumns(sessionRecordsCols, REQUIRED_SESSION_RECORDS_COLS)
   return {
     hasChatState: hasAllColumns(chatStateCols, REQUIRED_CHAT_STATE_COLS),
     hasJournalItems,
-    hasSessionRecords: hasAllColumns(sessionRecordsCols, REQUIRED_SESSION_RECORDS_COLS),
+    hasSessionRecords,
+    hasAdoptedNativeId: hasSessionRecords && sessionRecordsCols.has('adopted_native_id'),
     hasSubagentNames: hasAllColumns(subagentNamesCols, REQUIRED_SUBAGENT_NAMES_COLS),
     hasProducerParent: hasJournalItems && hasAllColumns(journalItemsCols, REQUIRED_PRODUCER_COLS)
   }
