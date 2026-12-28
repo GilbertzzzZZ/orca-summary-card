@@ -1,0 +1,353 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+import { ContextBus } from '../../src/core/context-bus.ts'
+import { FaultIsolator } from '../../src/core/fault-isolator.ts'
+import { PRESENCE_POLL_MS, PRESENCE_TTL_MS } from '../../src/core/ipc.ts'
+import { BlockScheduler } from '../../src/core/scheduler.ts'
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await Promise.resolve()
+}
+
+describe('BlockScheduler', () => {
+  it('keeps panel continuously active across 18s renewal loop beyond 120s without false sleep', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator)
+
+    let polls = 0
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 10_000,
+      async collect() {
+        polls += 1
+        return { status: 'ready', data: { polls } }
+      }
+    })
+    scheduler.start()
+    assert.equal(scheduler.isPanelActive(), false)
+    assert.equal(polls, 0)
+
+    let leaseGeneration = 1
+    let activeController = new AbortController()
+    let pending = scheduler.handlePresence(
+      { clientId: 'panel-1', leaseGeneration, pollMs: PRESENCE_POLL_MS },
+      'panel-1',
+      activeController.signal
+    )
+    await flushMicrotasks()
+    assert.equal(scheduler.isPanelActive(), true)
+    assert.equal(scheduler.getActivePanelCount(), 1)
+    assert.equal(polls, 1)
+
+    // Renew 8 times (8 * 18s = 144s > 120s) with small 50ms inter-request gap.
+    for (let round = 0; round < 8; round++) {
+      for (let elapsed = 0; elapsed < PRESENCE_POLL_MS; elapsed += 1_000) {
+        t.mock.timers.tick(1_000)
+        await flushMicrotasks()
+      }
+      const res = await pending
+      assert.equal(res.ok, true)
+      assert.equal(res.leaseGeneration, leaseGeneration)
+      assert.equal(res.activePanels, 1)
+      assert.equal(scheduler.isPanelActive(), true)
+
+      // Gap between normal return and immediate renewal must stay inside 25s TTL.
+      t.mock.timers.tick(50)
+      assert.equal(scheduler.isPanelActive(), true)
+
+      leaseGeneration += 1
+      activeController = new AbortController()
+      pending = scheduler.handlePresence(
+        { clientId: 'panel-1', leaseGeneration, pollMs: PRESENCE_POLL_MS },
+        'panel-1',
+        activeController.signal
+      )
+      await flushMicrotasks()
+    }
+
+    assert.equal(scheduler.isPanelActive(), true)
+    // Wake triggered 1 immediate run + 14 periodic runs across ~144.4s.
+    assert.ok(polls >= 14, `expected continuous polling, got ${polls}`)
+
+    activeController.abort()
+    await pending
+    scheduler.dispose()
+  })
+
+  it('ignores abort from a stale leaseGeneration so it never removes a newer lease', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator)
+
+    let polls = 0
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 10_000,
+      async collect() {
+        polls += 1
+        return { status: 'ready', data: { polls } }
+      }
+    })
+
+    const ac1 = new AbortController()
+    const p1 = scheduler.handlePresence(
+      { clientId: 'panel-1', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-1',
+      ac1.signal
+    )
+    await flushMicrotasks()
+    assert.equal(scheduler.getActivePanelCount(), 1)
+
+    const ac2 = new AbortController()
+    const p2 = scheduler.handlePresence(
+      { clientId: 'panel-1', leaseGeneration: 2, pollMs: PRESENCE_POLL_MS },
+      'panel-1',
+      ac2.signal
+    )
+    await flushMicrotasks()
+    assert.equal(scheduler.getActivePanelCount(), 1)
+
+    // Old request aborts late; leaseGeneration 2 must remain active.
+    ac1.abort()
+    await p1
+    assert.equal(scheduler.isPanelActive(), true)
+    assert.equal(scheduler.getActivePanelCount(), 1)
+
+    // Delayed request with lower generation must not regress leaseGeneration 2.
+    const acOld = new AbortController()
+    const oldRes = await scheduler.handlePresence(
+      { clientId: 'panel-1', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-1',
+      acOld.signal
+    )
+    assert.equal(oldRes.activePanels, 1)
+
+    // Aborting current generation 2 immediately sleeps the scheduler.
+    ac2.abort()
+    await p2
+    assert.equal(scheduler.isPanelActive(), false)
+    assert.equal(scheduler.getActivePanelCount(), 0)
+    scheduler.dispose()
+  })
+
+  it('sleeps immediately on abort and wakes cleanly on rapid reopen', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator)
+
+    let polls = 0
+    scheduler.register({
+      id: 'workspace-repos',
+      pollIntervalMs: 5_000,
+      async collect() {
+        polls += 1
+        return { status: 'ready', data: { polls } }
+      }
+    })
+    scheduler.start()
+
+    const ac1 = new AbortController()
+    const p1 = scheduler.handlePresence(
+      { clientId: 'panel-a', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-a',
+      ac1.signal
+    )
+    await flushMicrotasks()
+    assert.equal(polls, 1)
+    assert.equal(scheduler.isPanelActive(), true)
+
+    // Immediate abort puts non-keepAlive block to sleep.
+    ac1.abort()
+    await p1
+    assert.equal(scheduler.isPanelActive(), false)
+
+    t.mock.timers.tick(60_000)
+    await flushMicrotasks()
+    assert.equal(polls, 1)
+
+    // Rapid reopen wakes and triggers fresh collection + polling.
+    const ac2 = new AbortController()
+    const p2 = scheduler.handlePresence(
+      { clientId: 'panel-a', leaseGeneration: 2, pollMs: PRESENCE_POLL_MS },
+      'panel-a',
+      ac2.signal
+    )
+    await flushMicrotasks()
+    assert.equal(scheduler.isPanelActive(), true)
+    assert.equal(polls, 2)
+
+    t.mock.timers.tick(5_000)
+    await flushMicrotasks()
+    assert.equal(polls, 3)
+
+    ac2.abort()
+    await p2
+    scheduler.dispose()
+  })
+
+  it('reclaims unrenewed lease via 25s TTL fallback timer', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator)
+
+    let polls = 0
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 10_000,
+      async collect() {
+        polls += 1
+        return { status: 'ready', data: { polls } }
+      }
+    })
+
+    const ac = new AbortController()
+    const p = scheduler.handlePresence(
+      { clientId: 'panel-ttl', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-ttl',
+      ac.signal
+    )
+    await flushMicrotasks()
+    assert.equal(scheduler.isPanelActive(), true)
+
+    // Poll returns normally at 18s; panel fails to renew.
+    t.mock.timers.tick(PRESENCE_POLL_MS)
+    await p
+    assert.equal(scheduler.isPanelActive(), true)
+
+    // Still alive right before 25s TTL.
+    t.mock.timers.tick(PRESENCE_TTL_MS - PRESENCE_POLL_MS - 1)
+    assert.equal(scheduler.isPanelActive(), true)
+
+    // TTL expires at 25s and sleeps scheduler.
+    t.mock.timers.tick(1)
+    assert.equal(scheduler.isPanelActive(), false)
+    const pollsAtSleep = polls
+
+    t.mock.timers.tick(30_000)
+    await flushMicrotasks()
+    assert.equal(polls, pollsAtSleep)
+    scheduler.dispose()
+  })
+
+  it('backs off keepAlive blocks to idlePollIntervalMs after inactivity and restores on activity', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator, {
+      idleThresholdMs: 5 * 60_000
+    })
+
+    let quotaPolls = 0
+    let visiblePolls = 0
+    scheduler.register({
+      id: 'quota',
+      pollIntervalMs: 60_000,
+      keepAliveWhenPanelClosed: true,
+      idlePollIntervalMs: 10 * 60_000,
+      refreshOnScopeChange: false,
+      async collect() {
+        quotaPolls += 1
+        return { status: 'ready', data: { quotaPolls } }
+      }
+    })
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 60_000,
+      async collect() {
+        visiblePolls += 1
+        return { status: 'ready', data: { visiblePolls } }
+      }
+    })
+
+    scheduler.start()
+    await flushMicrotasks()
+    assert.equal(quotaPolls, 1)
+    assert.equal(visiblePolls, 0)
+    assert.equal(scheduler.getBlockPollInterval('quota'), 60_000)
+
+    // Advance 5 minutes with no activity; quota runs at 60s cadence then backs off to 10m.
+    t.mock.timers.tick(5 * 60_000)
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('quota'), 10 * 60_000)
+    const pollsAtIdle = quotaPolls
+    assert.equal(visiblePolls, 0)
+
+    // During next 9 minutes while idle, quota must not poll.
+    t.mock.timers.tick(9 * 60_000)
+    await flushMicrotasks()
+    assert.equal(quotaPolls, pollsAtIdle)
+
+    // At 10 minutes idle, quota polls once.
+    t.mock.timers.tick(60_000)
+    await flushMicrotasks()
+    assert.equal(quotaPolls, pollsAtIdle + 1)
+
+    // Activity restores normal 60s polling interval.
+    scheduler.recordActivity()
+    assert.equal(scheduler.getBlockPollInterval('quota'), 60_000)
+    const pollsAfterActivity = quotaPolls
+    t.mock.timers.tick(60_000)
+    await flushMicrotasks()
+    assert.equal(quotaPolls, pollsAfterActivity + 1)
+
+    scheduler.dispose()
+  })
+
+  it('refreshes active blocks with refreshOnScopeChange !== false on scope changes only when awake', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator)
+
+    let contextCalls = 0
+    let quotaCalls = 0
+    scheduler.register({
+      id: 'context',
+      async collect() {
+        contextCalls += 1
+        return { status: 'ready', data: { contextCalls } }
+      }
+    })
+    scheduler.register({
+      id: 'quota',
+      refreshOnScopeChange: false,
+      async collect() {
+        quotaCalls += 1
+        return { status: 'ready', data: { quotaCalls } }
+      }
+    })
+
+    // Panel closed: scope change must not refresh non-keepAlive blocks.
+    bus.applyWorkspaceContext({ workspaceId: 'ws-1', displayName: 'One' })
+    await flushMicrotasks()
+    assert.equal(contextCalls, 0)
+    assert.equal(quotaCalls, 0)
+
+    // Open panel: wakes both blocks once.
+    const ac = new AbortController()
+    const p = scheduler.handlePresence(
+      { clientId: 'panel-1', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-1',
+      ac.signal
+    )
+    await flushMicrotasks()
+    assert.equal(contextCalls, 1)
+    assert.equal(quotaCalls, 1)
+
+    // Scope change while active: refreshes context, skips quota (refreshOnScopeChange: false).
+    bus.applyWorkspaceContext({ workspaceId: 'ws-2', displayName: 'Two' })
+    await flushMicrotasks()
+    assert.equal(contextCalls, 2)
+    assert.equal(quotaCalls, 1)
+
+    ac.abort()
+    await p
+    scheduler.dispose()
+  })
+})

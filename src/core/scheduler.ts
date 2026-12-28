@@ -1,0 +1,392 @@
+import type { BlockCollector, BlockId, Unsubscribe } from './block-contract.ts'
+import type { ContextBus } from './context-bus.ts'
+import type { FaultIsolator } from './fault-isolator.ts'
+import {
+  PRESENCE_POLL_MS,
+  PRESENCE_TTL_MS,
+  type PresenceRequest,
+  type PresenceResponse
+} from './ipc.ts'
+
+export const DEFAULT_IDLE_THRESHOLD_MS = 5 * 60_000
+
+export interface BlockSchedulerOptions {
+  readonly now?: () => number
+  readonly presenceTtlMs?: number
+  readonly defaultPollMs?: number
+  readonly idleThresholdMs?: number
+}
+
+interface LeaseRecord {
+  readonly clientId: string
+  readonly leaseGeneration: number
+  ttlTimer: ReturnType<typeof setTimeout>
+}
+
+interface PendingPresence {
+  readonly resolve: (res: PresenceResponse) => void
+  readonly clientId: string
+  readonly leaseGeneration: number
+  readonly pollTimer: ReturnType<typeof setTimeout>
+  readonly cleanup: () => void
+}
+
+/**
+ * Coordinates block polling, ui.presence lease-based panel sleep, and
+ * idle backoff for keep-alive blocks when no panel is open.
+ */
+export class BlockScheduler {
+  private readonly bus: ContextBus
+  private readonly isolator: FaultIsolator
+  private readonly now: () => number
+  private readonly presenceTtlMs: number
+  private readonly defaultPollMs: number
+  private readonly idleThresholdMs: number
+  private readonly leases = new Map<string, LeaseRecord>()
+  private readonly pendingPresences = new Set<PendingPresence>()
+  private readonly blockTimers = new Map<BlockId, ReturnType<typeof setTimeout>>()
+  private readonly blockIntervals = new Map<BlockId, number>()
+  private readonly unsubscribes: Unsubscribe[] = []
+  private idleCheckTimer: ReturnType<typeof setTimeout> | null = null
+  private lastActivityAt: number
+  private disposed = false
+
+  constructor(
+    bus: ContextBus,
+    isolator: FaultIsolator,
+    options: BlockSchedulerOptions = {}
+  ) {
+    this.bus = bus
+    this.isolator = isolator
+    this.now = options.now ?? (() => Date.now())
+    this.presenceTtlMs = options.presenceTtlMs ?? PRESENCE_TTL_MS
+    this.defaultPollMs = options.defaultPollMs ?? PRESENCE_POLL_MS
+    this.idleThresholdMs = options.idleThresholdMs ?? DEFAULT_IDLE_THRESHOLD_MS
+    this.lastActivityAt = this.now()
+
+    this.unsubscribes.push(
+      this.bus.onScopeChange(() => {
+        if (this.disposed) {
+          return
+        }
+        this.recordActivity()
+        if (!this.isPanelActive()) {
+          return
+        }
+        for (const collector of this.isolator.getCollectors()) {
+          if (collector.refreshOnScopeChange !== false) {
+            void this.isolator.collect(collector.id)
+          }
+        }
+      })
+    )
+  }
+
+  register<T>(collector: BlockCollector<T>): void {
+    this.isolator.register(collector)
+    if (!this.disposed) {
+      this.syncBlockTimer(collector)
+      this.syncIdleCheckTimer()
+    }
+  }
+
+  start(): void {
+    if (this.disposed) {
+      return
+    }
+    const active = this.isPanelActive()
+    for (const collector of this.isolator.getCollectors()) {
+      if (active || collector.keepAliveWhenPanelClosed === true) {
+        void this.isolator.collect(collector.id)
+      }
+      this.syncBlockTimer(collector)
+    }
+    this.syncIdleCheckTimer()
+  }
+
+  isPanelActive(): boolean {
+    return this.leases.size > 0
+  }
+
+  getActivePanelCount(): number {
+    return this.leases.size
+  }
+
+  getBlockPollInterval(blockId: BlockId): number | null {
+    const collector = this.isolator.getCollector(blockId)
+    return collector ? this.resolvePollInterval(collector) : null
+  }
+
+  recordActivity(): void {
+    if (this.disposed) {
+      return
+    }
+    this.lastActivityAt = this.now()
+    if (!this.isPanelActive()) {
+      for (const collector of this.isolator.getCollectors()) {
+        if (
+          collector.keepAliveWhenPanelClosed === true &&
+          this.blockIntervals.get(collector.id) !== this.resolvePollInterval(collector)
+        ) {
+          this.syncBlockTimer(collector)
+        }
+      }
+      this.syncIdleCheckTimer()
+    }
+  }
+
+  handlePresence(
+    req: PresenceRequest,
+    callerId: string,
+    signal: AbortSignal
+  ): Promise<PresenceResponse> {
+    const key = callerId.trim() || req.clientId
+
+    if (this.disposed || signal.aborted) {
+      return Promise.resolve({
+        ok: true,
+        clientId: req.clientId,
+        leaseGeneration: req.leaseGeneration,
+        activePanels: this.leases.size
+      })
+    }
+
+    const existing = this.leases.get(key)
+    if (existing && req.leaseGeneration < existing.leaseGeneration) {
+      // Ignore delayed request from an older generation so it cannot regress the lease.
+      return Promise.resolve({
+        ok: true,
+        clientId: req.clientId,
+        leaseGeneration: req.leaseGeneration,
+        activePanels: this.leases.size
+      })
+    }
+
+    const wasEmpty = this.leases.size === 0
+    if (existing) {
+      clearTimeout(existing.ttlTimer)
+    }
+
+    const lease: LeaseRecord = {
+      clientId: req.clientId,
+      leaseGeneration: req.leaseGeneration,
+      ttlTimer: undefined as unknown as ReturnType<typeof setTimeout>
+    }
+    lease.ttlTimer = setTimeout(() => {
+      if (this.leases.get(key) === lease) {
+        this.removeLease(key)
+      }
+    }, this.presenceTtlMs)
+    this.leases.set(key, lease)
+
+    if (wasEmpty) {
+      this.onPanelWake()
+    }
+
+    const pollMs =
+      req.pollMs !== undefined
+        ? Math.max(1, Math.min(20_000, Math.floor(req.pollMs)))
+        : this.defaultPollMs
+
+    return new Promise<PresenceResponse>((resolve) => {
+      let settled = false
+
+      const finish = () => {
+        if (settled) {
+          return
+        }
+        settled = true
+        clearTimeout(pending.pollTimer)
+        signal.removeEventListener('abort', onAbort)
+        this.pendingPresences.delete(pending)
+        resolve({
+          ok: true,
+          clientId: req.clientId,
+          leaseGeneration: req.leaseGeneration,
+          activePanels: this.leases.size
+        })
+      }
+
+      const onAbort = () => {
+        const current = this.leases.get(key)
+        if (current && current.leaseGeneration === req.leaseGeneration) {
+          this.removeLease(key)
+        }
+        finish()
+      }
+
+      const pending: PendingPresence = {
+        resolve,
+        clientId: req.clientId,
+        leaseGeneration: req.leaseGeneration,
+        pollTimer: setTimeout(finish, pollMs),
+        cleanup: () => {
+          clearTimeout(pending.pollTimer)
+          signal.removeEventListener('abort', onAbort)
+        }
+      }
+
+      this.pendingPresences.add(pending)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return
+    }
+    this.disposed = true
+
+    for (const timer of this.blockTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.blockTimers.clear()
+    this.blockIntervals.clear()
+
+    if (this.idleCheckTimer !== null) {
+      clearTimeout(this.idleCheckTimer)
+      this.idleCheckTimer = null
+    }
+
+    for (const lease of this.leases.values()) {
+      clearTimeout(lease.ttlTimer)
+    }
+    this.leases.clear()
+
+    for (const pending of this.pendingPresences) {
+      pending.cleanup()
+      pending.resolve({
+        ok: true,
+        clientId: pending.clientId,
+        leaseGeneration: pending.leaseGeneration,
+        activePanels: 0
+      })
+    }
+    this.pendingPresences.clear()
+
+    while (this.unsubscribes.length > 0) {
+      const unsub = this.unsubscribes.pop()
+      try {
+        unsub?.()
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  private removeLease(key: string): void {
+    const existing = this.leases.get(key)
+    if (!existing) {
+      return
+    }
+    clearTimeout(existing.ttlTimer)
+    this.leases.delete(key)
+    if (this.leases.size === 0) {
+      this.onPanelSleep()
+    }
+  }
+
+  private onPanelWake(): void {
+    this.lastActivityAt = this.now()
+    if (this.idleCheckTimer !== null) {
+      clearTimeout(this.idleCheckTimer)
+      this.idleCheckTimer = null
+    }
+    for (const collector of this.isolator.getCollectors()) {
+      void this.isolator.collect(collector.id)
+      this.syncBlockTimer(collector)
+    }
+  }
+
+  private onPanelSleep(): void {
+    for (const collector of this.isolator.getCollectors()) {
+      this.syncBlockTimer(collector)
+    }
+    this.syncIdleCheckTimer()
+  }
+
+  private resolvePollInterval(collector: BlockCollector): number | null {
+    const activeInterval = collector.pollIntervalMs
+    if (activeInterval === undefined || activeInterval <= 0) {
+      return null
+    }
+    if (this.isPanelActive()) {
+      return activeInterval
+    }
+    if (collector.keepAliveWhenPanelClosed !== true) {
+      return null
+    }
+    const idleInterval = collector.idlePollIntervalMs
+    if (idleInterval !== undefined && idleInterval > 0) {
+      if (this.now() - this.lastActivityAt >= this.idleThresholdMs) {
+        return idleInterval
+      }
+    }
+    return activeInterval
+  }
+
+  private syncBlockTimer(collector: BlockCollector): void {
+    const existing = this.blockTimers.get(collector.id)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+      this.blockTimers.delete(collector.id)
+      this.blockIntervals.delete(collector.id)
+    }
+    if (this.disposed) {
+      return
+    }
+    const intervalMs = this.resolvePollInterval(collector)
+    if (intervalMs === null) {
+      return
+    }
+    const timer = setTimeout(() => {
+      this.blockTimers.delete(collector.id)
+      this.blockIntervals.delete(collector.id)
+      if (this.disposed) {
+        return
+      }
+      void this.isolator.collect(collector.id)
+      this.syncBlockTimer(collector)
+    }, intervalMs)
+    this.blockTimers.set(collector.id, timer)
+    this.blockIntervals.set(collector.id, intervalMs)
+  }
+
+  private syncIdleCheckTimer(): void {
+    if (this.idleCheckTimer !== null) {
+      clearTimeout(this.idleCheckTimer)
+      this.idleCheckTimer = null
+    }
+    if (this.disposed || this.isPanelActive()) {
+      return
+    }
+    const hasIdleCapableKeepAlive = this.isolator
+      .getCollectors()
+      .some(
+        (c) =>
+          c.keepAliveWhenPanelClosed === true &&
+          c.pollIntervalMs !== undefined &&
+          c.pollIntervalMs > 0 &&
+          c.idlePollIntervalMs !== undefined &&
+          c.idlePollIntervalMs > 0
+      )
+    if (!hasIdleCapableKeepAlive) {
+      return
+    }
+    const remaining = this.idleThresholdMs - (this.now() - this.lastActivityAt)
+    if (remaining <= 0) {
+      return
+    }
+    this.idleCheckTimer = setTimeout(() => {
+      this.idleCheckTimer = null
+      if (this.disposed || this.isPanelActive()) {
+        return
+      }
+      for (const collector of this.isolator.getCollectors()) {
+        if (collector.keepAliveWhenPanelClosed === true) {
+          this.syncBlockTimer(collector)
+        }
+      }
+    }, remaining)
+  }
+}

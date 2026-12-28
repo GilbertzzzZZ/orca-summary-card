@@ -1,0 +1,275 @@
+/* Orca Summary Card — native theme-aware styles (light & dark compatible). */
+
+:root {
+  color-scheme: dark;
+  --sc-bg: var(--orca-background, #111317);
+  --sc-fg: var(--orca-foreground, #e6e8ec);
+  --sc-muted-fg: var(--orca-muted-foreground, #9aa1ad);
+  --sc-card-bg: var(--orca-card, rgba(255, 255, 255, 0.03));
+  --sc-border: var(--orca-border, rgba(255, 255, 255, 0.1));
+  --sc-accent: var(--orca-accent, #5ea1ff);
+  --sc-surface-hover: rgba(255, 255, 255, 0.07);
+  --sc-track-bg: rgba(255, 255, 255, 0.12);
+  --sc-warning: #e0a63b;
+  --sc-warning-bg: rgba(224, 166, 59, 0.14);
+  --sc-warning-border: rgba(224, 166, 59, 0.38);
+  --sc-danger: #e5534b;
+  --sc-danger-bg: rgba(229, 83, 75, 0.14);
+  --sc-danger-border: rgba(229, 83, 75, 0.4);
+  --sc-marker: rgba(255, 255, 255, 0.88);
+  --sc-radius: 6px;
+  --sc-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+html.light {
+  color-scheme: light;
+  --sc-bg: var(--orca-background, #ffffff);
+  --sc-fg: var(--orca-foreground, #1a1d23);
+  --sc-muted-fg: var(--orca-muted-foreground, #5f6672);
+  --sc-card-bg: var(--orca-card, rgba(0, 0, 0, 0.02));
+  --sc-border: var(--orca-border, rgba(0, 0, 0, 0.12));
+  --sc-accent: var(--orca-accent, #1f6feb);
+  --sc-surface-hover: rgba(0, 0, 0, 0.06);
+  --sc-track-bg: rgba(0, 0, 0, 0.1);
+  --sc-warning: #9a6700;
+  --sc-warning-bg: rgba(154, 103, 0, 0.1);
+  --sc-warning-border: rgba(154, 103, 0, 0.32);
+  --sc-danger: #cf222e;
+  --sc-danger-bg: rgba(207, 34, 46, 0.09);
+  --sc-danger-border: rgba(207, 34, 46, 0.3);
+  --sc-marker: rgba(26, 29, 35, 0.85);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--sc-bg);
+  color: var(--sc-fg);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font-size: 12px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.sc-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+/* Independent block shell */
+.sc-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--sc-card-bg);
+  border: 1px solid var(--sc-border);
+  border-radius: var(--sc-radius);
+  min-width: 0;
+}
+
+.sc-block[hidden] {
+  display: none;
+}
+
+.sc-block-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sc-block-title {
+  margin: 0;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sc-muted-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sc-block-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.sc-block-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sc-block-error,
+.sc-block-degraded {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.sc-block-error {
+  color: var(--sc-danger);
+  background: var(--sc-danger-bg);
+  border: 1px solid var(--sc-danger-border);
+}
+
+.sc-block-degraded {
+  color: var(--sc-warning);
+  background: var(--sc-warning-bg);
+  border: 1px solid var(--sc-warning-border);
+}
+
+.sc-status-message {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.sc-retry-btn {
+  appearance: none;
+  flex-shrink: 0;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--sc-fg);
+  background: transparent;
+  border: 1px solid var(--sc-border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.sc-retry-btn:hover {
+  background: var(--sc-surface-hover);
+}
+
+.sc-retry-btn:focus-visible {
+  outline: 2px solid var(--sc-accent);
+  outline-offset: 1px;
+}
+
+.sc-panel-notice {
+  padding: 6px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--sc-warning);
+  background: var(--sc-warning-bg);
+  border: 1px solid var(--sc-warning-border);
+}
+
+.sc-placeholder {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sc-placeholder-meta {
+  font-size: 11px;
+  color: var(--sc-muted-fg);
+  overflow-wrap: anywhere;
+}
+
+.sc-placeholder-pre {
+  margin: 0;
+  padding: 4px 6px;
+  font-family: var(--sc-font-mono);
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--sc-fg);
+  background: var(--sc-bg);
+  border: 1px solid var(--sc-border);
+  border-radius: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 96px;
+  overflow: auto;
+}
+
+/* Shared MeterBar component (Quota & Machine blocks) */
+.sc-meter-row {
+  display: grid;
+  grid-template-columns: minmax(56px, auto) minmax(48px, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.sc-meter-label {
+  color: var(--sc-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sc-meter-track {
+  position: relative;
+  height: 8px;
+  width: 100%;
+  min-width: 36px;
+  background: var(--sc-track-bg);
+  border-radius: 4px;
+  overflow: visible;
+}
+
+.sc-meter-fill {
+  height: 100%;
+  border-radius: 4px;
+  background: var(--sc-accent);
+  transition: width 120ms ease-out;
+}
+
+.sc-meter-row.sc-tone-normal .sc-meter-fill {
+  background: var(--sc-accent);
+}
+
+.sc-meter-row.sc-tone-warning .sc-meter-fill {
+  background: var(--sc-warning);
+}
+
+.sc-meter-row.sc-tone-danger .sc-meter-fill {
+  background: var(--sc-danger);
+}
+
+.sc-meter-marker {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--sc-marker);
+  border-radius: 1px;
+  pointer-events: none;
+}
+
+.sc-meter-value {
+  font-family: var(--sc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--sc-muted-fg);
+  white-space: nowrap;
+  text-align: right;
+}

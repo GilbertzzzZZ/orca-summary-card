@@ -1,0 +1,778 @@
+import type { JsonValue } from 'orca/host'
+import {
+  PANEL_BLOCK_IDS,
+  isBlockId,
+  type ActiveScope,
+  type BlockId,
+  type BlockSnapshot,
+  type BlockView,
+  type BlockViewHelpers
+} from '../core/block-contract.ts'
+import {
+  IPC_EVENTS,
+  IPC_METHODS,
+  PRESENCE_POLL_MS,
+  PRESENCE_REQUEST_TIMEOUT_MS,
+  type BlockRefreshResponse,
+  type BlockUpdatedEvent,
+  type ScopeChangedEvent,
+  type SnapshotGetAllResponse
+} from '../core/ipc.ts'
+
+const DEFAULT_RETRY_BACKOFF_MS = 1_000
+const DEFAULT_MAX_RETRY_BACKOFF_MS = 10_000
+const MAX_PLACEHOLDER_JSON_CHARS = 600
+const STYLESHEET_ATTR = 'data-summary-card-styles'
+
+const BLOCK_TITLES: Readonly<Record<BlockId, string>> = {
+  context: 'Context',
+  'workspace-repos': 'Workspace Repos',
+  'issues-and-prs': 'Issues & PRs',
+  'tasks-and-threads': 'Tasks & Threads',
+  quota: 'Quota',
+  machine: 'Machine',
+  'status-bar': 'Status Bar'
+}
+
+export interface PanelDisposable {
+  dispose(): void
+}
+
+export interface PanelBridge {
+  request(
+    name: string,
+    input?: JsonValue,
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ): Promise<unknown>
+  on(event: string, handler: (payload: unknown) => void): PanelDisposable
+}
+
+export interface PanelStorage {
+  get(key: string): Promise<JsonValue | null>
+  set(key: string, value: JsonValue): Promise<void>
+}
+
+export type OpenExternalFn = (
+  url: string
+) => Promise<{ opened: boolean; reason?: 'cancelled' | 'consent-unavailable' }>
+
+export interface PanelShellOptions {
+  readonly rootElement: HTMLElement
+  readonly bridge: PanelBridge
+  readonly views?: Readonly<Partial<Record<BlockId, BlockView<any>>>>
+  readonly documentRef?: Document
+  readonly storage?: PanelStorage
+  readonly openExternal?: OpenExternalFn
+  readonly blockIds?: readonly BlockId[]
+  readonly clientId?: string
+  readonly pollMs?: number
+  readonly presenceTimeoutMs?: number
+  readonly retryBackoffMs?: number
+  readonly maxRetryBackoffMs?: number
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+}
+
+interface RenderedStamp {
+  readonly generation: number
+  readonly version: number
+  readonly scopeKey: string
+}
+
+interface BlockElements {
+  readonly section: HTMLElement
+  readonly title: HTMLElement
+  readonly body: HTMLElement
+}
+
+/**
+ * Thin native-DOM panel shell hosting independent per-block error boundaries,
+ * generation/version staleness protection, and the `ui.presence` lease loop.
+ */
+export class PanelShell {
+  private readonly rootElement: HTMLElement
+  private readonly bridge: PanelBridge
+  private readonly views: Readonly<Partial<Record<BlockId, BlockView<any>>>>
+  private readonly doc: Document
+  private readonly storage?: PanelStorage
+  private readonly openExternalFn?: OpenExternalFn
+  private readonly blockIds: readonly BlockId[]
+  private readonly clientId: string
+  private readonly pollMs: number
+  private readonly presenceTimeoutMs: number
+  private readonly initialBackoffMs: number
+  private readonly maxBackoffMs: number
+  private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>
+
+  private readonly blockElements = new Map<BlockId, BlockElements>()
+  private readonly lastRendered = new Map<BlockId, RenderedStamp>()
+  private readonly subscriptions: PanelDisposable[] = []
+  private readonly helpers: BlockViewHelpers
+
+  private noticeEl: HTMLElement | null = null
+  private currentScope: ActiveScope | null = null
+  private started = false
+  private disposed = false
+  private leaseGeneration = 0
+  private presenceAbort: AbortController | null = null
+  private presenceLoopPromise: Promise<void> | null = null
+
+  constructor(options: PanelShellOptions) {
+    this.rootElement = options.rootElement
+    this.bridge = options.bridge
+    this.views = options.views ?? {}
+    this.doc = options.documentRef ?? globalThis.document
+    this.storage = options.storage
+    this.openExternalFn = options.openExternal
+    this.blockIds = options.blockIds ?? PANEL_BLOCK_IDS
+    this.clientId = options.clientId ?? createClientId()
+    this.pollMs = options.pollMs ?? PRESENCE_POLL_MS
+    this.presenceTimeoutMs = options.presenceTimeoutMs ?? PRESENCE_REQUEST_TIMEOUT_MS
+    this.initialBackoffMs = options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS
+    this.maxBackoffMs = options.maxRetryBackoffMs ?? DEFAULT_MAX_RETRY_BACKOFF_MS
+    this.sleepFn = options.sleep ?? defaultSleep
+
+    this.helpers = {
+      // Must call openExternal synchronously inside the user-gesture stack (never via Worker).
+      openExternal: (url: string) => {
+        if (!this.openExternalFn) {
+          return Promise.resolve({ opened: false, reason: 'consent-unavailable' })
+        }
+        return this.openExternalFn(url)
+      },
+      requestRefresh: (blockId: BlockId) => this.requestBlockRefresh(blockId),
+      getStorage: async <T = unknown>(key: string): Promise<T | null> => {
+        if (!this.storage) {
+          return null
+        }
+        const value = await this.storage.get(key)
+        return value as T | null
+      },
+      setStorage: async (key: string, value: unknown): Promise<void> => {
+        if (!this.storage) {
+          return
+        }
+        await this.storage.set(key, value as JsonValue)
+      }
+    }
+
+    this.rootElement.className = 'sc-root'
+    for (const blockId of this.blockIds) {
+      this.ensureBlockSection(blockId)
+    }
+  }
+
+  getHelpers(): BlockViewHelpers {
+    return this.helpers
+  }
+
+  getClientId(): string {
+    return this.clientId
+  }
+
+  getCurrentScope(): ActiveScope | null {
+    return this.currentScope
+  }
+
+  getLastRendered(blockId: BlockId): RenderedStamp | null {
+    return this.lastRendered.get(blockId) ?? null
+  }
+
+  async start(): Promise<void> {
+    if (this.started || this.disposed) {
+      return
+    }
+    this.started = true
+
+    // Subscribe before reading initial snapshots so concurrent pushes are not missed.
+    this.subscriptions.push(
+      this.bridge.on(IPC_EVENTS.BLOCK_UPDATED, (payload) => {
+        const snapshot = extractBlockUpdatedSnapshot(payload)
+        if (snapshot) {
+          this.renderBlock(snapshot.blockId, snapshot)
+        }
+      })
+    )
+    this.subscriptions.push(
+      this.bridge.on(IPC_EVENTS.SCOPE_CHANGED, (payload) => {
+        const scope = extractScopeChanged(payload)
+        if (scope && (!this.currentScope || scope.generation >= this.currentScope.generation)) {
+          this.currentScope = scope
+        }
+      })
+    )
+
+    // Long-poll presence loop runs independently in the background.
+    this.presenceLoopPromise = this.runPresenceLoop()
+
+    await this.loadInitialSnapshots()
+  }
+
+  async loadInitialSnapshots(): Promise<void> {
+    if (this.disposed) {
+      return
+    }
+    try {
+      const raw = await this.bridge.request(IPC_METHODS.SNAPSHOT_GET_ALL)
+      if (this.disposed) {
+        return
+      }
+      const response = extractSnapshotGetAllResponse(raw)
+      if (!response) {
+        this.showNotice('Invalid snapshot response from worker.')
+        return
+      }
+      this.clearNotice()
+      if (
+        response.scope &&
+        (!this.currentScope || response.scope.generation >= this.currentScope.generation)
+      ) {
+        this.currentScope = response.scope
+      }
+      for (const blockId of this.blockIds) {
+        const snapshot = response.snapshots[blockId]
+        if (snapshot) {
+          this.renderBlock(blockId, snapshot)
+        }
+      }
+    } catch (err) {
+      if (this.disposed) {
+        return
+      }
+      this.showNotice(`Failed to load summary card: ${formatErrorMessage(err)}`)
+    }
+  }
+
+  async requestBlockRefresh(blockId: BlockId): Promise<void> {
+    if (this.disposed) {
+      return
+    }
+    try {
+      const raw = await this.bridge.request(IPC_METHODS.BLOCK_REFRESH, { blockId })
+      if (this.disposed) {
+        return
+      }
+      const response = extractBlockRefreshResponse(raw)
+      if (response?.snapshot) {
+        this.renderBlock(response.snapshot.blockId, response.snapshot, { allowSameVersion: true })
+        return
+      }
+      if (response && !response.ok) {
+        const section = this.blockElements.get(blockId)
+        if (section) {
+          this.renderStatusCard(
+            blockId,
+            section.body,
+            'error',
+            response.error ?? 'Block refresh failed'
+          )
+          section.section.setAttribute('data-status', 'error')
+        }
+      }
+    } catch (err) {
+      if (this.disposed) {
+        return
+      }
+      const section = this.blockElements.get(blockId)
+      if (section) {
+        this.renderStatusCard(blockId, section.body, 'error', formatErrorMessage(err))
+        section.section.setAttribute('data-status', 'error')
+      }
+    }
+  }
+
+  /**
+   * Renders one block inside its own DOM error boundary while rejecting stale
+   * generation/version snapshots so out-of-order pushes never overwrite newer state.
+   */
+  renderBlock(
+    blockId: BlockId,
+    snapshot: BlockSnapshot,
+    options?: { allowSameVersion?: boolean }
+  ): boolean {
+    if (this.disposed || !this.blockIds.includes(blockId)) {
+      return false
+    }
+    if (!this.shouldAcceptSnapshot(blockId, snapshot, options?.allowSameVersion === true)) {
+      return false
+    }
+
+    const elements = this.ensureBlockSection(blockId)
+    this.lastRendered.set(blockId, {
+      generation: snapshot.generation,
+      version: snapshot.version,
+      scopeKey: snapshot.scopeKey
+    })
+
+    const view = this.views[blockId]
+    elements.title.textContent = view?.title ?? BLOCK_TITLES[blockId]
+
+    if (snapshot.status === 'hidden') {
+      clearChildren(elements.body)
+      setSectionHidden(elements.section, true)
+      elements.section.setAttribute('data-status', 'hidden')
+      return true
+    }
+
+    setSectionHidden(elements.section, false)
+    elements.section.setAttribute('data-status', snapshot.status)
+    clearChildren(elements.body)
+
+    if (snapshot.status === 'error') {
+      this.renderStatusCard(
+        blockId,
+        elements.body,
+        'error',
+        snapshot.errorMessage ?? 'Block unavailable'
+      )
+      return true
+    }
+
+    if (snapshot.status === 'degraded' && snapshot.data === null) {
+      this.renderStatusCard(
+        blockId,
+        elements.body,
+        'degraded',
+        snapshot.degradedReason ?? snapshot.errorMessage ?? 'Block degraded'
+      )
+      return true
+    }
+
+    if (snapshot.status === 'degraded' && snapshot.degradedReason) {
+      this.appendStatusCard(blockId, elements.body, 'degraded', snapshot.degradedReason)
+    }
+
+    if (!view) {
+      this.renderPlaceholder(elements.body, snapshot)
+      return true
+    }
+
+    try {
+      view.render(elements.body, snapshot, this.helpers)
+      return true
+    } catch (err) {
+      clearChildren(elements.body)
+      elements.section.setAttribute('data-status', 'error')
+      this.renderStatusCard(
+        blockId,
+        elements.body,
+        'error',
+        `Render failed: ${formatErrorMessage(err)}`
+      )
+      return false
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return
+    }
+    this.disposed = true
+
+    if (this.presenceAbort) {
+      this.presenceAbort.abort()
+      this.presenceAbort = null
+    }
+
+    while (this.subscriptions.length > 0) {
+      const sub = this.subscriptions.pop()
+      try {
+        sub?.dispose()
+      } catch {
+        // Ignore listener teardown failures so remaining disposables still run.
+      }
+    }
+  }
+
+  getPresenceLoopPromise(): Promise<void> | null {
+    return this.presenceLoopPromise
+  }
+
+  private shouldAcceptSnapshot(
+    blockId: BlockId,
+    snapshot: BlockSnapshot,
+    allowSameVersion: boolean
+  ): boolean {
+    const prev = this.lastRendered.get(blockId)
+    if (!prev) {
+      return true
+    }
+    if (snapshot.generation < prev.generation) {
+      return false
+    }
+    if (snapshot.generation === prev.generation) {
+      if (snapshot.version < prev.version) {
+        return false
+      }
+      if (!allowSameVersion && snapshot.version === prev.version) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private ensureBlockSection(blockId: BlockId): BlockElements {
+    const existing = this.blockElements.get(blockId)
+    if (existing) {
+      return existing
+    }
+
+    const section = this.doc.createElement('section')
+    section.className = 'sc-block'
+    section.setAttribute('data-block-id', blockId)
+    section.setAttribute('data-status', 'hidden')
+    setSectionHidden(section, true)
+
+    const header = this.doc.createElement('header')
+    header.className = 'sc-block-header'
+
+    const title = this.doc.createElement('h3')
+    title.className = 'sc-block-title'
+    title.textContent = this.views[blockId]?.title ?? BLOCK_TITLES[blockId]
+    header.appendChild(title)
+
+    const body = this.doc.createElement('div')
+    body.className = 'sc-block-body'
+
+    section.appendChild(header)
+    section.appendChild(body)
+    this.rootElement.appendChild(section)
+
+    const entry: BlockElements = { section, title, body }
+    this.blockElements.set(blockId, entry)
+    return entry
+  }
+
+  private renderStatusCard(
+    blockId: BlockId,
+    container: HTMLElement,
+    kind: 'error' | 'degraded',
+    message: string
+  ): void {
+    clearChildren(container)
+    this.appendStatusCard(blockId, container, kind, message)
+  }
+
+  private appendStatusCard(
+    blockId: BlockId,
+    container: HTMLElement,
+    kind: 'error' | 'degraded',
+    message: string
+  ): void {
+    const box = this.doc.createElement('div')
+    box.className = kind === 'error' ? 'sc-block-error' : 'sc-block-degraded'
+    box.setAttribute('role', kind === 'error' ? 'alert' : 'status')
+
+    const textEl = this.doc.createElement('span')
+    textEl.className = 'sc-status-message'
+    textEl.textContent = message
+
+    const retryBtn = this.doc.createElement('button')
+    retryBtn.className = 'sc-retry-btn'
+    retryBtn.setAttribute('type', 'button')
+    retryBtn.setAttribute('data-action', 'retry')
+    retryBtn.setAttribute('data-block-id', blockId)
+    retryBtn.textContent = 'Retry'
+    retryBtn.addEventListener('click', () => {
+      void this.helpers.requestRefresh(blockId)
+    })
+
+    box.appendChild(textEl)
+    box.appendChild(retryBtn)
+    container.appendChild(box)
+  }
+
+  private renderPlaceholder(container: HTMLElement, snapshot: BlockSnapshot): void {
+    const wrap = this.doc.createElement('div')
+    wrap.className = 'sc-placeholder'
+
+    const meta = this.doc.createElement('div')
+    meta.className = 'sc-placeholder-meta'
+    meta.textContent = `scope ${snapshot.scopeKey} · gen ${snapshot.generation} · v${snapshot.version}`
+    wrap.appendChild(meta)
+
+    if (snapshot.data !== null && snapshot.data !== undefined) {
+      const pre = this.doc.createElement('pre')
+      pre.className = 'sc-placeholder-pre'
+      pre.textContent = safePreviewText(snapshot.data)
+      wrap.appendChild(pre)
+    }
+
+    container.appendChild(wrap)
+  }
+
+  private showNotice(message: string): void {
+    if (!this.noticeEl) {
+      const el = this.doc.createElement('div')
+      el.className = 'sc-panel-notice'
+      el.setAttribute('role', 'status')
+      this.noticeEl = el
+      if (this.rootElement.firstChild) {
+        this.rootElement.insertBefore(el, this.rootElement.firstChild)
+      } else {
+        this.rootElement.appendChild(el)
+      }
+    }
+    this.noticeEl.textContent = message
+  }
+
+  private clearNotice(): void {
+    if (this.noticeEl && this.noticeEl.parentNode) {
+      this.noticeEl.parentNode.removeChild(this.noticeEl)
+    }
+    this.noticeEl = null
+  }
+
+  private async runPresenceLoop(): Promise<void> {
+    let backoffMs = this.initialBackoffMs
+
+    while (!this.disposed) {
+      const currentLease = this.leaseGeneration
+      const controller = new AbortController()
+      this.presenceAbort = controller
+
+      try {
+        await this.bridge.request(
+          IPC_METHODS.PRESENCE,
+          {
+            clientId: this.clientId,
+            leaseGeneration: currentLease,
+            pollMs: this.pollMs
+          },
+          {
+            signal: controller.signal,
+            timeoutMs: this.presenceTimeoutMs
+          }
+        )
+        if (this.disposed) {
+          break
+        }
+        this.leaseGeneration = currentLease + 1
+        backoffMs = this.initialBackoffMs
+        // Renew immediately after a normal long-poll return.
+      } catch {
+        if (this.disposed) {
+          break
+        }
+        this.leaseGeneration = currentLease + 1
+        try {
+          await this.sleepFn(backoffMs, controller.signal)
+        } catch {
+          break
+        }
+        backoffMs = Math.min(backoffMs * 2, this.maxBackoffMs)
+      } finally {
+        if (this.presenceAbort === controller) {
+          this.presenceAbort = null
+        }
+      }
+    }
+  }
+}
+
+export function ensureStylesheet(doc: Document, href?: string): HTMLLinkElement | null {
+  const head = doc.head
+  if (!head) {
+    return null
+  }
+  const existing = doc.querySelector?.(`link[${STYLESHEET_ATTR}="true"]`)
+  if (existing) {
+    return existing as HTMLLinkElement
+  }
+
+  const link = doc.createElement('link') as HTMLLinkElement
+  link.setAttribute('rel', 'stylesheet')
+  link.setAttribute('href', href ?? resolveStylesheetHref())
+  link.setAttribute(STYLESHEET_ATTR, 'true')
+  head.appendChild(link)
+  return link
+}
+
+export function mountPanel(views?: Readonly<Partial<Record<BlockId, BlockView<any>>>>): PanelShell | null {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return null
+  }
+  const orcaApi = (window as unknown as { orca?: typeof orca }).orca
+  if (!orcaApi?.plugin) {
+    return null
+  }
+
+  ensureStylesheet(document)
+
+  const root = document.getElementById('summary-card-root') ?? createRootElement(document)
+  const openExternal: OpenExternalFn | undefined = orcaApi.shell
+    ? (url: string) => orcaApi.shell!.openExternal(url)
+    : undefined
+
+  const shell = new PanelShell({
+    rootElement: root,
+    bridge: orcaApi.plugin,
+    views,
+    documentRef: document,
+    storage: orcaApi.storage,
+    openExternal
+  })
+
+  const teardown = (): void => {
+    shell.dispose()
+  }
+  window.addEventListener('pagehide', teardown, { once: true })
+
+  void shell.start()
+  return shell
+}
+
+function createRootElement(doc: Document): HTMLElement {
+  const root = doc.createElement('main')
+  root.setAttribute('id', 'summary-card-root')
+  root.className = 'sc-root'
+  doc.body.appendChild(root)
+  return root
+}
+
+function resolveStylesheetHref(): string {
+  try {
+    return new URL('./styles.css', import.meta.url).href
+  } catch {
+    return './styles.css'
+  }
+}
+
+function setSectionHidden(section: HTMLElement, hidden: boolean): void {
+  section.hidden = hidden
+  if (hidden) {
+    section.setAttribute('hidden', '')
+  } else {
+    section.removeAttribute('hidden')
+  }
+}
+
+function clearChildren(el: HTMLElement): void {
+  while (el.firstChild) {
+    el.removeChild(el.firstChild)
+  }
+}
+
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) {
+    return err.message
+  }
+  const text = String(err)
+  return text.length > 0 ? text : 'Unknown error'
+}
+
+function safePreviewText(data: unknown): string {
+  try {
+    const raw = typeof data === 'string' ? data : JSON.stringify(data, null, 2)
+    if (typeof raw !== 'string') {
+      return ''
+    }
+    return raw.length > MAX_PLACEHOLDER_JSON_CHARS
+      ? `${raw.slice(0, MAX_PLACEHOLDER_JSON_CHARS)}…`
+      : raw
+  } catch {
+    return '[unserializable data]'
+  }
+}
+
+function createClientId(): string {
+  const randomPart =
+    typeof globalThis.crypto?.randomUUID === 'function'
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  return `panel-${randomPart}`
+}
+
+function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new Error('aborted'))
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(new Error('aborted'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isBlockSnapshot(value: unknown): value is BlockSnapshot {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const rec = value as Record<string, unknown>
+  return (
+    isBlockId(rec.blockId) &&
+    (rec.status === 'ready' ||
+      rec.status === 'hidden' ||
+      rec.status === 'degraded' ||
+      rec.status === 'error') &&
+    typeof rec.scopeKey === 'string' &&
+    typeof rec.generation === 'number' &&
+    typeof rec.version === 'number' &&
+    typeof rec.updatedAt === 'number'
+  )
+}
+
+function extractBlockUpdatedSnapshot(payload: unknown): BlockSnapshot | null {
+  if (typeof payload !== 'object' || payload === null) {
+    return null
+  }
+  const maybe = (payload as Partial<BlockUpdatedEvent>).snapshot
+  return isBlockSnapshot(maybe) ? maybe : null
+}
+
+function extractScopeChanged(payload: unknown): ActiveScope | null {
+  if (typeof payload !== 'object' || payload === null) {
+    return null
+  }
+  const scope = (payload as Partial<ScopeChangedEvent>).scope
+  if (
+    typeof scope === 'object' &&
+    scope !== null &&
+    typeof scope.scopeKey === 'string' &&
+    typeof scope.generation === 'number'
+  ) {
+    return scope
+  }
+  return null
+}
+
+function extractSnapshotGetAllResponse(raw: unknown): SnapshotGetAllResponse | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.snapshots !== 'object' || rec.snapshots === null) {
+    return null
+  }
+  return raw as SnapshotGetAllResponse
+}
+
+function extractBlockRefreshResponse(raw: unknown): BlockRefreshResponse | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.ok !== 'boolean') {
+    return null
+  }
+  return {
+    ok: rec.ok,
+    snapshot: isBlockSnapshot(rec.snapshot) ? rec.snapshot : null,
+    ...(typeof rec.error === 'string' ? { error: rec.error } : {})
+  }
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => {
+      mountPanel()
+    }, { once: true })
+  } else {
+    mountPanel()
+  }
+}
