@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # 批次 2 实施 Plan：原生快速落地区块（PR 2）
 
-Design: ../designs/blocks/context.md, ../designs/blocks/quota.md, ../designs/blocks/status-bar.md, ../designs/blocks/tasks-and-threads.md
+Design: ../../designs/blocks/context.md, ../../designs/blocks/quota.md, ../../designs/blocks/status-bar.md, ../../designs/blocks/tasks-and-threads.md
 
 ## 已确认默认口径（2026-12-28）
 

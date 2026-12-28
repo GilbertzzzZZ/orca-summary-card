@@ -1,5 +1,16 @@
 import type { Disposable, JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { BlockCollector, BlockSnapshot } from '../core/block-contract.ts'
+import { createContextCollector } from '../blocks/context/collector.ts'
+import { createQuotaCollector, type WorkspaceAgentEntry } from '../blocks/quota/collector.ts'
+import {
+  createStatusBarController,
+  type StatusBarController,
+  type StatusBarHostAdapter,
+  type StatusBarWorkspaceListResult
+} from '../blocks/status-bar/collector.ts'
+import { createTasksAndThreadsCollector } from '../blocks/tasks-and-threads/collector.ts'
+import type { SideChatsHostAdapter } from '../blocks/tasks-and-threads/side-chats-collector.ts'
+import type { AgentListEntry } from '../blocks/tasks-and-threads/types.ts'
 import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
 import {
@@ -58,29 +69,57 @@ function createHostAdapter(orca: OrcaWorkerApi): ContextBusHostAdapter {
   }
 }
 
-/**
- * Minimal Batch 1 foundation self-check collector mounted on `context` until
- * Batch 2 delivers the real Context, Quota, Status Bar, and Side Chats blocks.
- */
-function createFoundationProbeCollector(): BlockCollector<{
-  readonly host: string
-  readonly workspace: string
-  readonly scope: string
-  readonly status: string
-}> {
+function createSideChatsHostAdapter(orca: OrcaWorkerApi): SideChatsHostAdapter {
   return {
-    id: 'context',
-    refreshOnScopeChange: true,
-    async collect({ scope }) {
+    async listAgents(workspaceId?: string): Promise<readonly AgentListEntry[]> {
+      const res = (await orca.host.call(
+        'agents.list',
+        workspaceId ? { workspaceId } : undefined
+      )) as { agents?: readonly AgentListEntry[] } | null
+      return Array.isArray(res?.agents) ? res.agents : []
+    }
+  }
+}
+
+function createStatusBarHostAdapter(orca: OrcaWorkerApi): StatusBarHostAdapter {
+  return {
+    async listWorkspacesWithStatus(): Promise<StatusBarWorkspaceListResult> {
+      const res = (await orca.host.call('workspace.list', {
+        includeStatus: true
+      })) as StatusBarWorkspaceListResult | null
       return {
-        status: 'ready',
-        data: {
-          host: scope.hostLabel,
-          workspace: scope.workspaceName ?? 'No active workspace',
-          scope: scope.isRemote ? 'Workspace view (remote)' : scope.branch ?? 'local',
-          status: 'Foundation active'
-        }
+        workspaces: Array.isArray(res?.workspaces) ? res.workspaces : [],
+        truncated: Boolean(res?.truncated),
+        ...(res?.statusTruncated !== undefined ? { statusTruncated: res.statusTruncated } : {})
       }
+    },
+    async listAgents(workspaceId: string) {
+      const res = (await orca.host.call('agents.list', { workspaceId })) as {
+        agents?: readonly { state: string }[]
+      } | null
+      return Array.isArray(res?.agents) ? res.agents : []
+    },
+    async updateStatusBar(payload) {
+      await orca.host.call('statusBar.update', payload)
+    },
+    onAgentStatusChanged(listener) {
+      const sub = orca.events.on('agent.status.changed', (payload) => {
+        listener({
+          workspaceId: payload?.workspaceId,
+          workspaceListId: payload?.workspaceListId,
+          state: payload?.state
+        })
+      })
+      return () => sub.dispose()
+    },
+    onWorkspaceRemoved(listener) {
+      const sub = orca.events.on('workspace.removed', (payload) => {
+        listener({
+          workspaceId: payload?.workspaceId,
+          workspaceListId: payload?.workspaceListId
+        })
+      })
+      return () => sub.dispose()
     }
   }
 }
@@ -98,7 +137,40 @@ export async function createWorkerRuntime(
   const isolator = new FaultIsolator(bus, options.isolatorOptions)
   const scheduler = new BlockScheduler(bus, isolator, options.schedulerOptions)
 
-  const collectors = options.collectors ?? [createFoundationProbeCollector()]
+  let disposed = false
+  let sideChatsRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  let statusBarController: StatusBarController | null = null
+
+  const useDefaultCollectors = options.collectors === undefined
+  const collectors: readonly BlockCollector[] = useDefaultCollectors
+    ? (() => {
+        const sideChatsHost = createSideChatsHostAdapter(orca)
+        statusBarController = createStatusBarController({
+          bus,
+          host: createStatusBarHostAdapter(orca)
+        })
+        return [
+          createContextCollector(),
+          createTasksAndThreadsCollector({ sideChatsHost }),
+          createQuotaCollector({
+            listWorkspaceAgents: async (workspaceId: string): Promise<readonly WorkspaceAgentEntry[]> => {
+              const agents = await sideChatsHost.listAgents(workspaceId)
+              return agents.map((a) => ({
+                agent: a.agent,
+                stateStartedAt: a.stateStartedAt
+              }))
+            },
+            onCacheUpdated: () => {
+              if (!disposed && scheduler.isPanelActive()) {
+                void isolator.collect('quota')
+              }
+            }
+          }),
+          statusBarController.collector
+        ]
+      })()
+    : options.collectors!
+
   for (const collector of collectors) {
     scheduler.register(collector)
   }
@@ -134,6 +206,17 @@ export async function createWorkerRuntime(
   disposables.push(
     orca.events.on('agent.status.changed', () => {
       scheduler.recordActivity()
+      if (!disposed && scheduler.isPanelActive() && isolator.getCollector('tasks-and-threads')) {
+        if (sideChatsRefreshTimer !== null) {
+          clearTimeout(sideChatsRefreshTimer)
+        }
+        sideChatsRefreshTimer = setTimeout(() => {
+          sideChatsRefreshTimer = null
+          if (!disposed && scheduler.isPanelActive()) {
+            void isolator.collect('tasks-and-threads')
+          }
+        }, 250)
+      }
     })
   )
 
@@ -183,22 +266,24 @@ export async function createWorkerRuntime(
   )
 
   await bus.start(createHostAdapter(orca))
+  if (statusBarController) {
+    await statusBarController.start()
+  } else {
+    // Softly initialize status bar text for custom test runtimes without StatusBarController.
+    try {
+      await orca.host.call('statusBar.update', {
+        id: 'summary-card-status',
+        text: 'Summary Card',
+        tooltip: 'Summary Card ready',
+        tone: 'neutral',
+        visible: true
+      })
+    } catch {
+      // Non-fatal outside desktop UI.
+    }
+  }
   scheduler.start()
 
-  // Softly initialize status bar text; ignore in headless/non-desktop environments.
-  try {
-    await orca.host.call('statusBar.update', {
-      id: 'summary-card-status',
-      text: 'Summary Card',
-      tooltip: 'Summary Card foundation ready',
-      tone: 'neutral',
-      visible: true
-    })
-  } catch {
-    // Non-fatal outside desktop UI.
-  }
-
-  let disposed = false
   return {
     bus,
     isolator,
@@ -208,6 +293,11 @@ export async function createWorkerRuntime(
         return
       }
       disposed = true
+      if (sideChatsRefreshTimer !== null) {
+        clearTimeout(sideChatsRefreshTimer)
+        sideChatsRefreshTimer = null
+      }
+      statusBarController?.dispose()
       scheduler.dispose()
       isolator.dispose()
       bus.dispose()
@@ -230,7 +320,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     activeRuntime = null
   }
   activeRuntime = await createWorkerRuntime(orca)
-  orca.log('summary-card worker activated (foundation)')
+  orca.log('summary-card worker activated')
 }
 
 export function deactivate(): void {

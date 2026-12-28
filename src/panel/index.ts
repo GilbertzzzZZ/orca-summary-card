@@ -1,4 +1,7 @@
 import type { JsonValue } from 'orca/host'
+import { createContextView } from '../blocks/context/view.ts'
+import { createQuotaView } from '../blocks/quota/view.ts'
+import { createTasksAndThreadsView } from '../blocks/tasks-and-threads/view.ts'
 import {
   GLOBAL_SCOPE_KEY,
   PANEL_BLOCK_IDS,
@@ -737,10 +740,16 @@ export function mountPanel(views?: Readonly<Partial<Record<BlockId, BlockView<an
     ? (url: string) => orcaApi.shell!.openExternal(url)
     : undefined
 
+  const defaultViews: Partial<Record<BlockId, BlockView<any>>> = {
+    context: createContextView(document),
+    'tasks-and-threads': createTasksAndThreadsView(document),
+    quota: createQuotaView({ documentRef: document })
+  }
+
   const shell = new PanelShell({
     rootElement: root,
     bridge: orcaApi.plugin,
-    views,
+    views: { ...defaultViews, ...(views ?? {}) },
     documentRef: document,
     storage: orcaApi.storage,
     openExternal

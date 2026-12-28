@@ -275,3 +275,225 @@ body {
   white-space: nowrap;
   text-align: right;
 }
+
+/* Block 1: Context */
+.sc-ctx-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.sc-ctx-row {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.sc-ctx-key {
+  color: var(--sc-muted-fg);
+  white-space: nowrap;
+}
+
+.sc-ctx-val {
+  color: var(--sc-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.sc-ctx-val[role="button"] {
+  cursor: pointer;
+}
+
+.sc-ctx-val[role="button"]:hover {
+  text-decoration: underline;
+}
+
+.sc-ctx-muted,
+.sc-muted {
+  color: var(--sc-muted-fg);
+}
+
+/* Block 4: Tasks & Threads */
+.sc-tt-root,
+.sc-tt-upper,
+.sc-tt-lower,
+.sc-side-chats,
+.sc-side-chats-list,
+.sc-current-task,
+.sc-thread-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sc-tt-subheading {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--sc-muted-fg);
+  letter-spacing: 0.04em;
+}
+
+.sc-side-chats-header,
+.sc-thread-tree-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sc-side-chat-row,
+.sc-tree-row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.sc-side-chat-title,
+.sc-tree-title,
+.sc-tree-ancestor-row,
+.sc-current-task-subtitle,
+.sc-step-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.sc-side-chat-state,
+.sc-tree-state,
+.sc-current-task-count {
+  font-size: 10px;
+  color: var(--sc-muted-fg);
+  white-space: nowrap;
+}
+
+.sc-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sc-muted-fg);
+}
+
+.sc-dot-working {
+  background: var(--sc-accent);
+}
+
+.sc-dot-waiting {
+  background: var(--sc-warning);
+}
+
+.sc-dot-done {
+  background: #3fb950;
+}
+
+.sc-side-chats-toggle,
+.sc-current-task-header,
+.sc-tree-ancestors-toggle {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
+  font-size: 11px;
+  color: var(--sc-muted-fg);
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.sc-side-chats-toggle:hover,
+.sc-current-task-header:hover,
+.sc-tree-ancestors-toggle:hover {
+  color: var(--sc-fg);
+  background: var(--sc-surface-hover);
+}
+
+.sc-divider {
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--sc-border);
+}
+
+.sc-current-task-steps {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sc-current-task-step {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.sc-step-marker {
+  font-family: var(--sc-font-mono);
+  font-size: 10px;
+  color: var(--sc-muted-fg);
+  flex-shrink: 0;
+}
+
+.sc-tree-children {
+  padding-left: 12px;
+  border-left: 1px solid var(--sc-border);
+  margin-left: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.sc-tree-current-dot {
+  color: var(--sc-accent);
+  font-size: 9px;
+  line-height: 1;
+}
+
+/* Block 5: Quota */
+.sc-quota {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sc-quota-identity {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sc-quota-provider {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sc-fg);
+  white-space: nowrap;
+}
+
+.sc-quota-account {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sc-quota-footnote,
+.sc-quota-reset-credits {
+  font-size: 10px;
+}
