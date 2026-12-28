@@ -339,4 +339,128 @@ describe('Core: GitHubCache', () => {
     assert.equal(ghCalls, 2)
     cache.dispose()
   })
+
+  it('does not misclassify NOT_FOUND issue numbers 401/429 as auth/rate-limit, and blocks late stale overwrite of null repo', async () => {
+    let releaseEarlyFetch!: () => void
+    let callIdx = 0
+    const cache = new GitHubCache({
+      now: () => 100_000,
+      ttlMs: 120_000,
+      runCommand: async () => {
+        callIdx += 1
+        if (callIdx === 1) {
+          // Early workspace fetch stalls and will resolve LATE with stale issue #401.
+          await new Promise<void>((resolve) => {
+            releaseEarlyFetch = resolve
+          })
+          return {
+            stdout: JSON.stringify({
+              data: {
+                r0: {
+                  i0: {
+                    number: 401,
+                    title: 'Stale issue from slow early workspace',
+                    state: 'OPEN',
+                    url: 'https://github.com/acme/app/issues/401',
+                    updatedAt: '2026-12-28T09:00:00Z',
+                    comments: { totalCount: 1 },
+                    assignees: { nodes: [] }
+                  }
+                }
+              }
+            }),
+            stderr: '',
+            exitCode: 0,
+            durationMs: 10,
+            commandUsed: 'gh'
+          }
+        }
+        if (callIdx === 2) {
+          // Newer workspace sees repo null (404) while early fetch is still in flight.
+          throw new CliError('exec_failed', 'Command gh exited with code 1', {
+            command: 'gh',
+            args: ['api', 'graphql'],
+            exitCode: 1,
+            stdout: JSON.stringify({
+              data: { r0: null },
+              errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository for issue 401.' }]
+            }),
+            stderr: 'gh: Could not resolve to a Repository for issue 401.'
+          })
+        }
+        // Third call: NOT_FOUND for #401 and #429 alongside valid PR #12 must NOT trigger offline!
+        throw new CliError('exec_failed', 'Command gh exited with code 1', {
+          command: 'gh',
+          args: ['api', 'graphql'],
+          exitCode: 1,
+          stdout: JSON.stringify({
+            data: {
+              r0: {
+                i0: null,
+                i1: null,
+                p0: {
+                  number: 12,
+                  title: 'Valid PR alongside 401/429 404s',
+                  state: 'OPEN',
+                  isDraft: false,
+                  url: 'https://github.com/acme/app/pull/12',
+                  updatedAt: '2026-12-28T12:00:00Z',
+                  headRefName: 'feat/x',
+                  commits: { nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }] }
+                }
+              }
+            },
+            errors: [
+              { type: 'NOT_FOUND', message: 'Could not resolve to an Issue with the number of 401.' },
+              { type: 'NOT_FOUND', message: 'Could not resolve to an Issue with the number of 429.' }
+            ]
+          }),
+          stderr: 'gh: Could not resolve to an Issue with the number of 401.\ngh: Could not resolve to an Issue with the number of 429.'
+        })
+      }
+    })
+
+    const ref401 = [{ owner: 'acme', repo: 'app', kind: 'issue' as const, number: 401 }]
+    // Start slow early fetch on ws-early (fetchSeq=1).
+    const earlyPromise = cache.readBatch({
+      scopeKey: 'local::ws-early::s1',
+      workspaceId: 'ws-early',
+      refs: ref401,
+      manual: true
+    })
+    // Newer fetch on ws-newer (fetchSeq=2) confirms repo is null/404 and finishes FIRST.
+    const newerRes = await cache.readBatch({
+      scopeKey: 'local::ws-newer::s1',
+      workspaceId: 'ws-newer',
+      refs: ref401,
+      manual: true
+    })
+    assert.equal(newerRes.offline, false)
+    assert.equal(newerRes.items.size, 0)
+
+    // Now early fetch finishes late; itemWriteSeq guard must prevent resurrecting #401!
+    releaseEarlyFetch()
+    await earlyPromise
+    const recheck = await cache.readBatch({
+      scopeKey: 'local::ws-newer::s1',
+      workspaceId: 'ws-newer',
+      refs: ref401
+    })
+    assert.equal(recheck.items.has(makeGitHubItemKey('acme', 'app', 'issue', 401)), false)
+
+    // Issues #401 & #429 returning NOT_FOUND alongside PR #12 must stay online and keep PR #12.
+    const thirdRes = await cache.readBatch({
+      scopeKey: 'local::ws-third::s1',
+      workspaceId: 'ws-third',
+      refs: [
+        { owner: 'acme', repo: 'app', kind: 'issue', number: 401 },
+        { owner: 'acme', repo: 'app', kind: 'issue', number: 429 },
+        { owner: 'acme', repo: 'app', kind: 'pr', number: 12 }
+      ],
+      manual: true
+    })
+    assert.equal(thirdRes.offline, false)
+    assert.equal(thirdRes.items.get(makeGitHubItemKey('acme', 'app', 'pr', 12))?.title, 'Valid PR alongside 401/429 404s')
+    cache.dispose()
+  })
 })

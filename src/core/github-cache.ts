@@ -304,16 +304,19 @@ function formatOfflineReason(err: unknown): string {
   return 'GitHub offline'
 }
 
+const HTTP_AUTH_OR_RATE_LIMIT_RE =
+  /(?:\bhttp\s+(?:status\s+)?(?:401|429)\b|\b(?:status|error|code)[:\s]+(?:401|429)\b|\b(?:401\s+unauthorized|429\s+too\s+many\s+requests)\b)/i
+
 function isAuthOrRateLimitText(text: string): boolean {
   const lower = text.toLowerCase()
   return (
     lower.includes('rate limit') ||
-    lower.includes('429') ||
-    lower.includes('abuse') ||
+    lower.includes('secondary rate') ||
+    lower.includes('abuse detection') ||
     lower.includes('auth login') ||
     lower.includes('not logged') ||
-    lower.includes('401') ||
-    lower.includes('bad credentials')
+    lower.includes('bad credentials') ||
+    HTTP_AUTH_OR_RATE_LIMIT_RE.test(text)
   )
 }
 
@@ -326,9 +329,6 @@ function tryExtractPartialGraphQlPayload(
   if (!(err instanceof CliError) || err.code !== 'exec_failed' || !err.stdout) {
     return null
   }
-  if (isAuthOrRateLimitText(err.stderr)) {
-    return null
-  }
   try {
     const parsed = JSON.parse(err.stdout) as {
       data?: Record<string, Record<string, unknown> | null> | null
@@ -337,14 +337,31 @@ function tryExtractPartialGraphQlPayload(
     if (!parsed || !parsed.data || typeof parsed.data !== 'object') {
       return null
     }
-    if (Array.isArray(parsed.errors)) {
+    const blockingTypes = new Set([
+      'RATE_LIMITED',
+      'FORBIDDEN',
+      'INSUFFICIENT_SCOPES',
+      'UNAUTHORIZED'
+    ])
+    let hasStructuredErrors = false
+    if (Array.isArray(parsed.errors) && parsed.errors.length > 0) {
+      hasStructuredErrors = true
       for (const gqlErr of parsed.errors) {
+        const type = typeof gqlErr?.type === 'string' ? gqlErr.type.toUpperCase() : ''
+        if (type === 'NOT_FOUND') {
+          continue
+        }
+        if (blockingTypes.has(type)) {
+          return null
+        }
         const msg = typeof gqlErr?.message === 'string' ? gqlErr.message : ''
-        const type = typeof gqlErr?.type === 'string' ? gqlErr.type : ''
-        if (isAuthOrRateLimitText(msg) || type.toUpperCase() === 'RATE_LIMITED') {
+        if (isAuthOrRateLimitText(msg)) {
           return null
         }
       }
+    }
+    if (!hasStructuredErrors && isAuthOrRateLimitText(err.stderr)) {
+      return null
     }
     return {
       data: parsed.data,
@@ -891,19 +908,24 @@ export class GitHubCache {
       for (const repoSpec of built.repoAliases) {
         const repoData = data[repoSpec.alias]
         if (!repoData || typeof repoData !== 'object') {
-          // Repository itself returned null (404 / private): clear stale items for this repo's requested refs.
+          // Repository itself returned null (404 / private): clear stale items and ALWAYS
+          // record itemWriteSeq so a late earlier fetch cannot resurrect a confirmed 404.
           for (const issueSpec of repoSpec.issues) {
             const key = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'issue', issueSpec.number)
-            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq && this.items.delete(key)) {
+            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq) {
+              if (this.items.delete(key)) {
+                deletedCount += 1
+              }
               this.itemWriteSeq.set(key, fetchSeq)
-              deletedCount += 1
             }
           }
           for (const prSpec of repoSpec.prs) {
             const key = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'pr', prSpec.number)
-            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq && this.items.delete(key)) {
+            if ((this.itemWriteSeq.get(key) ?? 0) <= fetchSeq) {
+              if (this.items.delete(key)) {
+                deletedCount += 1
+              }
               this.itemWriteSeq.set(key, fetchSeq)
-              deletedCount += 1
             }
           }
           for (const branchSpec of repoSpec.branches) {
