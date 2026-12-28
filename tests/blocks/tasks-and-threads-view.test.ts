@@ -826,4 +826,159 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       writer.close()
     }
   })
+
+  it('guards against missing adopted_native index, duplicate native IDs regardless of row order, and rotated historical handles on forked children', async () => {
+    const dir = makeTempDir('tt-native-edge-cases-')
+    const dbNoIdxPath = path.join(dir, 'no-index.db')
+    const dbNoIdx = new DatabaseSync(dbNoIdxPath)
+    try {
+      // Virtual adopted_native_id column exists WITHOUT the supporting index -> must NOT scan!
+      dbNoIdx.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT,
+          epoch TEXT,
+          last_sequence INTEGER,
+          context_boundary INTEGER
+        );
+        CREATE TABLE journal_items (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0,
+          root INTEGER NOT NULL DEFAULT 1,
+          kind TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT NOT NULL,
+          adopted_native_id TEXT GENERATED ALWAYS AS (
+            CASE WHEN json_valid(record_json) THEN json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId') END
+          ) VIRTUAL
+        );
+        CREATE TABLE journal_item_subagent_names (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          subagent_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0
+        );
+      `)
+      const noIdxReader = new SessionDbReader({ dbPath: dbNoIdxPath })
+      const schemaProbe = await noIdxReader.readSessionCycle('any', (ctx) => ctx.schema, { force: true })
+      assert.equal(schemaProbe.ok, true)
+      if (schemaProbe.ok) {
+        assert.equal(schemaProbe.value.hasAdoptedNativeId, true)
+        assert.equal(schemaProbe.value.hasAdoptedNativeIndex, false)
+      }
+    } finally {
+      dbNoIdx.close()
+    }
+
+    // Duplicate non-unique adopted_native_id + rotated historical handle on a forked child
+    const dbDupPath = path.join(dir, 'dup-and-rotated.db')
+    const dbDup = new DatabaseSync(dbDupPath)
+    try {
+      dbDup.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT,
+          epoch TEXT,
+          last_sequence INTEGER,
+          context_boundary INTEGER
+        );
+        CREATE TABLE journal_items (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0,
+          root INTEGER NOT NULL DEFAULT 1,
+          kind TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT NOT NULL,
+          adopted_native_id TEXT GENERATED ALWAYS AS (
+            CASE WHEN json_valid(record_json) THEN json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId') END
+          ) VIRTUAL
+        );
+        CREATE INDEX agent_session_records_adopted_native
+          ON agent_session_records(adopted_native_id);
+        CREATE TABLE journal_item_subagent_names (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          subagent_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0
+        );
+      `)
+      dbDup
+        .prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+        .run('orca-root', 'ws-1', 'epoch-1', 5, 0)
+      dbDup
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run('orca-root', JSON.stringify({ conversationName: 'Root' }))
+      // Forked child has BOTH a historical handle ('native-old') and a latest handle ('native-shared')
+      dbDup
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'orca-forked-child',
+          JSON.stringify({
+            conversationName: 'Forked Child',
+            forkedFrom: { sessionId: 'orca-root' },
+            providerHandleChain: [
+              { handle: { nativeId: 'native-old' } },
+              { handle: { nativeId: 'native-shared' } }
+            ]
+          })
+        )
+      // Unrelated session inserted AFTER forked child shares the same latest adopted_native_id ('native-shared')!
+      dbDup
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'orca-unrelated',
+          JSON.stringify({
+            conversationName: 'Unrelated Collision',
+            providerHandleChain: [{ handle: { nativeId: 'native-shared' } }]
+          })
+        )
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: null, title: null, agent: 'codex', state: 'working', stateStartedAt: 20, sessionId: 'native-shared' },
+            { terminalId: null, title: null, agent: 'codex', state: 'waiting', stateStartedAt: 15, sessionId: 'native-old' }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: dbDupPath })
+      })
+
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-root' })))
+      assert.equal(res.status, 'ready')
+      // Both 'native-shared' (despite unrelated collision) and 'native-old' (historical handle) MUST be excluded from Side chats!
+      assert.equal(res.data?.sideChats, null)
+      // Forked child in Thread Tree MUST receive live state (not 'unknown')!
+      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'orca-forked-child')
+      assert.notEqual(res.data?.threadTree?.current.children[0]?.state, 'unknown')
+      collector.dispose?.()
+    } finally {
+      dbDup.close()
+    }
+  })
 })

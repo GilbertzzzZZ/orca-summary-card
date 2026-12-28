@@ -31,6 +31,7 @@ export interface SessionDbSchema {
   readonly hasJournalItems: boolean
   readonly hasSessionRecords: boolean
   readonly hasAdoptedNativeId: boolean
+  readonly hasAdoptedNativeIndex: boolean
   readonly hasSubagentNames: boolean
   readonly hasProducerParent: boolean
 }
@@ -119,6 +120,24 @@ function readTableColumns(
   return cols
 }
 
+function hasNamedIndex(
+  db: SqliteDatabaseLike,
+  tableName: string,
+  indexName: string
+): boolean {
+  try {
+    const res = queryBoundedRows<{ name?: unknown }>(
+      db,
+      `PRAGMA index_list(${tableName})`,
+      [],
+      { maxRows: 100, maxPayloadBytes: 32 * 1024 }
+    )
+    return res.rows.some((row) => row.name === indexName)
+  } catch {
+    return false
+  }
+}
+
 function hasAllColumns(actual: ReadonlySet<string>, required: readonly string[]): boolean {
   return required.every((col) => actual.has(col))
 }
@@ -135,11 +154,16 @@ export function probeSessionDbSchema(db: SqliteDatabaseLike): SessionDbSchema {
 
   const hasJournalItems = hasAllColumns(journalItemsCols, REQUIRED_JOURNAL_ITEMS_COLS)
   const hasSessionRecords = hasAllColumns(sessionRecordsCols, REQUIRED_SESSION_RECORDS_COLS)
+  const hasAdoptedNativeId = hasSessionRecords && sessionRecordsCols.has('adopted_native_id')
+  const hasAdoptedNativeIndex =
+    hasAdoptedNativeId &&
+    hasNamedIndex(db, 'agent_session_records', 'agent_session_records_adopted_native')
   return {
     hasChatState: hasAllColumns(chatStateCols, REQUIRED_CHAT_STATE_COLS),
     hasJournalItems,
     hasSessionRecords,
-    hasAdoptedNativeId: hasSessionRecords && sessionRecordsCols.has('adopted_native_id'),
+    hasAdoptedNativeId,
+    hasAdoptedNativeIndex,
     hasSubagentNames: hasAllColumns(subagentNamesCols, REQUIRED_SUBAGENT_NAMES_COLS),
     hasProducerParent: hasJournalItems && hasAllColumns(journalItemsCols, REQUIRED_PRODUCER_COLS)
   }

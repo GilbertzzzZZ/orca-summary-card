@@ -140,7 +140,7 @@ function buildDegradedReason(
 
 function buildSessionStateMap(
   rawAgents: readonly AgentListEntry[] | null,
-  resolvedByNativeId?: ReadonlyMap<string, ResolvedNativeSession>
+  resolvedByNativeId?: ReadonlyMap<string, readonly ResolvedNativeSession[]>
 ): ReadonlyMap<string, SideChatState> {
   const map = new Map<string, SideChatState>()
   if (!rawAgents) {
@@ -153,9 +153,11 @@ function buildSessionStateMap(
     }
     const normalized = normalizeSideChatState(entry.state)
     map.set(sid, normalized)
-    const resolved = resolvedByNativeId?.get(sid)
-    if (resolved) {
-      map.set(resolved.orcaSessionId, normalized)
+    const matches = resolvedByNativeId?.get(sid)
+    if (matches) {
+      for (const resolved of matches) {
+        map.set(resolved.orcaSessionId, normalized)
+      }
     }
   }
   return map
@@ -163,7 +165,7 @@ function buildSessionStateMap(
 
 function enrichRawAgentsWithTitles(
   rawAgents: readonly AgentListEntry[],
-  resolvedByNativeId: ReadonlyMap<string, ResolvedNativeSession>
+  resolvedByNativeId: ReadonlyMap<string, readonly ResolvedNativeSession[]>
 ): readonly AgentListEntry[] {
   if (resolvedByNativeId.size === 0) {
     return rawAgents
@@ -177,13 +179,17 @@ function enrichRawAgentsWithTitles(
     if (!sid) {
       return entry
     }
-    const resolved = resolvedByNativeId.get(sid)
-    if (!resolved?.title) {
+    const matches = resolvedByNativeId.get(sid)
+    if (!matches || matches.length === 0) {
+      return entry
+    }
+    const firstWithTitle = matches.find((m) => m.title !== null && m.title.length > 0)
+    if (!firstWithTitle?.title) {
       return entry
     }
     return {
       ...entry,
-      title: resolved.title
+      title: firstWithTitle.title
     }
   })
 }
@@ -264,7 +270,7 @@ export function createTasksAndThreadsCollector(
       let currentTask: CurrentTaskData | null = null
       let threadTree: ThreadTreeData | null = null
       let dbLineageExcludedIds: ReadonlySet<string> | null = null
-      const resolvedByNativeId = new Map<string, ResolvedNativeSession>()
+      const resolvedByNativeId = new Map<string, ResolvedNativeSession[]>()
 
       if (useSharedDb && options.sessionDbReader) {
         const reader = options.sessionDbReader
@@ -313,16 +319,48 @@ export function createTasksAndThreadsCollector(
                     ttErr = safeTruncateErrorMessage(err)
                   }
 
-                  const resolvedNativeSessions = resolveAgentNativeSessions(
-                    dbCtx,
-                    candidateSessionIds
+                  const resolvedNativeSessions: ResolvedNativeSession[] = [
+                    ...resolveAgentNativeSessions(dbCtx, candidateSessionIds)
+                  ]
+                  // Also include historical/pre-rotation native IDs already cached in the bounded fork index
+                  // so forked children with rotated provider handles still resolve cleanly without extra scans.
+                  const forkSnapshot = forkIndexCache.getOrRefresh(dbCtx, { force: false })
+                  const seenResolvedPairs = new Set<string>(
+                    resolvedNativeSessions.map((r) => `${r.nativeId}\0${r.orcaSessionId}`)
                   )
-                  const nativeToOrca = new Map<string, string>()
-                  for (const item of resolvedNativeSessions) {
-                    nativeToOrca.set(item.nativeId, item.orcaSessionId)
+                  const treeLineageIds = collectLineageSessionIds(tt)
+                  for (const [forkedSid, nativeIds] of forkSnapshot.nativeIdsBySession) {
+                    for (const nid of nativeIds) {
+                      const pairKey = `${nid}\0${forkedSid}`
+                      if (!seenResolvedPairs.has(pairKey)) {
+                        seenResolvedPairs.add(pairKey)
+                        resolvedNativeSessions.push({
+                          nativeId: nid,
+                          orcaSessionId: forkedSid,
+                          title: null
+                        })
+                      }
+                    }
                   }
 
-                  const excluded = new Set<string>(collectLineageSessionIds(tt))
+                  const nativeToOrca = new Map<string, string[]>()
+                  for (const item of resolvedNativeSessions) {
+                    const list = nativeToOrca.get(item.nativeId) ?? []
+                    if (!list.includes(item.orcaSessionId)) {
+                      list.push(item.orcaSessionId)
+                    }
+                    nativeToOrca.set(item.nativeId, list)
+                  }
+
+                  const excluded = new Set<string>(treeLineageIds)
+                  for (const sid of treeLineageIds) {
+                    const historicalNativeIds = forkSnapshot.nativeIdsBySession.get(sid)
+                    if (historicalNativeIds) {
+                      for (const nid of historicalNativeIds) {
+                        excluded.add(nid)
+                      }
+                    }
+                  }
                   try {
                     for (const id of findLineageExcludedSessionIds(
                       dbCtx,
@@ -389,7 +427,9 @@ export function createTasksAndThreadsCollector(
           threadTree = dbResult.threadTree
           dbLineageExcludedIds = new Set(dbResult.lineageExcludedIds)
           for (const item of dbResult.resolvedNativeSessions) {
-            resolvedByNativeId.set(item.nativeId, item)
+            const list = resolvedByNativeId.get(item.nativeId) ?? []
+            list.push(item)
+            resolvedByNativeId.set(item.nativeId, list)
           }
           if (dbResult.currentTaskError) {
             subErrors.currentTask = dbResult.currentTaskError

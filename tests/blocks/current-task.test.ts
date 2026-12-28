@@ -770,6 +770,86 @@ describe('Block 4 (Batch 5.2): current-task-collector', () => {
         assert.equal(crossByteGap.value.truncated, true)
         assert.equal(crossByteGap.value.incompleteReason, 'Task history exceeded read budget')
       }
+
+      // Case 6: status plan at seq 2 + older giant diff at seq 1 dropped by maxPayloadBytes
+      // MUST NOT falsely report truncation because first dropped row (seq 1) < latest plan (seq 2).
+      insertChatState(db, 'sess-older-diff-bytes', 1, 0)
+      insertItem(db, {
+        sessionId: 'sess-older-diff-bytes',
+        sequence: 1,
+        kind: 'diff',
+        payload: { patch: 'D'.repeat(600) }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-bytes',
+        sequence: 2,
+        kind: 'status',
+        payload: {
+          body: {
+            providerFrame: {
+              kind: 'plan',
+              payload: { steps: [{ title: 'Plan at seq 2', status: 'in_progress' }] }
+            }
+          }
+        }
+      })
+      const olderDiffBytes = await reader.readSessionCycle(
+        'sess-older-diff-bytes',
+        (ctx) => extractCurrentTaskFromSessionDb(ctx, 'sess-older-diff-bytes', { maxPayloadBytes: 350 }),
+        { force: true }
+      )
+      assert.equal(olderDiffBytes.ok, true)
+      if (olderDiffBytes.ok) {
+        assert.ok(olderDiffBytes.value)
+        assert.equal(olderDiffBytes.value.steps[0]?.title, 'Plan at seq 2')
+        assert.equal(olderDiffBytes.value.truncated, undefined)
+      }
+
+      // Case 7: status plan at seq 2 + 2 newer tool-calls at seq 3,4 + 1 older diff at seq 1 (maxRows: 2)
+      // First dropped row is seq 1 (< seq 2), so no gap exists after seq 2 -> truncated is undefined.
+      insertChatState(db, 'sess-older-diff-rows', 1, 0)
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 1,
+        kind: 'diff',
+        payload: { patch: 'small' }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 2,
+        kind: 'status',
+        payload: {
+          body: {
+            providerFrame: {
+              kind: 'plan',
+              payload: { steps: [{ title: 'Complete plan', status: 'in_progress' }] }
+            }
+          }
+        }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 3,
+        kind: 'tool-call',
+        payload: { body: { kind: 'tool-call', name: 'read_file', state: 'completed', input: {} } }
+      })
+      insertItem(db, {
+        sessionId: 'sess-older-diff-rows',
+        sequence: 4,
+        kind: 'tool-call',
+        payload: { body: { kind: 'tool-call', name: 'read_file', state: 'completed', input: {} } }
+      })
+      const olderDiffRows = await reader.readSessionCycle(
+        'sess-older-diff-rows',
+        (ctx) => extractCurrentTaskFromSessionDb(ctx, 'sess-older-diff-rows', { maxRows: 2 }),
+        { force: true }
+      )
+      assert.equal(olderDiffRows.ok, true)
+      if (olderDiffRows.ok) {
+        assert.ok(olderDiffRows.value)
+        assert.equal(olderDiffRows.value.steps[0]?.title, 'Complete plan')
+        assert.equal(olderDiffRows.value.truncated, undefined)
+      }
     } finally {
       db.close()
     }

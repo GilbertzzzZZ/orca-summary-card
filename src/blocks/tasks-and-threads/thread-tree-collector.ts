@@ -56,6 +56,7 @@ const DONE_STATES = new Set([
 export interface ForkedChildRef {
   readonly sessionId: string
   readonly title: string
+  readonly nativeIds: readonly string[]
 }
 
 export interface ForkReverseIndexOptions {
@@ -67,6 +68,7 @@ export interface ForkReverseIndexOptions {
 
 export interface ForkReverseIndexSnapshot {
   readonly childrenByParent: ReadonlyMap<string, readonly ForkedChildRef[]>
+  readonly nativeIdsBySession: ReadonlyMap<string, readonly string[]>
   readonly indexTruncated: boolean
   readonly refreshedAt: number
   readonly refreshCount: number
@@ -245,6 +247,7 @@ function emptyForkIndexSnapshot(
 ): ForkReverseIndexSnapshot {
   const base: ForkReverseIndexSnapshot = {
     childrenByParent: new Map(),
+    nativeIdsBySession: new Map(),
     indexTruncated: false,
     refreshedAt,
     refreshCount
@@ -303,6 +306,7 @@ export class ForkReverseIndexCache {
 
     this.refreshes += 1
     const childrenByParent = new Map<string, ForkedChildRef[]>()
+    const nativeIdsBySession = new Map<string, readonly string[]>()
     let indexTruncated = false
     let errorReason: string | undefined
 
@@ -348,9 +352,13 @@ export class ForkReverseIndexCache {
         const list = childrenByParent.get(parsed.parentSessionId) ?? []
         list.push({
           sessionId: childId,
-          title: parsed.title ?? clampTitle(childId)
+          title: parsed.title ?? clampTitle(childId),
+          nativeIds: parsed.nativeIds
         })
         childrenByParent.set(parsed.parentSessionId, list)
+        if (parsed.nativeIds.length > 0) {
+          nativeIdsBySession.set(childId, parsed.nativeIds)
+        }
       }
     } catch {
       errorReason = 'Fork reverse index query failed'
@@ -358,6 +366,7 @@ export class ForkReverseIndexCache {
 
     const baseSnapshot: ForkReverseIndexSnapshot = {
       childrenByParent,
+      nativeIdsBySession,
       indexTruncated,
       refreshedAt: now,
       refreshCount: this.refreshes
@@ -1002,20 +1011,17 @@ export async function collectThreadTree(
 }
 
 /**
- * Returns all session IDs belonging to the thread lineage (`ancestors`, `current`,
- * and recursive `kind === 'session'` descendants) so `Side chats` can strictly
- * exclude parent/child threads. In-session `subagent` IDs are excluded.
- */
-/**
  * Maps provider native session IDs (as returned by Orca's `agents.list` RPC)
  * to Orca internal session IDs and conversation titles using Orca's
- * `agent_session_records_adopted_native` B-tree index (O(log N), bounded to 50).
+ * `agent_session_records_adopted_native` B-tree index (`INDEXED BY`, O(log N)).
+ * Projects only lightweight title fields in SQL and orders newest-first (`rowid DESC`)
+ * so duplicate non-unique native IDs are preserved deterministically without full-blob bloat.
  */
 export function resolveAgentNativeSessions(
   ctx: SessionDbContext,
   candidateIds: readonly string[]
 ): readonly ResolvedNativeSession[] {
-  if (!ctx.schema.hasSessionRecords || !ctx.schema.hasAdoptedNativeId || candidateIds.length === 0) {
+  if (!ctx.schema.hasSessionRecords || !ctx.schema.hasAdoptedNativeIndex || candidateIds.length === 0) {
     return []
   }
 
@@ -1041,14 +1047,23 @@ export function resolveAgentNativeSessions(
     const res = queryBoundedRows<{
       session_id?: unknown
       adopted_native_id?: unknown
-      record_json?: unknown
+      resolved_title?: unknown
     }>(
       ctx.db,
-      `SELECT session_id, adopted_native_id, record_json
-       FROM agent_session_records
-       WHERE adopted_native_id IN (${placeholders})`,
+      `SELECT
+         session_id,
+         adopted_native_id,
+         CASE WHEN json_valid(record_json) THEN COALESCE(
+           NULLIF(TRIM(json_extract(record_json, '$.conversationName')), ''),
+           NULLIF(TRIM(json_extract(record_json, '$.providerConversationTitle.title')), ''),
+           NULLIF(TRIM(json_extract(record_json, '$.title')), ''),
+           NULLIF(TRIM(json_extract(record_json, '$.name')), '')
+         ) END AS resolved_title
+       FROM agent_session_records INDEXED BY agent_session_records_adopted_native
+       WHERE adopted_native_id IN (${placeholders})
+       ORDER BY rowid DESC`,
       unique,
-      { maxRows: 50, maxPayloadBytes: 512 * 1024 }
+      { maxRows: 150, maxPayloadBytes: 256 * 1024 }
     )
 
     const out: ResolvedNativeSession[] = []
@@ -1058,11 +1073,11 @@ export function resolveAgentNativeSessions(
       if (!orcaSessionId || !nativeId) {
         continue
       }
-      const parsed = parseSessionRecord(row.record_json)
+      const rawTitle = asNonEmptyString(row.resolved_title)
       out.push({
         nativeId,
         orcaSessionId,
-        title: parsed?.title ?? null
+        title: rawTitle ? clampTitle(rawTitle) : null
       })
     }
     return out
@@ -1076,15 +1091,15 @@ export function resolveAgentNativeSessions(
  * walks each candidate sessionId's primary-key ancestor chain (memoized, bounded
  * by `MAX_LINEAGE_DEPTH`) to exclude ALL real ancestors, current, and forked
  * descendants from `Side chats` — even if > 40 nodes or outside the 200-row fork index.
- * Also excludes provider native session IDs belonging to any lineage session so
- * Orca's `agents.list` provider-native `sessionId` matches accurately.
+ * Supports multi-value `nativeToOrcaMap` so duplicate non-unique native IDs never
+ * hide a forked lineage match behind an unrelated row.
  */
 export function findLineageExcludedSessionIds(
   ctx: SessionDbContext,
   currentSessionId: string,
   candidateSessionIds: readonly string[],
   maxDepth: number = MAX_LINEAGE_DEPTH,
-  nativeToOrcaMap?: ReadonlyMap<string, string>
+  nativeToOrcaMap?: ReadonlyMap<string, readonly string[]>
 ): ReadonlySet<string> {
   const excluded = new Set<string>()
   if (!currentSessionId) {
@@ -1125,40 +1140,54 @@ export function findLineageExcludedSessionIds(
     hops += 1
   }
 
-  // 2. For each candidate from agents.list (max 50), resolve nativeId -> orcaSessionId
-  // when available, then walk up its parent chain; if it reaches currentSessionId,
-  // exclude both the Orca session ID and the raw candidate native ID.
+  // 2. For each candidate from agents.list (max 50), resolve ALL matching Orca session IDs
+  // (handling non-unique adopted_native_id collisions), then walk each candidate's parent
+  // chain; if any match belongs to currentSessionId's lineage, exclude both IDs.
   for (const rawCandidate of candidateSessionIds) {
     const candidate = asNonEmptyString(rawCandidate)
     if (!candidate || excluded.has(candidate)) {
       continue
     }
-    const resolvedOrcaId = nativeToOrcaMap?.get(candidate) ?? candidate
-    if (excluded.has(resolvedOrcaId)) {
-      excluded.add(candidate)
-      continue
-    }
-    const seen = new Set<string>([resolvedOrcaId])
-    let p = lookupRecord(resolvedOrcaId)?.parentSessionId ?? null
-    let depth = 0
-    while (p && depth < maxDepth) {
-      if (p === currentSessionId) {
+    const mappedIds = nativeToOrcaMap?.get(candidate)
+    const orcaIdsToCheck = mappedIds && mappedIds.length > 0 ? mappedIds : [candidate]
+
+    for (const resolvedOrcaId of orcaIdsToCheck) {
+      if (excluded.has(resolvedOrcaId)) {
         excluded.add(candidate)
-        excludeWithNativeIds(resolvedOrcaId)
         break
       }
-      if (seen.has(p)) {
+      const seen = new Set<string>([resolvedOrcaId])
+      let p = lookupRecord(resolvedOrcaId)?.parentSessionId ?? null
+      let depth = 0
+      let matchedLineage = false
+      while (p && depth < maxDepth) {
+        if (p === currentSessionId) {
+          excluded.add(candidate)
+          excludeWithNativeIds(resolvedOrcaId)
+          matchedLineage = true
+          break
+        }
+        if (seen.has(p)) {
+          break
+        }
+        seen.add(p)
+        p = lookupRecord(p)?.parentSessionId ?? null
+        depth += 1
+      }
+      if (matchedLineage) {
         break
       }
-      seen.add(p)
-      p = lookupRecord(p)?.parentSessionId ?? null
-      depth += 1
     }
   }
 
   return excluded
 }
 
+/**
+ * Returns all session IDs belonging to the thread lineage (`ancestors`, `current`,
+ * and recursive `kind === 'session'` descendants) so `Side chats` can strictly
+ * exclude parent/child threads. In-session `subagent` IDs are excluded.
+ */
 export function collectLineageSessionIds(tree: ThreadTreeData | null): ReadonlySet<string> {
   const ids = new Set<string>()
   if (!tree) {
