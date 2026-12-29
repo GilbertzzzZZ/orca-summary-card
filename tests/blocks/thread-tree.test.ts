@@ -5,13 +5,23 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, it } from 'node:test'
+import {
+  OrchestrationDbReader,
+  probeOrchestrationDbSchema,
+  readChildDispatches,
+  readParentDispatch,
+  resolveOrchestrationDb
+} from '../../src/blocks/tasks-and-threads/orchestration-db.ts'
 import { SessionDbReader } from '../../src/blocks/tasks-and-threads/session-db.ts'
 import {
+  checkSessionWorkspace,
   collectLineageSessionIds,
   collectThreadTree,
   extractThreadTreeFromSessionDb,
+  findLineageExcludedSessionIds,
   ForkReverseIndexCache,
-  MAX_LINEAGE_DEPTH
+  MAX_LINEAGE_DEPTH,
+  resolveCurrentWorkspaceId
 } from '../../src/blocks/tasks-and-threads/thread-tree-collector.ts'
 
 const tempDirs: string[] = []
@@ -696,6 +706,440 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       assert.equal(tree.truncated, true)
     } finally {
       writer.close()
+    }
+  })
+
+  it('verifies EXPLAIN QUERY PLAN hits SEARCH on all orchestration.db indexes and degrades gracefully when indexes are missing', async () => {
+    const dir = makeTempDir('orch-eqp-')
+    assert.equal(resolveOrchestrationDb(dir), path.join(dir, 'orchestration.db'))
+    const orchPath = path.join(dir, 'orchestration.db')
+    const db = new DatabaseSync(orchPath)
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL,
+          follow_up_of_dispatch_id TEXT
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      const schema = probeOrchestrationDbSchema(db)
+      assert.equal(schema.hasDispatchContexts, true)
+      assert.equal(schema.hasWorkerDispatches, true)
+      assert.equal(schema.hasTasks, true)
+      assert.equal(schema.hasCreatorIndex, true)
+      assert.equal(schema.hasAssigneeIndex, true)
+      assert.equal(schema.hasActiveCreatorIndex, true)
+
+      const parentPlan = Array.from(
+        db
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT * FROM (
+               SELECT dc.creator_orca_session_id, wd.worktree_id, dc.status, wd.state
+               FROM dispatch_contexts dc INDEXED BY idx_dispatch_assignee_orca_session_id
+               LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+               WHERE dc.assignee_orca_session_id = ?
+               ORDER BY dc.rowid DESC
+               LIMIT 5
+             ) LIMIT 5`
+          )
+          .iterate('sess-worker'),
+        (r) => String(r.detail ?? '')
+      ).join(' ')
+      assert.match(parentPlan, /SEARCH .*idx_dispatch_assignee_orca_session_id/i)
+      assert.doesNotMatch(parentPlan, /SCAN dc\b/i)
+
+      const activePlan = Array.from(
+        db
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT * FROM (
+               SELECT dc.id, dc.assignee_orca_session_id, dc.status, wd.state, wd.worktree_id, t.task_title, t.display_name, dc.rowid AS seq_rowid
+               FROM dispatch_contexts dc INDEXED BY idx_dispatch_active_creator_orca_session
+               LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+               LEFT JOIN tasks t ON t.id = dc.task_id
+               WHERE dc.creator_orca_session_id = ? AND dc.status IN ('pending', 'dispatched')
+               ORDER BY dc.rowid DESC
+             ) LIMIT 50`
+          )
+          .iterate('sess-leader'),
+        (r) => String(r.detail ?? '')
+      ).join(' ')
+      assert.match(activePlan, /SEARCH .*idx_dispatch_active_creator_orca_session/i)
+      assert.doesNotMatch(activePlan, /SCAN dc\b/i)
+
+      const creatorPlan = Array.from(
+        db
+          .prepare(
+            `EXPLAIN QUERY PLAN
+             SELECT * FROM (
+               SELECT dc.id, dc.assignee_orca_session_id, dc.status, wd.state, wd.worktree_id, t.task_title, t.display_name, dc.rowid AS seq_rowid
+               FROM dispatch_contexts dc INDEXED BY idx_dispatch_creator_orca_session_id
+               LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+               LEFT JOIN tasks t ON t.id = dc.task_id
+               WHERE dc.creator_orca_session_id = ?
+               ORDER BY dc.rowid DESC
+             ) LIMIT 100`
+          )
+          .iterate('sess-leader'),
+        (r) => String(r.detail ?? '')
+      ).join(' ')
+      assert.match(creatorPlan, /SEARCH .*idx_dispatch_creator_orca_session_id/i)
+      assert.doesNotMatch(creatorPlan, /SCAN dc\b/i)
+
+      // Drop required indexes -> readers MUST silently return empty/null without throwing or scanning.
+      db.exec('DROP INDEX idx_dispatch_creator_orca_session_id')
+      db.exec('DROP INDEX idx_dispatch_assignee_orca_session_id')
+      const degradedSchema = probeOrchestrationDbSchema(db)
+      assert.equal(degradedSchema.hasCreatorIndex, false)
+      assert.equal(degradedSchema.hasAssigneeIndex, false)
+      assert.equal(readParentDispatch(db, 'sess-worker', degradedSchema), null)
+      const emptyChildren = readChildDispatches(db, 'sess-leader', degradedSchema, {
+        expectedWorkspaceId: 'ws-alpha'
+      })
+      assert.equal(emptyChildren.rows.length, 0)
+      assert.equal(emptyChildren.truncated, false)
+    } finally {
+      db.close()
+    }
+
+    // Missing DB file returns 'missing' fingerprint and empty lineage silently.
+    const missingReader = new OrchestrationDbReader({ dbPath: path.join(dir, 'nope.db') })
+    assert.equal(missingReader.getFingerprint(), 'missing')
+    const missingLineage = await missingReader.readLineage('sess-a', 'ws-alpha', () => 'match')
+    assert.equal(missingLineage.ancestors.length, 0)
+    assert.equal(missingLineage.childrenByParent.size, 0)
+  })
+
+  it('deduplicates multi-round follow_up dispatches (active wins, newest wins) and preserves active children beyond 100 historical rows', async () => {
+    const dir = makeTempDir('orch-dedup-active-')
+    const orchPath = path.join(dir, 'orchestration.db')
+    const db = new DatabaseSync(orchPath)
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL,
+          follow_up_of_dispatch_id TEXT
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      const insTask = db.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = db.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?)')
+      const insWd = db.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+
+      // Active worker from an OLD follow-up round buried behind 120 newer completed rows.
+      insTask.run('task-old-active', 'Long running task', 'Active Worker A')
+      insDc.run('d-active-1', 'task-old-active', 'sess-leader', 'sess-worker-a', 'dispatched', null)
+      insWd.run('d-active-1', 'ws-alpha', 'ready')
+
+      // Multi-round follow-up on the SAME child where round 2 is newer & succeeded, round 1 was pending -> active wins.
+      insTask.run('task-fu-1', 'Follow-up old', 'FollowUp Worker')
+      insDc.run('d-fu-1', 'task-fu-1', 'sess-leader', 'sess-worker-fu', 'pending', null)
+      insWd.run('d-fu-1', 'ws-alpha', 'starting')
+      insTask.run('task-fu-2', 'Follow-up done', 'FollowUp Worker R2')
+      insDc.run('d-fu-2', 'task-fu-2', 'sess-leader', 'sess-worker-fu', 'succeeded', 'd-fu-1')
+      insWd.run('d-fu-2', 'ws-alpha', 'stopped')
+
+      // Multi-round completed-only worker: newest title wins.
+      insTask.run('task-done-1', 'First round', 'Done Worker R1')
+      insDc.run('d-done-1', 'task-done-1', 'sess-leader', 'sess-worker-done', 'succeeded', null)
+      insWd.run('d-done-1', 'ws-alpha', 'stopped')
+      insTask.run('task-done-2', 'Second round', 'Done Worker R2')
+      insDc.run('d-done-2', 'task-done-2', 'sess-leader', 'sess-worker-done', 'failed', 'd-done-1')
+      insWd.run('d-done-2', 'ws-alpha', 'stopped')
+
+      // Insert 120 newer historical completed dispatches so d-active-1 & d-fu-1 fall outside LIMIT 100!
+      db.exec('BEGIN')
+      for (let i = 1; i <= 120; i += 1) {
+        insTask.run(`task-hist-${i}`, `Historical ${i}`, `Hist ${i}`)
+        insDc.run(`d-hist-${i}`, `task-hist-${i}`, 'sess-leader', `sess-hist-${i}`, 'succeeded', null)
+        insWd.run(`d-hist-${i}`, 'ws-alpha', 'stopped')
+      }
+      db.exec('COMMIT')
+
+      const reader = new OrchestrationDbReader({ dbPath: orchPath })
+      const lineage = await reader.readLineage('sess-leader', 'ws-alpha', () => 'unknown')
+      assert.equal(lineage.truncated, true)
+
+      const children = lineage.childrenByParent.get('sess-leader') ?? []
+      // Active workers MUST be preserved first even though buried beneath 120 newer historical rows!
+      const activeA = children.find((c) => c.sessionId === 'sess-worker-a')
+      const activeFu = children.find((c) => c.sessionId === 'sess-worker-fu')
+      assert.ok(activeA)
+      assert.equal(activeA.state, 'working')
+      assert.equal(activeA.isActive, true)
+      assert.ok(activeFu)
+      assert.equal(activeFu.state, 'working')
+      assert.equal(activeFu.isActive, true)
+      assert.equal(children[0]?.isActive, true)
+      assert.equal(children[1]?.isActive, true)
+      // Deduplicated: only 1 entry per assignee session ID.
+      const fuMatches = children.filter((c) => c.sessionId === 'sess-worker-fu')
+      assert.equal(fuMatches.length, 1)
+    } finally {
+      db.close()
+    }
+  })
+
+  it('strictly enforces workspace isolation for both orchestration.db and forkedFrom edges including conflicting sources', async () => {
+    const dir = makeTempDir('strict-ws-iso-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createSyntheticSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      // Current session is confirmed ws-alpha in both sources.
+      insertSessionRecord(sdb, 'sess-cur', {
+        conversationName: 'Current Alpha',
+        location: { workspaceId: 'ws-alpha' },
+        forkedFrom: { sessionId: 'sess-mid-beta' }
+      })
+      sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(
+        'sess-cur',
+        'ws-alpha',
+        '1',
+        10,
+        0
+      )
+
+      // Conflicting current session: chatState says ws-alpha, location says ws-beta -> resolveCurrentWorkspaceId === null.
+      insertSessionRecord(sdb, 'sess-conflict-cur', {
+        conversationName: 'Ambiguous Current',
+        location: { workspaceId: 'ws-beta' }
+      })
+      sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(
+        'sess-conflict-cur',
+        'ws-alpha',
+        '1',
+        10,
+        0
+      )
+
+      // Intermediate forked node belongs to ws-beta; its parent belongs to ws-alpha -> MUST STOP at intermediate node!
+      insertSessionRecord(sdb, 'sess-root-alpha', {
+        conversationName: 'Root Alpha',
+        location: { workspaceId: 'ws-alpha' }
+      })
+      insertSessionRecord(sdb, 'sess-mid-beta', {
+        conversationName: 'Mid Beta',
+        location: { workspaceId: 'ws-beta' },
+        forkedFrom: { sessionId: 'sess-root-alpha' }
+      })
+      // Forked child with missing workspace (unknown) -> MUST BE EXCLUDED in strict mode.
+      insertSessionRecord(sdb, 'sess-fork-unknown', {
+        conversationName: 'Fork Unknown',
+        forkedFrom: { sessionId: 'sess-cur' }
+      })
+      // Forked child matching ws-alpha -> INCLUDED.
+      insertSessionRecord(sdb, 'sess-fork-alpha', {
+        conversationName: 'Fork Alpha',
+        location: { workspaceId: 'ws-alpha' },
+        forkedFrom: { sessionId: 'sess-cur' }
+      })
+
+      // Child with wd.worktree_id === 'ws-alpha', MISSING record location, BUT journal_chat_state.workspace_id === 'ws-beta' -> CONFLICT -> MUST BE REJECTED!
+      insertSessionRecord(sdb, 'sess-orch-conflict-child', {
+        conversationName: 'No Location Conflict Child'
+      })
+      sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(
+        'sess-orch-conflict-child',
+        'ws-beta',
+        '1',
+        10,
+        0
+      )
+      // Child with wd.worktree_id === 'ws-alpha' and no session DB record at all -> ACCEPTED (wd.worktree_id verified, no conflict).
+      // Cross-workspace orchestration parent (ws-beta) -> MUST BE REJECTED.
+      insertSessionRecord(sdb, 'sess-orch-parent-beta', {
+        conversationName: 'Parent Beta',
+        location: { workspaceId: 'ws-beta' }
+      })
+      // Unknown-workspace orchestration parent (no location, no chatState) -> MUST BE REJECTED (upward requires 'match').
+      insertSessionRecord(sdb, 'sess-orch-parent-unknown', {
+        conversationName: 'Parent Unknown'
+      })
+
+      odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)').run('t-conf', 'Conflict', 'Conflict Child')
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-conf',
+        't-conf',
+        'sess-cur',
+        'sess-orch-conflict-child',
+        'dispatched'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-conf',
+        'ws-alpha',
+        'ready'
+      )
+
+      odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)').run('t-ok', 'OK', 'Clean Child')
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ok',
+        't-ok',
+        'sess-cur',
+        'sess-orch-clean-child',
+        'dispatched'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ok',
+        'ws-alpha',
+        'ready'
+      )
+
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-par',
+        null,
+        'sess-orch-parent-unknown',
+        'sess-cur',
+        'dispatched'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-par',
+        'ws-alpha',
+        'ready'
+      )
+
+      const sReader = new SessionDbReader({ dbPath: sessionDbPath })
+      const oReader = new OrchestrationDbReader({ dbPath: orchDbPath })
+
+      const checkResult = await sReader.readSessionCycle(
+        'sess-cur',
+        (ctx) => {
+          assert.equal(resolveCurrentWorkspaceId(ctx, 'sess-cur'), 'ws-alpha')
+          assert.equal(resolveCurrentWorkspaceId(ctx, 'sess-conflict-cur'), null)
+          assert.equal(checkSessionWorkspace(ctx, 'sess-orch-conflict-child', 'ws-alpha'), 'conflict')
+          assert.equal(checkSessionWorkspace(ctx, 'sess-orch-parent-unknown', 'ws-alpha'), 'unknown')
+          assert.equal(checkSessionWorkspace(ctx, 'sess-fork-alpha', 'ws-alpha'), 'match')
+
+          const strictTree = extractThreadTreeFromSessionDb(ctx, 'sess-cur', {
+            currentWorkspaceId: 'ws-alpha'
+          })
+          assert.ok(strictTree)
+          // Stopped at cross-workspace intermediate node: neither sess-mid-beta nor sess-root-alpha appears!
+          assert.equal(strictTree.ancestors.length, 0)
+          // Forked child with unknown workspace excluded; matching ws-alpha included!
+          assert.deepEqual(
+            strictTree.current.children.map((c) => c.sessionId),
+            ['sess-fork-alpha']
+          )
+
+          const excluded = findLineageExcludedSessionIds(
+            ctx,
+            'sess-cur',
+            ['sess-mid-beta', 'sess-root-alpha', 'sess-fork-unknown', 'sess-fork-alpha'],
+            undefined,
+            undefined,
+            'ws-alpha'
+          )
+          assert.equal(excluded.has('sess-mid-beta'), false)
+          assert.equal(excluded.has('sess-root-alpha'), false)
+          assert.equal(excluded.has('sess-fork-unknown'), false)
+          assert.equal(excluded.has('sess-fork-alpha'), true)
+
+          return {
+            checker: (peerId: string) => checkSessionWorkspace(ctx, peerId, 'ws-alpha')
+          }
+        },
+        { force: true }
+      )
+      assert.equal(checkResult.ok, true)
+
+      // Verify orchestration.db checks inside a live SessionDbReader cycle with warmed driver.
+      await oReader.warmDriver()
+      const orchLineage = await sReader.readSessionCycle(
+        'sess-cur',
+        (ctx) =>
+          oReader.readLineageSync('sess-cur', 'ws-alpha', (peerId) =>
+            checkSessionWorkspace(ctx, peerId, 'ws-alpha')
+          ),
+        { force: true }
+      )
+      assert.equal(orchLineage.ok, true)
+      if (orchLineage.ok) {
+        // Upward parent with 'unknown' workspace REJECTED!
+        assert.equal(orchLineage.value.ancestors.length, 0)
+        // Downward child with wd.worktree_id=ws-alpha, missing location, chatState=ws-beta REJECTED!
+        const childIds = (orchLineage.value.childrenByParent.get('sess-cur') ?? []).map(
+          (c) => c.sessionId
+        )
+        assert.deepEqual(childIds, ['sess-orch-clean-child'])
+        assert.equal(orchLineage.value.allLineageSessionIds.has('sess-orch-conflict-child'), false)
+        assert.equal(orchLineage.value.allLineageSessionIds.has('sess-orch-parent-unknown'), false)
+      }
+    } finally {
+      sdb.close()
+      odb.close()
     }
   })
 })

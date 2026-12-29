@@ -32,6 +32,7 @@ interface ViewUiState {
   sideChatsExpanded: boolean
   currentTaskExpanded: boolean
   ancestorsExpanded: boolean
+  expandedCompletedParentIds: Set<string>
 }
 
 function clearElement(el: HTMLElement): void {
@@ -88,7 +89,7 @@ function renderCurrentTaskSection(
   const arrowEl = doc.createElement('span')
   arrowEl.className = 'sc-current-task-arrow'
   arrowEl.setAttribute('aria-hidden', 'true')
-  arrowEl.textContent = state.currentTaskExpanded ? 'v' : '>'
+  arrowEl.textContent = state.currentTaskExpanded ? '▾' : '▸'
   headerBtn.appendChild(arrowEl)
 
   headerBtn.addEventListener('click', () => {
@@ -226,10 +227,27 @@ function renderSideChatsSection(
   return section
 }
 
+function hasActiveDescendant(node: ThreadTreeNode, remainingDepth: number = MAX_TREE_RENDER_DEPTH): boolean {
+  if (node.state !== 'done') {
+    return true
+  }
+  if (remainingDepth <= 0) {
+    return false
+  }
+  for (const child of node.children) {
+    if (hasActiveDescendant(child, remainingDepth - 1)) {
+      return true
+    }
+  }
+  return false
+}
+
 function renderTreeNode(
   doc: Document,
   node: ThreadTreeNode,
-  depth: number
+  depth: number,
+  state: ViewUiState,
+  rerender: () => void
 ): HTMLElement {
   const container = doc.createElement('div')
   container.className = 'sc-tree-node'
@@ -264,11 +282,50 @@ function renderTreeNode(
   container.appendChild(row)
 
   if (node.children.length > 0 && depth < MAX_TREE_RENDER_DEPTH) {
+    const activeChildren: ThreadTreeNode[] = []
+    const completedChildren: ThreadTreeNode[] = []
+    for (const child of node.children) {
+      if (hasActiveDescendant(child, MAX_TREE_RENDER_DEPTH - depth - 1)) {
+        activeChildren.push(child)
+      } else {
+        completedChildren.push(child)
+      }
+    }
+
     const childrenWrap = doc.createElement('div')
     childrenWrap.className = 'sc-tree-children'
-    for (const child of node.children) {
-      childrenWrap.appendChild(renderTreeNode(doc, child, depth + 1))
+    for (const child of activeChildren) {
+      childrenWrap.appendChild(renderTreeNode(doc, child, depth + 1, state, rerender))
     }
+
+    if (completedChildren.length > 0) {
+      const isExpanded = state.expandedCompletedParentIds.has(node.sessionId)
+      if (isExpanded) {
+        for (const child of completedChildren) {
+          childrenWrap.appendChild(renderTreeNode(doc, child, depth + 1, state, rerender))
+        }
+      }
+
+      const toggleBtn = doc.createElement('button')
+      toggleBtn.className = 'sc-tree-completed-toggle'
+      toggleBtn.setAttribute('type', 'button')
+      toggleBtn.setAttribute('data-action', 'toggle-completed-children')
+      toggleBtn.setAttribute('data-parent-session-id', node.sessionId)
+      toggleBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false')
+      toggleBtn.textContent = isExpanded
+        ? 'Hide completed'
+        : `Show ${completedChildren.length} completed`
+      toggleBtn.addEventListener('click', () => {
+        if (state.expandedCompletedParentIds.has(node.sessionId)) {
+          state.expandedCompletedParentIds.delete(node.sessionId)
+        } else {
+          state.expandedCompletedParentIds.add(node.sessionId)
+        }
+        rerender()
+      })
+      childrenWrap.appendChild(toggleBtn)
+    }
+
     container.appendChild(childrenWrap)
   }
 
@@ -352,7 +409,7 @@ function renderThreadTreeSection(
     section.appendChild(ancestorsWrap)
   }
 
-  section.appendChild(renderTreeNode(doc, data.current, 0))
+  section.appendChild(renderTreeNode(doc, data.current, 0, state, rerender))
   return section
 }
 
@@ -367,7 +424,8 @@ export function createTasksAndThreadsView(
     scopeKey: null,
     sideChatsExpanded: false,
     currentTaskExpanded: false,
-    ancestorsExpanded: false
+    ancestorsExpanded: false,
+    expandedCompletedParentIds: new Set()
   }
 
   return {
@@ -384,6 +442,7 @@ export function createTasksAndThreadsView(
         uiState.sideChatsExpanded = false
         uiState.currentTaskExpanded = false
         uiState.ancestorsExpanded = false
+        uiState.expandedCompletedParentIds.clear()
       }
 
       const doc = documentRef ?? globalThis.document
