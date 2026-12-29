@@ -22,14 +22,18 @@ const MAX_STORED_TITLE_CHARS = 256
 const STATE_PRIORITY: Record<SideChatState, number> = {
   waiting: 0,
   working: 1,
-  done: 2
+  failed: 2,
+  done: 3
 }
 
 export interface SideChatsHostAdapter {
   listAgents(workspaceId?: string): Promise<readonly AgentListEntry[]>
 }
 
-export function normalizeSideChatState(state: AgentRawState): SideChatState {
+export function normalizeSideChatState(state: AgentRawState | 'error'): SideChatState {
+  if (state === 'failed' || state === 'error') {
+    return 'failed'
+  }
   if (state === 'blocked' || state === 'waiting') {
     return 'waiting'
   }
@@ -152,6 +156,9 @@ function normalizeRemoteRawState(raw: unknown): AgentRawState {
   if (s === 'blocked' || s === 'waiting' || s === 'needs_input') {
     return 'waiting'
   }
+  if (s === 'failed' || s === 'error') {
+    return 'failed'
+  }
   return 'done'
 }
 
@@ -168,7 +175,11 @@ export async function listWorkspaceAgentsWithFallback(
   options: {
     readonly runOrcaJson?: <T>(
       args: readonly string[],
-      opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+      opts?: {
+        readonly timeoutMs?: number
+        readonly signal?: AbortSignal
+        readonly priority?: 'high' | 'normal'
+      }
     ) => Promise<T>
     readonly signal?: AbortSignal
   } = {}
@@ -185,7 +196,7 @@ export async function listWorkspaceAgentsWithFallback(
           ['agent', 'list', '--worktree', scope.worktreeSelector, '--json'],
           scope.environmentId
         ),
-        { timeoutMs: 2_500, signal: options.signal }
+        { timeoutMs: 2_500, signal: options.signal, priority: 'high' }
       )
       const list = response?.result?.agents
       if (!Array.isArray(list)) {

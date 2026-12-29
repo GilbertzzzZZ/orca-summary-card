@@ -528,4 +528,75 @@ describe('FaultIsolator', () => {
     assert.equal(isolator.getAllSnapshots().context?.scopeKey, longScopeKey)
     isolator.dispose()
   })
+
+  it('tracks hasInFlight accurately and patches latest snapshot with version bump, guards, and IPC budget enforcement', async () => {
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const gate = createDeferred<void>()
+    const pushed: number[] = []
+    isolator.onSnapshot((snap) => {
+      pushed.push(snap.version)
+    })
+
+    isolator.register({
+      id: 'tasks-and-threads',
+      async collect() {
+        await gate.promise
+        return { status: 'ready', data: { state: 'working', count: 1 } }
+      }
+    })
+
+    bus.applyWorkspaceContext({ workspaceId: 'ws-patch', displayName: 'Patch' })
+    const scope = bus.getScope()
+    assert.equal(isolator.hasInFlight('tasks-and-threads'), false)
+
+    const collectPromise = isolator.collect('tasks-and-threads')
+    assert.equal(isolator.hasInFlight('tasks-and-threads'), true)
+    gate.resolve()
+    const initial = await collectPromise
+    assert.equal(isolator.hasInFlight('tasks-and-threads'), false)
+    assert.equal(initial?.version, 1)
+
+    // Mismatched scopeKey or generation returns null and does not bump version.
+    assert.equal(
+      isolator.patchLatestSnapshot('tasks-and-threads', 'wrong-scope', scope.generation, () => ({
+        state: 'done'
+      })),
+      null
+    )
+    assert.equal(
+      isolator.patchLatestSnapshot('tasks-and-threads', scope.scopeKey, scope.generation + 1, () => ({
+        state: 'done'
+      })),
+      null
+    )
+    // Returning null from updater is a no-op.
+    assert.equal(
+      isolator.patchLatestSnapshot('tasks-and-threads', scope.scopeKey, scope.generation, () => null),
+      null
+    )
+
+    // Valid patch increments version and notifies snapshot listeners.
+    const patched = isolator.patchLatestSnapshot<{ state: string; count: number }>(
+      'tasks-and-threads',
+      scope.scopeKey,
+      scope.generation,
+      (prev) => ({ ...prev, state: 'done' })
+    )
+    assert.equal(patched?.version, 2)
+    assert.deepEqual(patched?.data, { state: 'done', count: 1 })
+    assert.deepEqual(pushed, [1, 2])
+
+    // Oversized patch is caught by sanitizeSnapshotForIpc budget.
+    const oversized = isolator.patchLatestSnapshot<{ state: string; pad?: string }>(
+      'tasks-and-threads',
+      scope.scopeKey,
+      scope.generation,
+      (prev) => ({ ...prev, pad: 'x'.repeat(MAX_BLOCK_SNAPSHOT_BYTES + 1024) })
+    )
+    assert.equal(oversized?.status, 'degraded')
+    assert.equal(oversized?.data, null)
+
+    isolator.dispose()
+  })
 })

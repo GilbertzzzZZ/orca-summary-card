@@ -153,6 +153,50 @@ export class FaultIsolator {
     return list
   }
 
+  hasInFlight(blockId: BlockId): boolean {
+    const entry = this.entries.get(blockId)
+    return entry !== undefined && entry.inFlight.size > 0
+  }
+
+  patchLatestSnapshot<T>(
+    blockId: BlockId,
+    expectedScopeKey: string,
+    expectedGeneration: number,
+    updater: (prev: T) => T | null
+  ): BlockSnapshot<T> | null {
+    if (this.disposed) {
+      return null
+    }
+    const entry = this.entries.get(blockId)
+    if (!entry || entry.latestSnapshot === null) {
+      return null
+    }
+    const prev = entry.latestSnapshot
+    if (
+      (prev.status !== 'ready' && prev.status !== 'degraded') ||
+      prev.data === null ||
+      prev.scopeKey !== expectedScopeKey ||
+      prev.generation !== expectedGeneration
+    ) {
+      return null
+    }
+    let nextData: T | null = null
+    try {
+      nextData = updater(prev.data as T)
+    } catch {
+      return null
+    }
+    if (nextData === null) {
+      return null
+    }
+    return this.commitSnapshot(entry, {
+      ...prev,
+      version: entry.version + 1,
+      updatedAt: this.now(),
+      data: nextData
+    }) as BlockSnapshot<T>
+  }
+
   /** Returns cached snapshot if it belongs to the current scope (or is a global block). */
   getSnapshot(blockId: BlockId): BlockSnapshot | null {
     const entry = this.entries.get(blockId)

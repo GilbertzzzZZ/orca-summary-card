@@ -40,6 +40,7 @@ export {
 }
 
 export const DEFAULT_WORKSPACE_REPOS_POLL_INTERVAL_MS = 8_000
+export const DEFAULT_WORKSPACE_REPOS_REMOTE_POLL_INTERVAL_MS = 12_000
 export const DEFAULT_WORKSPACE_REPOS_TIMEOUT_MS = 6_000
 export const DEFAULT_DISCOVERY_CACHE_TTL_MS = 60_000
 const MAX_REPO_SLUG_CACHE_ENTRIES = 100
@@ -71,6 +72,7 @@ export interface WorkspaceReposCollectorOptions {
   ) => Promise<GitHubRepoSlug | null>
   readonly validateCachedRepo?: (repo: DiscoveredRepo) => boolean
   readonly pollIntervalMs?: number
+  readonly remotePollIntervalMs?: number
   readonly timeoutMs?: number
   readonly discoveryCacheTtlMs?: number
   readonly now?: () => number
@@ -261,6 +263,8 @@ export function createWorkspaceReposCollector(
   return {
     id: 'workspace-repos',
     pollIntervalMs: options.pollIntervalMs ?? DEFAULT_WORKSPACE_REPOS_POLL_INTERVAL_MS,
+    remotePollIntervalMs:
+      options.remotePollIntervalMs ?? DEFAULT_WORKSPACE_REPOS_REMOTE_POLL_INTERVAL_MS,
     keepAliveWhenPanelClosed: false,
     refreshOnScopeChange: true,
     timeoutMs: options.timeoutMs ?? DEFAULT_WORKSPACE_REPOS_TIMEOUT_MS,

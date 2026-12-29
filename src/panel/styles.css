@@ -6,6 +6,13 @@
   --sc-fg: var(--orca-foreground, #e6e8ec);
   --sc-muted-fg: var(--orca-muted-foreground, #9aa1ad);
   --sc-card-bg: color-mix(in srgb, var(--orca-secondary, #262626) 95.5%, var(--orca-foreground, #f0f0f0));
+  --sc-surface-bg: var(--sc-card-bg);
+  --sc-status-working: #facc15;
+  --sc-status-waiting: #f97316;
+  --sc-status-done-unread: #10b981;
+  --sc-status-done-read: rgba(235, 238, 244, 0.72);
+  --sc-status-failed: #ef4444;
+  --sc-status-unknown: var(--sc-muted-fg);
   --sc-select-bg: color-mix(in srgb, var(--orca-secondary, #262626) 90%, var(--orca-foreground, #f0f0f0));
   --sc-chart-bg: rgba(0, 0, 0, 0.16);
   --sc-tooltip-bg: var(--orca-popover, #1f2229);
@@ -53,6 +60,13 @@ html.light {
   --sc-fg: var(--orca-foreground, #1a1d23);
   --sc-muted-fg: var(--orca-muted-foreground, #5f6672);
   --sc-card-bg: var(--orca-secondary, #f5f5f5);
+  --sc-surface-bg: var(--sc-card-bg);
+  --sc-status-working: #b45309;
+  --sc-status-waiting: #ea580c;
+  --sc-status-done-unread: #059669;
+  --sc-status-done-read: rgba(95, 102, 114, 0.65);
+  --sc-status-failed: #dc2626;
+  --sc-status-unknown: var(--sc-muted-fg);
   --sc-select-bg: var(--orca-card, #ffffff);
   --sc-chart-bg: rgba(0, 0, 0, 0.03);
   --sc-tooltip-bg: var(--orca-popover, #ffffff);
@@ -1664,26 +1678,56 @@ select:focus-visible {
   flex-shrink: 0;
 }
 
+@keyframes sc-waiting-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--sc-status-waiting) 55%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--sc-status-waiting) 0%, transparent);
+  }
+}
+
 .sc-dot {
   display: inline-block;
   width: 0.4375rem;
   height: 0.4375rem;
   border-radius: 50%;
-  background: var(--sc-muted-fg);
+  background: var(--sc-status-unknown);
   flex-shrink: 0;
 }
 
-.sc-dot-working {
-  background: var(--sc-accent);
-  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--sc-accent) 26%, transparent);
+.sc-dot-working,
+.sc-working-spinner {
+  background: transparent;
+  border: 1.5px solid color-mix(in srgb, var(--sc-status-working) 28%, transparent);
+  border-top-color: var(--sc-status-working);
+  border-right-color: var(--sc-status-working);
+  box-shadow: none;
+  animation: sc-spin 900ms linear infinite;
 }
 
 .sc-dot-waiting {
-  background: var(--sc-warning);
+  background: var(--sc-status-waiting);
+  animation: sc-waiting-pulse 1.8s ease-in-out infinite;
 }
 
-.sc-dot-done {
-  background: var(--sc-ok);
+.sc-dot-done,
+.sc-dot-done-read {
+  background: var(--sc-status-done-read);
+}
+
+.sc-dot-done-unread {
+  background: var(--sc-status-done-unread);
+}
+
+.sc-dot-failed {
+  background: var(--sc-status-failed);
+}
+
+.sc-dot-unknown {
+  background: transparent;
+  border: 1.5px solid var(--sc-status-unknown);
 }
 
 /* Full-bleed softer inner divider with symmetric top/bottom rhythm around Current Task */
@@ -1799,26 +1843,70 @@ select:focus-visible {
   color: var(--sc-fg);
 }
 
-.sc-tree-corner-dot {
+.sc-tree-corner-dot,
+.sc-tree-icon-status {
   position: absolute;
   right: -0.125rem;
   bottom: -0.125rem;
   width: 0.5rem;
   height: 0.5rem;
-  border: 1.5px solid var(--sc-card-bg);
-  box-shadow: none;
+  border: 1.5px solid var(--sc-surface-bg);
+  box-shadow: 0 0 0 1px var(--sc-surface-bg);
 }
 
-.sc-tree-row:hover .sc-tree-corner-dot {
-  border-color: color-mix(in srgb, var(--sc-fg) 8%, var(--sc-card-bg));
+.sc-tree-corner-dot.sc-dot-working,
+.sc-tree-icon-status.sc-dot-working {
+  background-color: var(--sc-surface-bg);
+  border-color: color-mix(in srgb, var(--sc-status-working) 32%, var(--sc-surface-bg));
+  border-top-color: var(--sc-status-working);
+  border-right-color: var(--sc-status-working);
+  box-shadow: 0 0 0 1.5px var(--sc-surface-bg);
 }
 
-.sc-tree-row.sc-tree-current .sc-tree-corner-dot {
-  border-color: color-mix(in srgb, var(--sc-fg) 8%, var(--sc-card-bg));
+.sc-tree-corner-dot.sc-dot-waiting,
+.sc-tree-icon-status.sc-dot-waiting {
+  border-color: var(--sc-surface-bg);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--sc-status-waiting) 55%, transparent);
 }
 
-.sc-tree-row.sc-tree-current:hover .sc-tree-corner-dot {
-  border-color: color-mix(in srgb, var(--sc-fg) 11%, var(--sc-card-bg));
+.sc-tree-corner-dot.sc-dot-unknown,
+.sc-tree-icon-status.sc-dot-unknown {
+  background-color: var(--sc-surface-bg);
+  border-color: var(--sc-status-unknown);
+  box-shadow: 0 0 0 1.5px var(--sc-surface-bg);
+}
+
+.sc-tree-row:hover .sc-tree-corner-dot,
+.sc-tree-row:hover .sc-tree-icon-status {
+  --sc-surface-bg: color-mix(in srgb, var(--sc-fg) 8%, var(--sc-card-bg));
+}
+
+.sc-tree-row.sc-tree-current .sc-tree-corner-dot,
+.sc-tree-row.sc-tree-current .sc-tree-icon-status {
+  --sc-surface-bg: color-mix(in srgb, var(--sc-fg) 8%, var(--sc-card-bg));
+}
+
+.sc-tree-row.sc-tree-current:hover .sc-tree-corner-dot,
+.sc-tree-row.sc-tree-current:hover .sc-tree-icon-status {
+  --sc-surface-bg: color-mix(in srgb, var(--sc-fg) 11%, var(--sc-card-bg));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sc-spinning,
+  .sc-dot-working,
+  .sc-working-spinner,
+  .sc-dot-waiting {
+    animation: none;
+  }
+
+  .sc-dot-working,
+  .sc-working-spinner {
+    border-color: var(--sc-status-working);
+  }
+
+  .sc-dot-waiting {
+    box-shadow: none;
+  }
 }
 
 .sc-tree-children {

@@ -115,7 +115,7 @@ function makeHistory(overrides: Partial<TrendChartHistoryInput> = {}): TrendChar
   const endMs = startMs + 600_000
   return {
     range: '10m',
-    stepSec: 8,
+    stepSec: 5,
     windowSec: 600,
     startMs,
     endMs,

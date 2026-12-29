@@ -55,6 +55,7 @@ interface SessionRecordMeta {
   readonly model: string | null
   readonly effort: string | null
   readonly provider: string | null
+  readonly title: string | null
 }
 
 interface CacheEntry {
@@ -63,6 +64,7 @@ interface CacheEntry {
   readonly fingerprint: string
   readonly checkedAt: number
   readonly value: ContextWindowUsage | null
+  readonly sessionMeta: { readonly provider: string | null; readonly title: string | null }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -161,7 +163,7 @@ function readChatState(db: SqliteDatabaseLike, sessionId: string): ChatStateMeta
 }
 
 function readSessionRecordMeta(db: SqliteDatabaseLike, sessionId: string): SessionRecordMeta {
-  const empty: SessionRecordMeta = { model: null, effort: null, provider: null }
+  const empty: SessionRecordMeta = { model: null, effort: null, provider: null, title: null }
   try {
     const res = queryBoundedRows<{ record_json?: unknown }>(
       db,
@@ -178,10 +180,26 @@ function readSessionRecordMeta(db: SqliteDatabaseLike, sessionId: string): Sessi
       return empty
     }
     const options = isRecord(parsed.options) ? parsed.options : null
+    const switchDivider = isRecord(parsed.providerSwitchDivider)
+      ? parsed.providerSwitchDivider
+      : null
+    const providerConversationTitle = isRecord(parsed.providerConversationTitle)
+      ? parsed.providerConversationTitle
+      : null
     return {
       model: normalizeModel(options?.model),
       effort: nonEmptyString(options?.effort),
-      provider: nonEmptyString(parsed.provider)
+      provider:
+        nonEmptyString(parsed.provider) ??
+        nonEmptyString(parsed.agent) ??
+        nonEmptyString(options?.provider) ??
+        nonEmptyString(options?.agent) ??
+        nonEmptyString(switchDivider?.toAgent),
+      title:
+        nonEmptyString(parsed.conversationName) ??
+        nonEmptyString(providerConversationTitle?.title) ??
+        nonEmptyString(parsed.title) ??
+        nonEmptyString(parsed.name)
     }
   } catch {
     return empty
@@ -433,6 +451,12 @@ export class ContextUsageReader {
     this.cache = null
   }
 
+  getLastSessionMeta(
+    sessionId: string
+  ): { readonly provider: string | null; readonly title: string | null } | null {
+    return this.cache && this.cache.sessionId === sessionId ? this.cache.sessionMeta : null
+  }
+
   async read(sessionId: string): Promise<ContextWindowUsage | null> {
     if (!sessionId) {
       return null
@@ -457,16 +481,22 @@ export class ContextUsageReader {
       return this.cache.value
     }
 
-    const dbResult = await withReadOnlyDatabase<ContextWindowUsage | null>(
+    const dbResult = await withReadOnlyDatabase<{
+      readonly value: ContextWindowUsage | null
+      readonly sessionMeta: { readonly provider: string | null; readonly title: string | null }
+    }>(
       dbPath,
       (db) => {
+        // Read session record metadata BEFORE checking journal_chat_state so brand-new,
+        // zero-turn, or freshly switched threads still expose authoritative provider/title.
+        const recordMeta = readSessionRecordMeta(db, sessionId)
+        const sessionMeta = { provider: recordMeta.provider, title: recordMeta.title }
         const chatState = readChatState(db, sessionId)
         if (!chatState) {
-          return null
+          return { value: null, sessionMeta }
         }
-        const recordMeta = readSessionRecordMeta(db, sessionId)
         if (!hasJournalItemsKindIndex(db)) {
-          return null
+          return { value: null, sessionMeta }
         }
 
         const stmt = db.prepare(CONTEXT_USAGE_QUERY)
@@ -490,10 +520,10 @@ export class ContextUsageReader {
 
           const parsed = parseTurnContextUsage(payloadJson, recordMeta)
           if (parsed !== null) {
-            return parsed
+            return { value: parsed, sessionMeta }
           }
         }
-        return null
+        return { value: null, sessionMeta }
       },
       {
         timeoutMs: this.timeoutMs,
@@ -510,8 +540,9 @@ export class ContextUsageReader {
       sessionId,
       fingerprint: preFingerprint,
       checkedAt: this.nowFn(),
-      value: dbResult.value
+      value: dbResult.value.value,
+      sessionMeta: dbResult.value.sessionMeta
     }
-    return dbResult.value
+    return dbResult.value.value
   }
 }

@@ -619,4 +619,238 @@ describe('BlockScheduler', () => {
     await p
     scheduler.dispose()
   })
+
+  it('applies remotePollIntervalMs on remote scopes, keeps keepAlive alive when closed on remote, wakes remote immediately, and emits idle step-down collect even with in-flight run', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    let onWorkspaceChanged: ((ctx: { workspaceId?: string | null; displayName?: string | null } | null) => void) | null = null
+    const bus = new ContextBus()
+    await bus.start({
+      readContext: async () => ({ workspaceId: 'ws-local', displayName: 'Local' }),
+      listWorkspaces: async () => [
+        { id: 'ws-local', name: 'Local', path: '/tmp/local', branch: 'main', hostId: 'local' },
+        { id: 'ws-remote', name: 'Remote', path: '/srv/remote', branch: 'main', hostId: 'runtime:env-1' }
+      ],
+      onWorkspaceChanged(listener) {
+        onWorkspaceChanged = listener
+        return () => undefined
+      }
+    })
+
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator, { idleThresholdMs: 300_000 })
+
+    let tasksPolls = 0
+    let machinePolls = 0
+    const machineIntervalsSeen: Array<number | null> = []
+    let holdMachineCollect: (() => void) | null = null
+
+    scheduler.register({
+      id: 'tasks-and-threads',
+      pollIntervalMs: 5_000,
+      remotePollIntervalMs: 3_000,
+      async collect() {
+        tasksPolls += 1
+        return { status: 'ready', data: { tasksPolls } }
+      }
+    })
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 5_000,
+      closedPollIntervalMs: 5_000,
+      idlePollIntervalMs: 60_000,
+      keepAliveWhenPanelClosed: true,
+      refreshOnScopeChange: true,
+      async collect({ scope }) {
+        machinePolls += 1
+        machineIntervalsSeen.push(scheduler.getBlockPollInterval('machine'))
+        if (holdMachineCollect) {
+          await new Promise<void>((resolve) => {
+            const release = holdMachineCollect
+            holdMachineCollect = null
+            setTimeout(() => {
+              release?.()
+              resolve()
+            }, 200)
+          })
+        }
+        return {
+          status: 'ready',
+          data: { sampledAt: Date.now(), isRemoteHost: scope.isRemote }
+        }
+      }
+    })
+
+    // 1. Open panel on local scope: tasks-and-threads runs at 5s.
+    const ac1 = new AbortController()
+    const p1 = scheduler.handlePresence(
+      { clientId: 'panel-1', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-1',
+      ac1.signal
+    )
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('tasks-and-threads'), 5_000)
+
+    // 2. Switch to remote scope while open: tasks-and-threads switches immediately to 3s remotePollIntervalMs.
+    onWorkspaceChanged!({ workspaceId: 'ws-remote', displayName: 'Remote' })
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('tasks-and-threads'), 3_000)
+    const tasksAfterRemoteSwitch = tasksPolls
+    t.mock.timers.tick(3_000)
+    await flushMicrotasks()
+    assert.equal(tasksPolls, tasksAfterRemoteSwitch + 1)
+
+    // 3. Close panel while on remote scope: keepAlive machine MUST remain scheduled (5s closed cadence).
+    ac1.abort()
+    await p1
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('machine'), 5_000)
+    const machineBeforeClosedTick = machinePolls
+    t.mock.timers.tick(5_000)
+    await flushMicrotasks()
+    assert.equal(machinePolls, machineBeforeClosedTick + 1)
+
+    // 4. Wake panel on remote scope 1s after closed-panel placeholder sample: MUST fetch immediately (not skip on sampledAt).
+    t.mock.timers.tick(1_000)
+    await flushMicrotasks()
+    const machineBeforeWake = machinePolls
+    const ac2 = new AbortController()
+    const p2 = scheduler.handlePresence(
+      { clientId: 'panel-1', leaseGeneration: 2, pollMs: PRESENCE_POLL_MS },
+      'panel-1',
+      ac2.signal
+    )
+    await flushMicrotasks()
+    assert.equal(machinePolls, machineBeforeWake + 1)
+
+    // 5. Close panel, bump activity 100ms after a 5s tick so idle hits at T+305.1s while T+305.0s collect is in flight.
+    ac2.abort()
+    await p2
+    await flushMicrotasks()
+    t.mock.timers.tick(5_000)
+    await flushMicrotasks()
+    t.mock.timers.tick(100)
+    scheduler.recordActivity()
+    t.mock.timers.tick(4_900)
+    await flushMicrotasks()
+    for (let step = 0; step < 58; step += 1) {
+      t.mock.timers.tick(5_000)
+      await flushMicrotasks()
+    }
+    t.mock.timers.tick(4_900)
+    await flushMicrotasks()
+    holdMachineCollect = () => {}
+    t.mock.timers.tick(100)
+    await flushMicrotasks()
+    assert.equal(isolator.hasInFlight('machine'), true)
+    assert.equal(machineIntervalsSeen[machineIntervalsSeen.length - 1], 5_000)
+    // Hit T+305.1s idle transition while the T+305.0s 5s collect is still in flight.
+    t.mock.timers.tick(100)
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('machine'), 60_000)
+    // Let the in-flight collect settle (100ms later); follow-up collect MUST run immediately with 60_000 interval.
+    t.mock.timers.tick(100)
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    assert.equal(machineIntervalsSeen[machineIntervalsSeen.length - 1], 60_000)
+
+    scheduler.dispose()
+  })
+
+  it('emits immediate 60s idle collect when closing a panel open >= 5m and runs follow-up collect when waking remote during an in-flight closed collect', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    await bus.start({
+      readContext: async () => ({ workspaceId: 'ws-remote', displayName: 'Remote' }),
+      listWorkspaces: async () => [
+        { id: 'ws-remote', name: 'Remote', path: '/srv/remote', branch: 'main', hostId: 'runtime:env-1' }
+      ],
+      onWorkspaceChanged: () => () => undefined
+    })
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator, { idleThresholdMs: 300_000 })
+
+    const intervalsSeen: Array<{ interval: number | null; active: boolean }> = []
+    let holdNextCollect = false
+
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 5_000,
+      closedPollIntervalMs: 5_000,
+      idlePollIntervalMs: 60_000,
+      keepAliveWhenPanelClosed: true,
+      refreshOnScopeChange: true,
+      async collect() {
+        const active = scheduler.isPanelActive()
+        intervalsSeen.push({ interval: scheduler.getBlockPollInterval('machine'), active })
+        if (holdNextCollect) {
+          holdNextCollect = false
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, 150)
+          })
+        }
+        return { status: 'ready', data: { sampledAt: Date.now(), isRemoteHost: true } }
+      }
+    })
+
+    // 1. Keep panel open for > 5 minutes via presence renewals without activity events, then close.
+    let gen = 1
+    let ac = new AbortController()
+    let p = scheduler.handlePresence(
+      { clientId: 'panel-idle-close', leaseGeneration: gen, pollMs: 15_000 },
+      'panel-idle-close',
+      ac.signal
+    )
+    await flushMicrotasks()
+    for (let i = 0; i < 21; i += 1) {
+      t.mock.timers.tick(5_000)
+      await flushMicrotasks()
+      t.mock.timers.tick(5_000)
+      await flushMicrotasks()
+      t.mock.timers.tick(5_000)
+      await flushMicrotasks()
+      await p
+      gen += 1
+      ac = new AbortController()
+      p = scheduler.handlePresence(
+        { clientId: 'panel-idle-close', leaseGeneration: gen, pollMs: 15_000 },
+        'panel-idle-close',
+        ac.signal
+      )
+      await flushMicrotasks()
+    }
+    // Over 315s elapsed with no workspace/agent activity -> closing panel steps straight to 60_000 AND emits immediately.
+    const countBeforeClose = intervalsSeen.length
+    ac.abort()
+    await p
+    await flushMicrotasks()
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('machine'), 60_000)
+    assert.equal(intervalsSeen.length, countBeforeClose + 1)
+    assert.equal(intervalsSeen[intervalsSeen.length - 1]!.interval, 60_000)
+
+    // 2. Wake panel on remote scope while a closed-panel collect is in flight -> must run follow-up collect after settlement.
+    holdNextCollect = true
+    t.mock.timers.tick(60_000)
+    await flushMicrotasks()
+    assert.equal(isolator.hasInFlight('machine'), true)
+    assert.equal(intervalsSeen[intervalsSeen.length - 1]!.active, false)
+
+    const wakeAc = new AbortController()
+    const wakeP = scheduler.handlePresence(
+      { clientId: 'panel-idle-close', leaseGeneration: gen + 1, pollMs: PRESENCE_POLL_MS },
+      'panel-idle-close',
+      wakeAc.signal
+    )
+    await flushMicrotasks()
+    t.mock.timers.tick(150)
+    await flushMicrotasks()
+    await flushMicrotasks()
+    await flushMicrotasks()
+    assert.equal(intervalsSeen[intervalsSeen.length - 1]!.active, true)
+
+    wakeAc.abort()
+    await wakeP
+    scheduler.dispose()
+  })
 })

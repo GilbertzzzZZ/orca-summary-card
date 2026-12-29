@@ -106,7 +106,12 @@ function buildHostSummaryText(data: MachineBlockData): string | null {
   if (data.chip?.summary) {
     parts.push(data.chip.summary)
   }
-  if (data.isRemoteHost && data.loadAvg && typeof data.loadAvg[0] === 'number') {
+  if (
+    data.isRemoteHost &&
+    data.remoteTier !== 'full' &&
+    data.loadAvg &&
+    typeof data.loadAvg[0] === 'number'
+  ) {
     parts.push(`load ${data.loadAvg[0].toFixed(2)}`)
   }
   return parts.length > 0 ? parts.join(' · ') : null
@@ -124,7 +129,12 @@ function buildHostTooltip(data: MachineBlockData): string {
   } else {
     parts.push(data.hostLabel)
   }
-  if (data.isRemoteHost && data.loadAvg && typeof data.loadAvg[0] === 'number') {
+  if (
+    data.isRemoteHost &&
+    data.remoteTier !== 'full' &&
+    data.loadAvg &&
+    typeof data.loadAvg[0] === 'number'
+  ) {
     parts.push(`Load 1m: ${data.loadAvg[0].toFixed(2)}`)
   }
   return parts.join(' · ')
@@ -264,9 +274,29 @@ interface MetricDomNode {
   chart: HTMLElement | null
 }
 
+type HostTier = 'local' | 'full' | 'basic' | 'unavailable'
+
+function resolveHostTier(data: MachineBlockData | null): HostTier {
+  if (!data) {
+    return 'local'
+  }
+  if (data.remoteTier) {
+    return data.remoteTier
+  }
+  if (data.state === 'remote-unavailable') {
+    return 'unavailable'
+  }
+  if (data.isRemoteHost) {
+    return 'basic'
+  }
+  return 'local'
+}
+
 interface MachineActiveRefs {
   doc: Document
   root: HTMLElement
+  scopeKey: string
+  generation: number
   data: MachineBlockData | null
   helpers: BlockViewHelpers
   remoteEl: HTMLElement | null
@@ -287,6 +317,8 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
   let cachedHistory: HostHistoryQueryResult | null = null
   let lastHistorySampledAt: number | null = null
   let lastSeenVolumeKey: string | null = null
+  let activeScopeKey: string | null = null
+  let activeRemoteTier: HostTier = 'local'
   let historyLoading = false
   let copySeq = 0
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null
@@ -310,7 +342,9 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
     if (!refs.trendsAllBtn) {
       return
     }
-    const allExpanded = expandedMetrics.size === METRIC_SPECS.length
+    const visibleCount = refs.metricNodes.size > 0 ? refs.metricNodes.size : METRIC_SPECS.length
+    const allExpanded =
+      visibleCount > 0 && Array.from(refs.metricNodes.keys()).every((kind) => expandedMetrics.has(kind))
     refs.trendsAllBtn.setAttribute('aria-expanded', allExpanded ? 'true' : 'false')
   }
 
@@ -445,6 +479,8 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
     const reqRange = selectedRange
     const reqSampledAt = liveData.sampledAt
     const reqVolume = liveData.diskVolumeKey ?? null
+    const reqScopeKey = refs.scopeKey
+    const reqGeneration = refs.generation
 
     if (
       !params.force &&
@@ -474,15 +510,31 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
     }
 
     const live = activeRefs
-    if (!live || !live.data || live.data.state !== 'local' || expandedMetrics.size === 0) {
+    if (
+      !live ||
+      !live.data ||
+      live.data.state !== 'local' ||
+      live.data.supportsHistory === false ||
+      expandedMetrics.size === 0
+    ) {
       historyLoading = false
       return
     }
-    if (selectedRange !== reqRange) {
+    if (
+      selectedRange !== reqRange ||
+      live.scopeKey !== reqScopeKey ||
+      live.generation !== reqGeneration
+    ) {
+      historyLoading = false
       return
     }
 
     if (res && res.ok && res.history) {
+      if (res.scopeKey !== live.scopeKey || res.generation !== live.generation) {
+        historyLoading = false
+        refreshAllExpandedCharts(live)
+        return
+      }
       const resVolume = res.diskVolumeKey ?? null
       const liveVolume = live.data.diskVolumeKey ?? null
       const reqVolumeMatches = reqVolume === null || resVolume === null || resVolume === reqVolume
@@ -511,6 +563,16 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
     if (nextVolume !== null) {
       lastSeenVolumeKey = nextVolume
     }
+  }
+
+  const handleScopeOrTierTransition = (scopeKey: string, data: MachineBlockData): void => {
+    const nextTier = resolveHostTier(data)
+    if ((activeScopeKey !== null && scopeKey !== activeScopeKey) || nextTier !== activeRemoteTier) {
+      resetHistoryState()
+    }
+    activeScopeKey = scopeKey
+    activeRemoteTier = nextTier
+    handleVolumeTransition(data)
   }
 
   const maybeRefreshExpandedHistory = (refs: MachineActiveRefs, data: MachineBlockData): void => {
@@ -553,19 +615,23 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       return
     }
     const wasCollapsed = expandedMetrics.size === 0
-    const allExpanded = expandedMetrics.size === METRIC_SPECS.length
+    const visibleKinds =
+      activeRefs.metricNodes.size > 0
+        ? Array.from(activeRefs.metricNodes.keys())
+        : METRIC_SPECS.map((s) => s.kind)
+    const allExpanded = visibleKinds.length > 0 && visibleKinds.every((k) => expandedMetrics.has(k))
     if (allExpanded) {
       expandedMetrics.clear()
       resetHistoryState()
     } else {
-      for (const spec of METRIC_SPECS) {
-        expandedMetrics.add(spec.kind)
+      for (const kind of visibleKinds) {
+        expandedMetrics.add(kind)
       }
     }
     const nowCollapsed = expandedMetrics.size === 0
     syncRangeSelect(activeRefs)
-    for (const spec of METRIC_SPECS) {
-      syncMetricChart(activeRefs, spec.kind, activeRefs.data)
+    for (const kind of visibleKinds) {
+      syncMetricChart(activeRefs, kind, activeRefs.data)
     }
     syncTrendsAllButton(activeRefs)
     if (wasCollapsed && !nowCollapsed) {
@@ -594,6 +660,8 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       const refs: MachineActiveRefs = {
         doc,
         root,
+        scopeKey: snapshot.scopeKey,
+        generation: snapshot.generation,
         data: snapshot.data,
         helpers,
         remoteEl: null,
@@ -606,6 +674,8 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
 
       const data = snapshot.data
       if (!data) {
+        activeScopeKey = snapshot.scopeKey
+        activeRemoteTier = 'local'
         resetHistoryState()
         const empty = doc.createElement('div')
         empty.className = 'sc-placeholder-meta sc-machine-empty'
@@ -616,6 +686,7 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       }
 
       if (data.state === 'remote-unavailable') {
+        handleScopeOrTierTransition(snapshot.scopeKey, data)
         resetHistoryState()
         const remote = doc.createElement('div')
         remote.className = 'sc-placeholder-meta sc-machine-remote'
@@ -626,7 +697,7 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         return
       }
 
-      handleVolumeTransition(data)
+      handleScopeOrTierTransition(snapshot.scopeKey, data)
 
       const header = doc.createElement('div')
       header.className = 'sc-host-header'
@@ -779,6 +850,10 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         root.appendChild(group)
       }
 
+      if (supportsHistory) {
+        syncTrendsAllButton(refs)
+      }
+
       container.appendChild(root)
       if (supportsHistory) {
         maybeRefreshExpandedHistory(refs, data)
@@ -800,8 +875,11 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         if (!activeRefs.remoteEl) {
           return false
         }
+        handleScopeOrTierTransition(snapshot.scopeKey, data)
         resetHistoryState()
         activeRefs.remoteEl.textContent = `${data.hostLabel} · ${REMOTE_UNAVAILABLE_SUFFIX}`
+        activeRefs.scopeKey = snapshot.scopeKey
+        activeRefs.generation = snapshot.generation
         activeRefs.data = data
         activeRefs.helpers = helpers
         return true
@@ -810,9 +888,16 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       if (data.state !== 'local' || activeRefs.data.state !== 'local') {
         return false
       }
+      if (snapshot.scopeKey !== activeRefs.scopeKey) {
+        return false
+      }
       const supportsHistory = data.supportsHistory !== false
       const prevSupportsHistory = activeRefs.data.supportsHistory !== false
-      if (supportsHistory !== prevSupportsHistory || Boolean(data.isRemoteHost) !== Boolean(activeRefs.data.isRemoteHost)) {
+      if (
+        supportsHistory !== prevSupportsHistory ||
+        Boolean(data.isRemoteHost) !== Boolean(activeRefs.data.isRemoteHost) ||
+        resolveHostTier(data) !== resolveHostTier(activeRefs.data)
+      ) {
         return false
       }
       if (!activeRefs.identityBtn || (supportsHistory && !activeRefs.trendsAllBtn)) {
@@ -823,9 +908,11 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         return false
       }
 
+      activeRefs.scopeKey = snapshot.scopeKey
+      activeRefs.generation = snapshot.generation
       activeRefs.data = data
       activeRefs.helpers = helpers
-      handleVolumeTransition(data)
+      handleScopeOrTierTransition(snapshot.scopeKey, data)
       populateHostIdentityButton(activeRefs.doc, activeRefs.identityBtn, data)
       if (supportsHistory) {
         syncRangeSelect(activeRefs)
@@ -870,14 +957,19 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         return
       }
       const data = snapshot.data
+      activeRefs.scopeKey = snapshot.scopeKey
+      activeRefs.generation = snapshot.generation
       activeRefs.helpers = helpers
       if (!data || data.state !== 'local' || data.supportsHistory === false) {
+        if (data) {
+          handleScopeOrTierTransition(snapshot.scopeKey, data)
+        }
         resetHistoryState()
         activeRefs.data = data
         return
       }
       activeRefs.data = data
-      handleVolumeTransition(data)
+      handleScopeOrTierTransition(snapshot.scopeKey, data)
       maybeRefreshExpandedHistory(activeRefs, data)
     }
   }

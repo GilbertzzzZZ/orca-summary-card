@@ -14,7 +14,7 @@ import { ContextUsageReader } from './context-usage-reader.ts'
 import { ProfileStateReader } from './profile-state-reader.ts'
 import type { ContextBlockData } from './types.ts'
 
-export const DEFAULT_CONTEXT_POLL_INTERVAL_MS = 1_800
+export const DEFAULT_CONTEXT_POLL_INTERVAL_MS = 5_000
 export const DEFAULT_CONTEXT_TIMEOUT_MS = 2_000
 
 export interface ContextCollectorOptions {
@@ -93,25 +93,42 @@ export function createContextCollector(
         }
 
         if (resolution.status === 'thread') {
-          const identityChanged =
-            scope.sessionId !== resolution.sessionId ||
-            scope.sessionTitle !== resolution.sessionTitle ||
-            scope.agent !== resolution.agent
-          let updated = false
-          if (identityChanged) {
-            updated = bus.updateThreadIdentity(scope.workspaceId, scope.generation, {
+          if (scope.sessionId !== resolution.sessionId) {
+            bus.updateThreadIdentity(scope.workspaceId, scope.generation, {
               sessionId: resolution.sessionId,
               sessionTitle: resolution.sessionTitle,
               agent: resolution.agent
             })
-          }
-          // Skip DB read when updateThreadIdentity triggered a new generation or signal aborted;
-          // the synchronously triggered next generation will perform the single DB read.
-          if (updated || signal.aborted) {
+            // Skip DB read when the active thread itself changed; the synchronously
+            // triggered next generation will perform the single DB read.
             return { status: 'hidden', data: null }
           }
 
           const usage = await usageReader.read(resolution.sessionId)
+          if (signal.aborted) {
+            return { status: 'hidden', data: null }
+          }
+
+          const meta =
+            typeof usageReader.getLastSessionMeta === 'function'
+              ? usageReader.getLastSessionMeta(resolution.sessionId)
+              : null
+          const effectiveAgent = meta?.provider ?? resolution.agent
+          const effectiveTitle = resolution.hasCustomLabel
+            ? resolution.sessionTitle
+            : (meta?.title ?? resolution.sessionTitle)
+
+          if (scope.agent !== effectiveAgent || scope.sessionTitle !== effectiveTitle) {
+            const updated = bus.updateThreadIdentity(scope.workspaceId, scope.generation, {
+              sessionId: resolution.sessionId,
+              sessionTitle: effectiveTitle,
+              agent: effectiveAgent
+            })
+            if (updated || signal.aborted) {
+              return { status: 'hidden', data: null }
+            }
+          }
+
           if (signal.aborted || usage === null) {
             return { status: 'hidden', data: null }
           }
@@ -121,7 +138,7 @@ export function createContextCollector(
             data: {
               mode: 'thread',
               sessionId: resolution.sessionId,
-              agent: resolution.agent,
+              agent: effectiveAgent,
               usage
             }
           }

@@ -5,10 +5,33 @@
   "pluginApi": 1,
   "id": "summary-card",
   "name": "Summary Card",
-  "version": "2026.1229.5",
+  "version": "2026.1229.6",
   "description": "Compact Orca sidebar card and status bar aggregating workspace repos, thread tree and tasks, linked issues and PRs, context window, AI provider quotas, and host vitals.",
   "license": "MIT",
   "icon": "icon.png",
+  "cover": {
+    "path": "docs/_assets/hero-dark.png",
+    "alt": "Summary Card sidebar and status bar inside Orca showing repos, thread tree, PR CI, context window, AI quotas, and host trends"
+  },
+  "screenshots": [
+    {
+      "path": "docs/_assets/hero-dark.png",
+      "theme": "dark",
+      "alt": "Summary Card in Orca dark theme displaying repos, thread tree, issues and PRs, context window, AI quotas, host trends, and status bar",
+      "caption": "Dark theme sidebar and always-on status bar inside Orca"
+    },
+    {
+      "path": "docs/_assets/hero-light.png",
+      "theme": "light",
+      "alt": "Summary Card in Orca light theme displaying repos, thread tree, issues and PRs, context window, AI quotas, host trends, and status bar",
+      "caption": "Light theme sidebar and always-on status bar inside Orca"
+    },
+    {
+      "path": "docs/_assets/themes-showcase.png",
+      "alt": "Side-by-side comparison of Summary Card in Orca dark and light themes across all six sidebar sections",
+      "caption": "Native Dark and Light theme comparison across all six sidebar sections"
+    }
+  ],
   "author": {
     "name": "GilbertzzzZZ",
     "url": "https://github.com/GilbertzzzZZ"

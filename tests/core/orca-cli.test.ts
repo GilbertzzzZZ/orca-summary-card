@@ -330,3 +330,54 @@ test('runCommand rejects with timeout even when child catches SIGTERM and exits 
   assert.ok(ignoreElapsed >= 250, `expected pool slot held through SIGKILL grace, settled in ${ignoreElapsed}ms`)
   assert.equal(runner.pool.activeCount, 0)
 })
+
+test('SubprocessPool and createCliRunner prioritize high-priority tasks ahead of normal queued tasks with FIFO per tier', async () => {
+  const pool = new SubprocessPool(1)
+  const order: string[] = []
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+
+  const pRunning = pool.run(async () => {
+    order.push('running')
+    await firstGate
+  })
+  const pNorm1 = pool.run(async () => {
+    order.push('normal-1')
+  }, undefined, 'normal')
+  const pNorm2 = pool.run(async () => {
+    order.push('normal-2')
+  })
+  const pHigh1 = pool.run(async () => {
+    order.push('high-1')
+  }, undefined, 'high')
+  const pHigh2 = pool.run(async () => {
+    order.push('high-2')
+  }, undefined, 'high')
+
+  assert.equal(pool.pendingCount, 4)
+  releaseFirst()
+  await Promise.all([pRunning, pNorm1, pNorm2, pHigh1, pHigh2])
+  assert.deepEqual(order, ['running', 'high-1', 'high-2', 'normal-1', 'normal-2'])
+
+  // Verify createCliRunner plumbs priority into its pool end-to-end.
+  const cliRunner = createCliRunner({ maxConcurrency: 1 })
+  const cliOrder: string[] = []
+  let releaseBlocker!: () => void
+  const blockerGate = new Promise<void>((resolve) => {
+    releaseBlocker = resolve
+  })
+  const pBlock = cliRunner.pool.run(async () => {
+    await blockerGate
+  })
+  const pCliNormal = cliRunner
+    .runCommand(process.execPath, ['-e', 'process.stdout.write("normal")'], { priority: 'normal' })
+    .then((r) => cliOrder.push(r.stdout))
+  const pCliHigh = cliRunner
+    .runCommand(process.execPath, ['-e', 'process.stdout.write("high")'], { priority: 'high' })
+    .then((r) => cliOrder.push(r.stdout))
+  releaseBlocker()
+  await Promise.all([pBlock, pCliNormal, pCliHigh])
+  assert.deepEqual(cliOrder, ['high', 'normal'])
+})

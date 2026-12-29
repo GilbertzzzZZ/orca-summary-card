@@ -78,6 +78,8 @@ export class CliError extends Error {
   }
 }
 
+export type SubprocessPriority = 'high' | 'normal'
+
 export interface RunCommandOptions {
   readonly cwd?: string
   readonly timeoutMs?: number
@@ -85,6 +87,7 @@ export interface RunCommandOptions {
   readonly env?: NodeJS.ProcessEnv
   readonly signal?: AbortSignal
   readonly fallbackDirs?: readonly string[]
+  readonly priority?: SubprocessPriority
 }
 
 export interface RunCommandResult {
@@ -125,13 +128,14 @@ interface QueueEntry {
 }
 
 /**
- * Lightweight FIFO concurrency limiter for short-lived subprocesses.
+ * Lightweight two-tier priority FIFO concurrency limiter for short-lived subprocesses.
  * Supports cancelling queued entries via AbortSignal before they launch.
  */
 export class SubprocessPool {
   readonly maxConcurrency: number
   private active = 0
-  private readonly queue: QueueEntry[] = []
+  private readonly highQueue: QueueEntry[] = []
+  private readonly normalQueue: QueueEntry[] = []
 
   constructor(maxConcurrency: number = DEFAULT_MAX_CONCURRENCY) {
     if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
@@ -145,10 +149,14 @@ export class SubprocessPool {
   }
 
   get pendingCount(): number {
-    return this.queue.length
+    return this.highQueue.length + this.normalQueue.length
   }
 
-  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  run<T>(
+    task: () => Promise<T>,
+    signal?: AbortSignal,
+    priority: SubprocessPriority = 'normal'
+  ): Promise<T> {
     if (signal?.aborted) {
       return Promise.reject(makeAbortError('', [], signal.reason))
     }
@@ -170,14 +178,15 @@ export class SubprocessPool {
         return
       }
 
+      const targetQueue = priority === 'high' ? this.highQueue : this.normalQueue
       const entry: QueueEntry = {
         start: execute,
         signal,
         onAbort: signal
           ? () => {
-              const idx = this.queue.indexOf(entry)
+              const idx = targetQueue.indexOf(entry)
               if (idx !== -1) {
-                this.queue.splice(idx, 1)
+                targetQueue.splice(idx, 1)
                 reject(makeAbortError('', [], signal.reason))
               }
             }
@@ -187,13 +196,14 @@ export class SubprocessPool {
       if (signal && entry.onAbort) {
         signal.addEventListener('abort', entry.onAbort, { once: true })
       }
-      this.queue.push(entry)
+      targetQueue.push(entry)
     })
   }
 
   private drain(): void {
-    while (this.active < this.maxConcurrency && this.queue.length > 0) {
-      const entry = this.queue.shift()
+    while (this.active < this.maxConcurrency && this.pendingCount > 0) {
+      const entry =
+        this.highQueue.length > 0 ? this.highQueue.shift() : this.normalQueue.shift()
       if (!entry) {
         return
       }
@@ -255,25 +265,29 @@ export function createCliRunner(options: CliRunnerOptions = {}): CliRunner {
       fallbackDirs: runOptions.fallbackDirs ?? defaultFallbackDirs
     }
 
-    return pool.run(async () => {
-      const startedAt = Date.now()
-      try {
-        return await execFileOnce(command, args, effectiveOptions, startedAt)
-      } catch (err) {
-        if (
-          err instanceof CliError &&
-          err.code === 'enoent' &&
-          !effectiveOptions.signal?.aborted &&
-          isBareCommand(command)
-        ) {
-          const fallbackPath = await findExecutableInDirs(command, effectiveOptions.fallbackDirs)
-          if (fallbackPath) {
-            return await execFileOnce(fallbackPath, args, effectiveOptions, startedAt)
+    return pool.run(
+      async () => {
+        const startedAt = Date.now()
+        try {
+          return await execFileOnce(command, args, effectiveOptions, startedAt)
+        } catch (err) {
+          if (
+            err instanceof CliError &&
+            err.code === 'enoent' &&
+            !effectiveOptions.signal?.aborted &&
+            isBareCommand(command)
+          ) {
+            const fallbackPath = await findExecutableInDirs(command, effectiveOptions.fallbackDirs)
+            if (fallbackPath) {
+              return await execFileOnce(fallbackPath, args, effectiveOptions, startedAt)
+            }
           }
+          throw err
         }
-        throw err
-      }
-    }, signal)
+      },
+      signal,
+      runOptions.priority ?? 'normal'
+    )
   }
 
   const runOrcaJson = async <T>(

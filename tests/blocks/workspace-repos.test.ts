@@ -7,6 +7,8 @@ import { afterEach, describe, it } from 'node:test'
 import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   createWorkspaceReposCollector,
+  DEFAULT_WORKSPACE_REPOS_POLL_INTERVAL_MS,
+  DEFAULT_WORKSPACE_REPOS_REMOTE_POLL_INTERVAL_MS,
   MAX_EXPANDED_LRU_ENTRIES,
   sanitizeExpandedLruMap,
   updateExpandedLruMap
@@ -1751,5 +1753,14 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(container.findByClass('sc-wr-name-btn'), null)
     assert.equal(container.findByClass('sc-wr-metrics-btn'), null)
     assert.equal(container.findByClass('sc-wr-branch')?.textContent, 'feat/remote-branch')
+  })
+
+  it('uses 8s local and 12s remote default polling cadences', () => {
+    const collector = createWorkspaceReposCollector()
+    assert.equal(DEFAULT_WORKSPACE_REPOS_POLL_INTERVAL_MS, 8_000)
+    assert.equal(DEFAULT_WORKSPACE_REPOS_REMOTE_POLL_INTERVAL_MS, 12_000)
+    assert.equal(collector.pollIntervalMs, 8_000)
+    assert.equal(collector.remotePollIntervalMs, 12_000)
+    collector.dispose?.()
   })
 })

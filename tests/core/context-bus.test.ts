@@ -454,4 +454,48 @@ describe('ContextBus', () => {
     assert.equal(bus.getScope().environmentId, 'env-direct-9')
     bus.dispose()
   })
+
+  it('matchesActiveWorkspace enforces exact ID, local-only normalized ::path matching, and sibling/remote rejection', async () => {
+    let onChanged: ((ctx: WorkspaceContextInput | null) => void) | null = null
+    const bus = new ContextBus({ localHostname: 'dev-mac.local' })
+    await bus.start({
+      readContext: async () => null,
+      listWorkspaces: async () => [
+        { id: 'identity:wt2:local:abc', name: 'Repo', path: '/tmp/repo', branch: 'main', hostId: 'local' },
+        { id: 'identity:wt2:local:win', name: 'WinRepo', path: 'C:\\Work\\Repo\\', branch: 'main', hostId: 'local' },
+        { id: 'identity:wt2:runtime:env-1:xyz', name: 'RemoteRepo', path: '/srv/repo', branch: 'main', hostId: 'runtime:env-1' }
+      ],
+      onWorkspaceChanged(listener) {
+        onChanged = listener
+        return () => undefined
+      }
+    })
+
+    // No active workspace -> always false.
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'identity:wt2:local:abc' }), false)
+
+    // Local POSIX workspace.
+    onChanged!({ workspaceId: 'identity:wt2:local:abc', displayName: 'Repo', branch: 'main' })
+    assert.equal(bus.matchesActiveWorkspace({}), false)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: '', workspaceListId: null }), false)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'identity:wt2:local:abc' }), true)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceListId: 'identity:wt2:local:abc' }), true)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'repo-uuid::/tmp/repo' }), true)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'id:repo-uuid::/tmp/repo/' }), true)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'repo-uuid::/tmp/repo-2' }), false)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'repo-uuid::/tmp/repo/sub' }), false)
+
+    // Local Windows workspace drive-letter and slash normalization.
+    onChanged!({ workspaceId: 'identity:wt2:local:win', displayName: 'WinRepo', branch: 'main' })
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'repo-uuid::c:/Work/Repo' }), true)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'repo-uuid::c:/Work/Repo-2' }), false)
+
+    // Remote workspace: exact ID / selector matches, but ::path NEVER matches on remote.
+    onChanged!({ workspaceId: 'identity:wt2:runtime:env-1:xyz', displayName: 'RemoteRepo', branch: 'main' })
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'identity:wt2:runtime:env-1:xyz' }), true)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'identity:wt2:local:xyz' }), true)
+    assert.equal(bus.matchesActiveWorkspace({ workspaceId: 'repo-uuid::/srv/repo' }), false)
+
+    bus.dispose()
+  })
 })

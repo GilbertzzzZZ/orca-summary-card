@@ -75,6 +75,9 @@ export class BlockScheduler {
           return
         }
         for (const collector of this.isolator.getCollectors()) {
+          if (this.blockIntervals.get(collector.id) !== this.resolvePollInterval(collector)) {
+            this.syncBlockTimer(collector)
+          }
           if (collector.refreshOnScopeChange !== false) {
             void this.isolator.collect(collector.id)
           }
@@ -125,10 +128,22 @@ export class BlockScheduler {
     this.lastActivityAt = this.now()
     if (!this.isPanelActive()) {
       for (const collector of this.isolator.getCollectors()) {
-        if (
-          collector.keepAliveWhenPanelClosed === true &&
-          this.blockIntervals.get(collector.id) !== this.resolvePollInterval(collector)
-        ) {
+        if (collector.keepAliveWhenPanelClosed !== true) {
+          continue
+        }
+        const prevInterval = this.blockIntervals.get(collector.id)
+        const nextInterval = this.resolvePollInterval(collector)
+        if (prevInterval === nextInterval) {
+          continue
+        }
+        const steppedIntoIdle =
+          nextInterval !== null &&
+          collector.idlePollIntervalMs !== undefined &&
+          nextInterval === collector.idlePollIntervalMs &&
+          (prevInterval === undefined || nextInterval > prevInterval)
+        if (steppedIntoIdle) {
+          this.stepKeepAliveIntoIdle(collector, nextInterval)
+        } else {
           this.syncBlockTimer(collector)
         }
       }
@@ -309,17 +324,26 @@ export class BlockScheduler {
       clearTimeout(this.idleCheckTimer)
       this.idleCheckTimer = null
     }
+    const scope = this.bus.getScope()
+    const isRemoteScope = scope.isRemote || !scope.hostConfirmedLocal
     for (const collector of this.isolator.getCollectors()) {
       if (collector.keepAliveWhenPanelClosed === true) {
         const existing = this.isolator.getSnapshot(collector.id)
-        const interval = collector.pollIntervalMs
+        const interval = this.resolvePollInterval(collector)
+        const existingIsRemotePlaceholder =
+          existing !== null &&
+          typeof existing.data === 'object' &&
+          existing.data !== null &&
+          (existing.data as { isRemoteHost?: unknown }).isRemoteHost === true
         const elapsed =
           existing !== null ? now - this.getLastSampledAt(existing) : Number.POSITIVE_INFINITY
         const isFresh =
+          !isRemoteScope &&
+          !existingIsRemotePlaceholder &&
           existing !== null &&
           existing.status !== 'error' &&
           existing.status !== 'degraded' &&
-          interval !== undefined &&
+          interval !== null &&
           interval > 0 &&
           elapsed < interval
         if (isFresh) {
@@ -328,7 +352,19 @@ export class BlockScheduler {
           continue
         }
         this.syncBlockTimer(collector)
-        void this.isolator.collect(collector.id).then((snap) => {
+        const hadInFlightBeforeWake = this.isolator.hasInFlight(collector.id)
+        const wakePromise = this.isolator.collect(collector.id)
+        if (hadInFlightBeforeWake && (isRemoteScope || existingIsRemotePlaceholder)) {
+          // If a closed-panel local-only background sample was in flight right as the panel
+          // opened on a remote scope, run one immediate post-settlement fetch so the panel
+          // does not stay on a placeholder until the next poll tick.
+          void wakePromise.finally(() => {
+            if (!this.disposed && this.isPanelActive()) {
+              void this.isolator.collect(collector.id)
+            }
+          })
+        }
+        void wakePromise.then((snap) => {
           if (this.disposed || !this.isPanelActive() || !snap || !interval || interval <= 0) {
             return
           }
@@ -350,11 +386,40 @@ export class BlockScheduler {
     }
   }
 
+  private stepKeepAliveIntoIdle(collector: BlockCollector, nextInterval: number): void {
+    // Update blockIntervals and reschedule timer BEFORE collecting so collectors reading
+    // getBlockPollInterval() immediately observe the new idle cadence.
+    this.syncBlockTimer(collector)
+    const hadInFlight = this.isolator.hasInFlight(collector.id)
+    const pending = this.isolator.collect(collector.id)
+    if (hadInFlight) {
+      void pending.finally(() => {
+        if (
+          !this.disposed &&
+          !this.isPanelActive() &&
+          this.resolvePollInterval(collector) === nextInterval
+        ) {
+          void this.isolator.collect(collector.id)
+        }
+      })
+    }
+  }
+
   private onPanelSleep(): void {
     const now = this.now()
     for (const collector of this.isolator.getCollectors()) {
       if (collector.keepAliveWhenPanelClosed === true) {
+        const prevInterval = this.blockIntervals.get(collector.id)
         const intervalMs = this.resolvePollInterval(collector)
+        const steppedIntoIdle =
+          intervalMs !== null &&
+          collector.idlePollIntervalMs !== undefined &&
+          intervalMs === collector.idlePollIntervalMs &&
+          (prevInterval === undefined || intervalMs > prevInterval)
+        if (steppedIntoIdle) {
+          this.stepKeepAliveIntoIdle(collector, intervalMs)
+          continue
+        }
         const existing = this.isolator.getSnapshot(collector.id)
         if (intervalMs !== null && existing !== null) {
           const elapsed = Math.max(0, now - this.getLastSampledAt(existing))
@@ -373,6 +438,15 @@ export class BlockScheduler {
       return null
     }
     if (this.isPanelActive()) {
+      const scope = this.bus.getScope()
+      const remoteInterval = collector.remotePollIntervalMs
+      if (
+        (scope.isRemote || !scope.hostConfirmedLocal) &&
+        remoteInterval !== undefined &&
+        remoteInterval > 0
+      ) {
+        return remoteInterval
+      }
       return activeInterval
     }
     if (collector.keepAliveWhenPanelClosed !== true) {
@@ -450,10 +524,22 @@ export class BlockScheduler {
         return
       }
       for (const collector of this.isolator.getCollectors()) {
-        if (
-          collector.keepAliveWhenPanelClosed === true &&
-          this.blockIntervals.get(collector.id) !== this.resolvePollInterval(collector)
-        ) {
+        if (collector.keepAliveWhenPanelClosed !== true) {
+          continue
+        }
+        const prevInterval = this.blockIntervals.get(collector.id)
+        const nextInterval = this.resolvePollInterval(collector)
+        if (prevInterval === nextInterval) {
+          continue
+        }
+        const steppedIntoIdle =
+          nextInterval !== null &&
+          collector.idlePollIntervalMs !== undefined &&
+          nextInterval === collector.idlePollIntervalMs &&
+          (prevInterval === undefined || nextInterval > prevInterval)
+        if (steppedIntoIdle) {
+          this.stepKeepAliveIntoIdle(collector, nextInterval)
+        } else {
           this.syncBlockTimer(collector)
         }
       }

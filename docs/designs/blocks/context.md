@@ -27,13 +27,13 @@ status: active
 
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
-| 当前活跃 thread 的 `sessionId`、模型与推理档位 | 仅呈现 · 补充开发 | 底座 `context-bus.ts` + `agent_session_records`（`options`） | 沿用现有 `profile-state.db` 与 `agent-session-domain.db` 只读链路 |
+| 当前活跃 thread 的 `sessionId`、服务商、标题、模型与推理档位 | 仅呈现 · 补充开发 | 底座 `context-bus.ts` + `profile-state.db` + `agent_session_records`（`provider`、`conversationName`、`options`、`providerSwitchDivider`） | 用 `profile-state.db` 定位活跃页签 `sessionId` 与自定义页签名，再用 `agent_session_records` 权威覆盖线程内中途切换后的最新 `provider` 与默认对话标题，避免 `AI Provider` 与 `Chat` 停留在旧服务商或旧标题 |
 | 上下文窗口占用、压缩阈值与分类占比 | 功能 + 呈现 · 补充开发 | 本机 `agent-session-domain.db` 的 `journal_items`（走 `INDEXED BY journal_items_kind` 读取最新 `kind = 'turn'` 的 `body.contextUsage` 与 `body.durationMs`） | 本机实测已确认：Claude 含完整 `usedTokens`、`windowTokens`、`autoCompactAtTokens` 与 `categories`（含 `free_space` 与 `deferred` 项）；Codex 的 `turn` 行 `context_window = 0` 但 `body.contextUsage.used` 仍完整携带 `usedTokens`、`windowTokens`、`percentage` 与 `body.durationMs`；Antigravity 含 `usage`（`inputTokens`、`cacheReadInputTokens`、`cacheCreationInputTokens`、`outputTokens`）与 `window.tokens` |
 
 ## 性能与维护损耗评估（原则 2）
 
 - **索引与预算约束**：验证 `journal_items_kind` 存在后，显式执行 `INDEXED BY journal_items_kind WHERE session_id = ? AND epoch = ? AND hidden = 0 AND kind = 'turn' AND sequence > ? ORDER BY ordinal DESC LIMIT 20`（不加 `context_window = 1` 过滤，避免漏掉 Codex 有效记录与触发临时 B-Tree 排序），施加字节预算并跳过 `used.kind === 'unknown'`，单次读取 < 5 ms，严禁全表扫描。
-- **双指纹与休眠**：复用底座 `sqlite-readonly.ts` 的 `.db` + `.db-wal` 双指纹缓存，并严格绑定 `ui.presence` 面板存活探针，面板隐藏后立即停更。
+- **双指纹、事件辅助与休眠**：复用底座 `sqlite-readonly.ts` 的 `.db` + `.db-wal` 双指纹缓存，通过 `profile-state.db` 目录 `fs.watch`（75 ms 防抖）实现同工作区切页近实时响应，并在本机 `agent.status.changed` 报告 `working` 或 `done` 后触发 150 ms 防抖刷新（使线程内中途切换服务商发起对话或结束轮次时立即同步最新 `provider` 与上下文用量）；定时兜底轮询放宽为 **5 秒**，并严格绑定 `ui.presence` 面板存活探针，面板隐藏后立即停更。
 - **表结构兼容**：`agent-session-domain.db` 属 Orca 私有结构，字段缺失或运行时无 `node:sqlite` 时软降级隐藏本区块，绝不阻塞插件启动或其他区块。
 
 ## 独立故障隔离边界（原则 3）

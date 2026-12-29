@@ -14,6 +14,7 @@ import {
   isSelectorNotFoundError,
   listWorkspaceAgentsWithFallback,
   MAX_STORED_SIDE_CHATS,
+  normalizeSideChatState,
   type SideChatsHostAdapter
 } from '../../src/blocks/tasks-and-threads/side-chats-collector.ts'
 import {
@@ -783,8 +784,9 @@ describe('createTasksAndThreadsView', () => {
     assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 2)
   })
 
-  it('queries paired remote active threads via orca agent list --environment without calling local agents.list', async () => {
+  it('queries paired remote active threads via orca agent list --environment with high priority without calling local agents.list', async () => {
     const cliArgs: Array<readonly string[]> = []
+    const cliOpts: Array<{ readonly timeoutMs?: number; readonly priority?: string } | undefined> = []
     let localHostCalled = false
     const collector = createTasksAndThreadsCollector({
       sideChatsHost: {
@@ -793,8 +795,12 @@ describe('createTasksAndThreadsView', () => {
           throw new Error('must not hit local selector_not_found for paired remote')
         }
       },
-      runOrcaJson: async <T>(args: readonly string[]) => {
+      runOrcaJson: async <T>(
+        args: readonly string[],
+        opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal; readonly priority?: 'high' | 'normal' }
+      ) => {
         cliArgs.push(args)
+        cliOpts.push(opts)
         return {
           ok: true,
           result: {
@@ -832,7 +838,12 @@ describe('createTasksAndThreadsView', () => {
     })
     const res = await collector.collect(makeContext(remoteScope))
 
+    assert.equal(collector.pollIntervalMs, 5_000)
+    assert.equal(collector.remotePollIntervalMs, 3_000)
+    assert.equal(normalizeSideChatState('failed'), 'failed')
+    assert.equal(normalizeSideChatState('error'), 'failed')
     assert.equal(localHostCalled, false)
+    assert.equal(cliOpts[0]?.priority, 'high')
     assert.deepEqual(cliArgs[0], [
       'agent',
       'list',

@@ -17,9 +17,12 @@ import {
   CPU_BASELINE_MAX_AGE_MS,
   MACHINE_CLOSED_POLL_INTERVAL_MS,
   MACHINE_COLLECTOR_TIMEOUT_MS,
+  MACHINE_IDLE_POLL_INTERVAL_MS,
   MACHINE_POLL_INTERVAL_MS,
+  RemoteHostHistoryRegistry,
   createMachineCollector
 } from '../../src/blocks/machine/collector.ts'
+import { encodeHostBeacon, parseHostBeaconLine } from '../../src/blocks/machine/beacon.ts'
 import { HostHistoryStore } from '../../src/blocks/machine/history-store.ts'
 import {
   UNAVAILABLE_METRIC,
@@ -559,7 +562,9 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(collector.id, 'machine')
     assert.equal(collector.pollIntervalMs, MACHINE_POLL_INTERVAL_MS)
     assert.equal(collector.closedPollIntervalMs, MACHINE_CLOSED_POLL_INTERVAL_MS)
-    assert.equal(collector.closedPollIntervalMs, 60_000)
+    assert.equal(collector.closedPollIntervalMs, 5_000)
+    assert.equal(collector.idlePollIntervalMs, MACHINE_IDLE_POLL_INTERVAL_MS)
+    assert.equal(collector.idlePollIntervalMs, 60_000)
     assert.equal(collector.keepAliveWhenPanelClosed, true)
     assert.equal(collector.refreshOnScopeChange, true)
     assert.equal(collector.timeoutMs, MACHINE_COLLECTOR_TIMEOUT_MS)
@@ -897,11 +902,18 @@ describe('Block 6: Machine collector & fault isolation', () => {
     collector.dispose?.()
   })
 
-  it('returns ready remote-unavailable state in 0 ms without invoking local commands', async () => {
+  it('returns ready remote-unavailable state with 0 remote CLI calls while keeping local background beacon sampling alive', async () => {
     const bus = new ContextBus('rt-test')
     let commandCalls = 0
+    let remoteCliCalls = 0
+    const emitted: string[] = []
     const collector = createMachineCollector({
       now: () => 1_700_000_000_000,
+      onBeaconLine: (line) => emitted.push(line),
+      runOrcaJson: async <T>() => {
+        remoteCliCalls += 1
+        return { ok: false } as T
+      },
       deps: {
         runCommand: async () => {
           commandCalls += 1
@@ -910,20 +922,20 @@ describe('Block 6: Machine collector & fault isolation', () => {
       }
     })
 
-    const startedAt = Date.now()
     const remoteRes = await collector.collect({
       scope: makeScope({ isRemote: true, hostConfirmedLocal: false, hostLabel: 'remote-box' }),
       signal: new AbortController().signal,
       bus,
       manual: false
     })
-    const elapsedMs = Date.now() - startedAt
 
-    assert.ok(elapsedMs < 20, `Expected 0 ms return, got ${elapsedMs}ms`)
-    assert.equal(commandCalls, 0)
+    assert.equal(remoteCliCalls, 0)
+    assert.ok(commandCalls > 0, 'expected local background sampling to keep beacon/history alive')
+    assert.equal(emitted.length, 1)
     assert.equal(remoteRes.status, 'ready')
     assert.equal(remoteRes.degradedReason, undefined)
     assert.equal(remoteRes.data?.state, 'remote-unavailable')
+    assert.equal(remoteRes.data?.remoteTier, 'unavailable')
     assert.equal(remoteRes.data?.hostLabel, 'remote-box')
     assert.deepEqual(remoteRes.data?.cpu, UNAVAILABLE_METRIC)
     assert.deepEqual(remoteRes.data?.gpu, UNAVAILABLE_METRIC)
@@ -933,16 +945,19 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(remoteRes.data?.history, null)
     assert.equal(remoteRes.data?.loadAvg, null)
 
-    // Unconfirmed local host must also return quiet ready remote-unavailable without running commands.
+    const callsAfterFirst = commandCalls
+    // Unconfirmed local host at the same timestamp skips duplicate local sampling and returns quiet remote-unavailable.
     const unconfirmed = await collector.collect({
       scope: makeScope({ isRemote: false, hostConfirmedLocal: false }),
       signal: new AbortController().signal,
       bus,
       manual: false
     })
-    assert.equal(commandCalls, 0)
+    assert.equal(remoteCliCalls, 0)
+    assert.equal(commandCalls, callsAfterFirst)
     assert.equal(unconfirmed.status, 'ready')
     assert.equal(unconfirmed.data?.state, 'remote-unavailable')
+    assert.equal(unconfirmed.data?.remoteTier, 'unavailable')
     collector.dispose?.()
   })
 
@@ -1525,13 +1540,26 @@ describe('Block 6: Host view', () => {
     assert.equal(recoveredLive.data?.cpu.percent, 25)
   })
 
-  it('collects and renders paired remote memory, core count, and 1m load while hiding unavailable metrics and trend controls', async () => {
+  it('falls back to Basic diagnostics memory when no remote beacon exists and hides unavailable metrics and trend controls', async () => {
     const cliArgs: Array<readonly string[]> = []
     const bus = new ContextBus('rt-remote-host')
     const collector = createMachineCollector({
       now: () => 1_700_000_000_000,
+      sampleVitals: async () => ({
+        cpu: UNAVAILABLE_METRIC,
+        gpu: UNAVAILABLE_METRIC,
+        memory: UNAVAILABLE_METRIC,
+        disk: UNAVAILABLE_METRIC,
+        loadAvg: null,
+        sampledAt: 1_700_000_000_000,
+        cpuSample: null,
+        failedMetrics: []
+      }),
       runOrcaJson: async <T>(args: readonly string[]) => {
         cliArgs.push(args)
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          return { ok: true, result: { plugins: [] } } as T
+        }
         return {
           ok: true,
           result: {
@@ -1562,10 +1590,12 @@ describe('Block 6: Host view', () => {
       manual: false
     })
 
-    assert.deepEqual(cliArgs[0], ['diagnostics', 'memory', '--json', '--environment', 'env-mac'])
+    assert.deepEqual(cliArgs[0], ['plugin', 'list', '--json', '--environment', 'env-mac'])
+    assert.deepEqual(cliArgs[1], ['diagnostics', 'memory', '--json', '--environment', 'env-mac'])
     assert.equal(res.status, 'ready')
     assert.equal(res.data?.state, 'local')
     assert.equal(res.data?.isRemoteHost, true)
+    assert.equal(res.data?.remoteTier, 'basic')
     assert.equal(res.data?.supportsHistory, false)
     assert.equal(res.data?.chip?.summary, '12C')
     assert.equal(res.data?.memory.available, true)
@@ -1601,5 +1631,345 @@ describe('Block 6: Host view', () => {
     const metricGroups = container.findAll((el) => el.className === 'sc-host-metric-group')
     assert.equal(metricGroups.length, 1)
     assert.equal(metricGroups[0]?.getAttribute('data-metric'), 'memory')
+  })
+
+  it('emits SC_HOST1 beacons on active/idle cadence, bypasses cache on iv change, and protects cold-start disk history on remote scopes', async () => {
+    const bus = new ContextBus('rt-beacon')
+    let now = 1_700_000_000_000
+    let activePollIv = 5_000
+    const emitted: string[] = []
+    const localCollector = createMachineCollector({
+      now: () => now,
+      getCurrentPollIntervalMs: () => activePollIv,
+      onBeaconLine: (line) => emitted.push(line),
+      readChipInfo: async () => ({
+        brand: 'Apple M4',
+        summary: 'Apple M4 · 10C',
+        detail: 'Apple M4 · 10C · arm64',
+        cpuCores: 10,
+        perfCores: null,
+        effCores: null,
+        gpuCores: null,
+        arch: 'arm64'
+      }),
+      sampleVitals: async () => ({
+        cpu: { available: true, percent: 22, valueText: '22%' },
+        gpu: { available: true, percent: 9, valueText: '9%' },
+        memory: { available: true, percent: 50, valueText: '8 / 16 GB', usedBytes: 8 * 1024 ** 3, totalBytes: 16 * 1024 ** 3 },
+        disk: { available: true, percent: 40, valueText: '400 / 1000 GB', usedBytes: 400 * 1024 ** 3, totalBytes: 1000 * 1024 ** 3 },
+        loadAvg: [1.1, 1.0, 0.9],
+        sampledAt: now,
+        cpuSample: { idle: 780, total: 1000, sampledAt: now },
+        failedMetrics: []
+      })
+    })
+
+    await localCollector.collect({ scope: makeScope(), signal: new AbortController().signal, bus, manual: false })
+    assert.equal(emitted.length, 1)
+    assert.equal(parseHostBeaconLine(emitted[0]!)?.iv, 5_000)
+
+    // Stepping 5_000 -> 60_000 right after a fresh sample bypasses 5s cacheFresh to emit iv=60000 immediately.
+    now += 100
+    activePollIv = 60_000
+    await localCollector.collect({ scope: makeScope(), signal: new AbortController().signal, bus, manual: false })
+    assert.equal(emitted.length, 2)
+    assert.equal(parseHostBeaconLine(emitted[1]!)?.iv, 60_000)
+    localCollector.dispose?.()
+
+    // Cold-start remote boot with pre-hydrated external diskVolumeKey MUST NOT wipe persisted disk history.
+    const persistedStore = new HostHistoryStore()
+    persistedStore.record({
+      sampledAt: now - 60_000,
+      cpu: 10,
+      gpu: 5,
+      memory: 40,
+      disk: 77,
+      diskVolumeKey: 'dev:9999'
+    })
+    const remoteEmitted: string[] = []
+    let cliCalls = 0
+    let panelActive = true
+    const remoteHistoryRegistry = new RemoteHostHistoryRegistry()
+    const remoteBeaconLine = encodeHostBeacon({
+      ts: now,
+      iv: 5_000,
+      chip: {
+        brand: 'Apple M4 Pro',
+        summary: 'Apple M4 Pro · 14C',
+        detail: 'Apple M4 Pro · 14C · arm64',
+        cpuCores: 14,
+        perfCores: null,
+        effCores: null,
+        gpuCores: null,
+        arch: 'arm64'
+      },
+      cpu: { available: true, percent: 31, valueText: '31%' },
+      gpu: { available: true, percent: 15, valueText: '15%' },
+      memory: { available: true, percent: 60, valueText: '19.2 / 32 GB', usedBytes: 19.2 * 1024 ** 3, totalBytes: 32 * 1024 ** 3 },
+      disk: { available: true, percent: 55, valueText: '550 / 1000 GB', usedBytes: 550 * 1024 ** 3, totalBytes: 1000 * 1024 ** 3 },
+      loadAvg: [2.1, 1.9, 1.7]
+    })!
+
+    const remoteCollector = createMachineCollector({
+      now: () => now,
+      historyStore: persistedStore,
+      remoteHistoryRegistry,
+      isPanelActive: () => panelActive,
+      onBeaconLine: (line) => remoteEmitted.push(line),
+      deps: {
+        statDev: () => 1111 // differs from persisted dev:9999
+      },
+      sampleVitals: async () => ({
+        cpu: { available: true, percent: 18, valueText: '18%' },
+        gpu: { available: true, percent: 6, valueText: '6%' },
+        memory: { available: true, percent: 45, valueText: '7.2 / 16 GB', usedBytes: 7.2 * 1024 ** 3, totalBytes: 16 * 1024 ** 3 },
+        disk: { available: true, percent: 25, valueText: '250 / 1000 GB', usedBytes: 250 * 1024 ** 3, totalBytes: 1000 * 1024 ** 3 },
+        loadAvg: [0.8, 0.7, 0.6],
+        sampledAt: now,
+        cpuSample: { idle: 820, total: 1000, sampledAt: now },
+        failedMetrics: []
+      }),
+      runOrcaJson: async <T>(args: readonly string[]) => {
+        cliCalls += 1
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          return { ok: true, result: { plugins: [{ pluginKey: 'local.summary-card', status: 'running' }] } } as T
+        }
+        return { ok: true, result: { pluginKey: 'local.summary-card', lines: [{ ts: now, level: 'info', line: remoteBeaconLine }] } } as T
+      }
+    })
+
+    const remoteScope = makeScope({
+      isRemote: true,
+      hostConfirmedLocal: false,
+      environmentId: 'env-peer',
+      hostLabel: 'PeerHost'
+    })
+
+    const fullRes = await remoteCollector.collect({
+      scope: remoteScope,
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(fullRes.data?.remoteTier, 'full')
+    assert.equal(fullRes.data?.supportsHistory, true)
+    assert.equal(fullRes.data?.cpu.percent, 31)
+    assert.equal(remoteHistoryRegistry.hasHistory('env-peer'), true)
+    assert.equal(remoteEmitted.length, 1)
+    // Persisted disk history on dev:9999 MUST remain intact!
+    assert.equal(persistedStore.getDiskVolumeKey(), 'dev:9999')
+    assert.equal(persistedStore.query('10m', now).disk.avg[0], 77)
+
+    // Panel closed on remote scope: 0 remote CLI calls, preserves cached remote snapshot, keeps ticking local beacon.
+    panelActive = false
+    const callsBeforeClosed = cliCalls
+    now += 6_000
+    const closedRes = await remoteCollector.collect({
+      scope: remoteScope,
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(cliCalls, callsBeforeClosed)
+    assert.equal(closedRes.data?.remoteTier, 'full')
+    assert.equal(closedRes.data?.sampledAt, fullRes.data?.sampledAt)
+    assert.equal(remoteEmitted.length, 2)
+    remoteCollector.dispose?.()
+  })
+
+  it('isolates remote history in MachineView by scopeKey/generation and hides load suffix on full remote tier', async () => {
+    const { doc, createRoot } = createFakeDocument()
+    const view = createMachineView({ documentRef: doc })
+    const container = createRoot()
+
+    const makeFullRemoteData = (sampledAt: number): MachineBlockData => ({
+      state: 'local',
+      hostLabel: 'SameLabel',
+      isRemoteHost: true,
+      remoteTier: 'full',
+      supportsHistory: true,
+      cpu: { available: true, percent: 25, valueText: '25%' },
+      gpu: { available: true, percent: 10, valueText: '10%' },
+      memory: { available: true, percent: 50, valueText: '8 / 16 GB', usedText: '8', totalText: '16', unit: 'GB' },
+      disk: { available: true, percent: 40, valueText: '400 / 1000 GB', usedText: '400', totalText: '1000', unit: 'GB' },
+      chip: {
+        brand: 'Apple M4',
+        summary: 'Apple M4 · 10C / 10G',
+        detail: 'Apple M4 · 10C / 10G · arm64 · 16 GB',
+        cpuCores: 10,
+        perfCores: null,
+        effCores: null,
+        gpuCores: 10,
+        arch: 'arm64'
+      },
+      history: null,
+      diskVolumeKey: null,
+      loadAvg: [2.5, 2.0, 1.5],
+      sampledAt
+    })
+
+    const pending: Array<(res: HostHistoryIpcResponse | null) => void> = []
+    const helpers = makeHelpers({
+      getStorage: async () => '1h' as never,
+      getHostHistory: async () => new Promise((resolve) => pending.push(resolve))
+    })
+
+    view.render(
+      container as unknown as HTMLElement,
+      makeSnapshot(makeFullRemoteData(1_700_000_000_000), {
+        scopeKey: 'runtime:env-a::ws::workspace',
+        generation: 1
+      }),
+      helpers
+    )
+
+    // Full remote tier does NOT append "· load 2.50" in header chip summary.
+    assert.equal(
+      container.findOne((el) => el.className === 'sc-host-chip')?.textContent,
+      'Apple M4 · 10C / 10G'
+    )
+
+    // Expand CPU chart on env-a and then switch to env-b (same hostLabel, diskVolumeKey: null).
+    const cpuBar = container.findOne((el) => el.getAttribute('data-meter-key') === 'cpu')!
+    cpuBar.click()
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(pending.length, 1)
+
+    view.render(
+      container as unknown as HTMLElement,
+      makeSnapshot(makeFullRemoteData(1_700_000_005_000), {
+        scopeKey: 'runtime:env-b::ws::workspace',
+        generation: 2
+      }),
+      helpers
+    )
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(pending.length, 2)
+
+    // Respond to env-b request with mismatched scopeKey (env-a) -> must be rejected!
+    pending[1]!({
+      ok: true,
+      runtimeId: 'rt-1',
+      scopeKey: 'runtime:env-a::ws::workspace',
+      generation: 1,
+      hostLabel: 'SameLabel',
+      diskVolumeKey: null,
+      history: {
+        range: '1h',
+        stepSec: 60,
+        windowSec: 3600,
+        startMs: 1_700_000_000_000 - 3_600_000,
+        endMs: 1_700_000_000_000,
+        recordedSec: 60,
+        diskVolumeKey: null,
+        memTotalBytes: 16 * 1024 ** 3,
+        diskTotalBytes: 1000 * 1024 ** 3,
+        timestamps: [1_700_000_000_000],
+        cpu: { avg: [99], max: [99] },
+        gpu: { avg: [99], max: [99] },
+        memory: { avg: [99], max: [99] },
+        disk: { avg: [99], max: [99] }
+      }
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    const chart = container.findOne((el) => el.getAttribute('data-trend-chart') === 'true')!
+    assert.ok(!chart.textContent.includes('Peak 99%'))
+
+    // GPU-less full remote host initializes toggle-all aria-expanded="true" when all 3 visible charts are expanded.
+    const noGpuData: MachineBlockData = {
+      ...makeFullRemoteData(1_700_000_010_000),
+      gpu: UNAVAILABLE_METRIC
+    }
+    const containerNoGpu = createRoot()
+    const viewNoGpu = createMachineView({ documentRef: doc })
+    viewNoGpu.render(
+      containerNoGpu as unknown as HTMLElement,
+      makeSnapshot(noGpuData, { scopeKey: 'runtime:env-nogpu::ws::workspace', generation: 3 }),
+      helpers
+    )
+    const allBtnNoGpu = containerNoGpu.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')!
+    allBtnNoGpu.click()
+    assert.equal(allBtnNoGpu.getAttribute('aria-expanded'), 'true')
+    // Re-rendering (fresh DOM) with all 3 visible metrics expanded must initialize aria-expanded="true".
+    viewNoGpu.render(
+      containerNoGpu as unknown as HTMLElement,
+      makeSnapshot(noGpuData, { scopeKey: 'runtime:env-nogpu::ws::workspace', generation: 3 }),
+      helpers
+    )
+    const reRenderedBtn = containerNoGpu.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')!
+    assert.equal(reRenderedBtn.getAttribute('aria-expanded'), 'true')
+  })
+
+  it('protects 28d disk history when last local workspace path disappears during remote sampling and stops remote CLI on panel close', async () => {
+    const bus = new ContextBus('rt-disk-guard')
+    let now = 1_700_000_000_000
+    let statReturnsNull = false
+    let panelActive = true
+    const remoteCliCalls: string[] = []
+    const historyStore = new HostHistoryStore()
+
+    const collector = createMachineCollector({
+      now: () => now,
+      historyStore,
+      isPanelActive: () => panelActive,
+      deps: {
+        statDev: () => (statReturnsNull ? null : 4242)
+      },
+      sampleVitals: async () => ({
+        cpu: { available: true, percent: 20, valueText: '20%' },
+        gpu: { available: true, percent: 10, valueText: '10%' },
+        memory: { available: true, percent: 50, valueText: '8 / 16 GB', totalBytes: 16 * 1024 ** 3 },
+        disk: statReturnsNull
+          ? UNAVAILABLE_METRIC
+          : { available: true, percent: 42, valueText: '420 / 1000 GB', totalBytes: 1000 * 1024 ** 3 },
+        loadAvg: [1, 1, 1],
+        sampledAt: now,
+        cpuSample: { idle: 800, total: 1000, sampledAt: now },
+        failedMetrics: statReturnsNull ? ['disk'] : []
+      }),
+      runOrcaJson: async <T>(args: readonly string[]) => {
+        remoteCliCalls.push(args.join(' '))
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          // Simulate user closing panel while discovery is in flight.
+          panelActive = false
+          return {
+            ok: true,
+            result: { plugins: [{ pluginKey: 'local.summary-card', status: 'running' }] }
+          } as T
+        }
+        throw new Error(`unexpected remote CLI after panel close: ${args.join(' ')}`)
+      }
+    })
+
+    // 1. Local sample seeds disk series at 42% on dev:4242.
+    await collector.collect({
+      scope: makeScope({ workspacePath: '/tmp/ext-vol/repo' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.deepEqual(historyStore.query('10m', now).disk.avg, [42])
+
+    // 2. Switch to remote while local workspace path disappears (statDev -> null, disk unavailable).
+    // Also closes panel mid-discovery -> MUST NOT call plugin logs or diagnostics memory,
+    // AND MUST NOT wipe prior 42% disk history!
+    statReturnsNull = true
+    now += 6_000
+    await collector.collect({
+      scope: makeScope({
+        isRemote: true,
+        hostConfirmedLocal: false,
+        hostId: 'runtime:env-x',
+        hostLabel: 'RemoteX',
+        environmentId: 'env-x'
+      }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+
+    assert.deepEqual(remoteCliCalls, ['plugin list --json --environment env-x'])
+    assert.equal(historyStore.getDiskVolumeKey(), 'dev:4242')
+    assert.equal(historyStore.query('10m', now).disk.avg[0], 42)
   })
 })

@@ -3,7 +3,11 @@ import { describe, it } from 'node:test'
 import type { JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { BlockCollector } from '../../src/core/block-contract.ts'
 import { HostHistoryStore } from '../../src/blocks/machine/history-store.ts'
-import { IPC_METHODS, parseRunCommandRequest, type HostHistoryIpcResponse, type SnapshotGetAllResponse } from '../../src/core/ipc.ts'
+import { RemoteHostHistoryRegistry } from '../../src/blocks/machine/collector.ts'
+import { parseHostBeaconLine, encodeHostBeacon } from '../../src/blocks/machine/beacon.ts'
+import { LiveStateTracker } from '../../src/blocks/tasks-and-threads/live-state-tracker.ts'
+import type { TasksAndThreadsData } from '../../src/blocks/tasks-and-threads/types.ts'
+import { IPC_EVENTS, IPC_METHODS, parseRunCommandRequest, type BlockUpdatedEvent, type HostHistoryIpcResponse, type SnapshotGetAllResponse } from '../../src/core/ipc.ts'
 import { PanelShell, type PanelBridge } from '../../src/panel/index.ts'
 import { createRemoteEnvironmentResolver, createWorkerRuntime } from '../../src/worker/index.ts'
 
@@ -852,5 +856,441 @@ describe('Worker <-> Panel IPC integration', () => {
     assert.ok(setCalls.includes('host.history.v1.m1'))
     assert.ok(setCalls.some((k) => k.startsWith('host.history.v1.m15.')))
     assert.equal(historyStore.hasDirtyShards(), false)
+  })
+
+  it('wires 0ms optimistic status push, failure outcome, single-vs-trailing 50ms reconcile, instant markRead on tab switch/focus, 150ms context refresh, and remote Full vs Basic history guard', async () => {
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown> | unknown>()
+    const eventListeners = new Map<string, Array<(payload: unknown) => void>>()
+    const postedEvents: Array<{ name: string; payload: unknown }> = []
+
+    const liveStateTracker = new LiveStateTracker()
+    const remoteHistoryRegistry = new RemoteHostHistoryRegistry()
+    const recentTs = Date.now() - 5_000
+    const beaconLine = encodeHostBeacon({
+      ts: recentTs,
+      iv: 5_000,
+      cpu: { available: true, percent: 24, valueText: '24%' },
+      memory: {
+        available: true,
+        percent: 55,
+        valueText: '8.8 / 16 GB',
+        usedBytes: 8.8 * 1024 ** 3,
+        totalBytes: 16 * 1024 ** 3
+      }
+    })
+    assert.ok(beaconLine)
+    const parsedBeacon = parseHostBeaconLine(beaconLine)
+    assert.ok(parsedBeacon)
+    remoteHistoryRegistry.ingest('env-remote-1', [parsedBeacon])
+
+    let tasksCollects = 0
+    let contextCollects = 0
+    let holdTasksCollect: (() => void) | null = null
+    let remoteSupportsHistory = true
+    let focusShouldSucceed = true
+
+    const makeTreeData = (currentSessionId: string | null): TasksAndThreadsData => {
+      const mainNode = {
+        title: 'Main chat',
+        kind: 'session' as const,
+        state: 'done' as const,
+        sessionId: 'orca-main',
+        resumeSessionId: 'native-main',
+        terminalId: 'term-main',
+        isCurrent: currentSessionId === 'orca-main',
+        isOpen: true,
+        children: []
+      }
+      const bgNode = {
+        title: 'Background worker',
+        kind: 'session' as const,
+        state: 'working' as const,
+        sessionId: 'orca-bg',
+        resumeSessionId: 'native-bg',
+        terminalId: 'term-bg',
+        isCurrent: currentSessionId === 'orca-bg',
+        isOpen: true,
+        children: []
+      }
+      const base: TasksAndThreadsData = {
+        currentTask: null,
+        sideChats: null,
+        threadTree: {
+          current: currentSessionId === 'orca-bg' ? bgNode : mainNode,
+          roots: [mainNode, bgNode],
+          ancestors: [],
+          depth: 1,
+          truncated: false
+        }
+      }
+      return liveStateTracker.applyToData(base, currentSessionId) ?? base
+    }
+
+    const mockOrca = {
+      api: { major: 1, minor: 10 },
+      log() {},
+      events: {
+        on(name: string, fn: (payload: unknown) => void) {
+          const list = eventListeners.get(name) ?? []
+          list.push(fn)
+          eventListeners.set(name, list)
+          return { dispose() {} }
+        }
+      },
+      panels: {
+        handle(name: string, fn: (input: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+          handlers.set(name, fn)
+          return { dispose: () => handlers.delete(name) }
+        },
+        post(name: string, payload: unknown) {
+          postedEvents.push({ name, payload })
+        }
+      },
+      host: {
+        has: () => true,
+        async call(method: string) {
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'identity:wt2:local:ws1', branch: 'main', displayName: 'ws1', terminals: [] }
+          }
+          if (method === 'workspace.list') {
+            return {
+              workspaces: [
+                {
+                  id: 'identity:wt2:local:ws1',
+                  kind: 'worktree',
+                  name: 'ws1',
+                  path: '/tmp/ws1',
+                  branch: 'main',
+                  hostId: 'local'
+                },
+                {
+                  id: 'identity:wt2:runtime:env-remote-1:wsr',
+                  kind: 'worktree',
+                  name: 'wsr',
+                  path: '/srv/wsr',
+                  branch: 'main',
+                  hostId: 'runtime:env-remote-1'
+                }
+              ],
+              truncated: false
+            }
+          }
+          if (method === 'terminal.list') {
+            return { terminals: [{ id: 'term-main' }, { id: 'term-bg' }] }
+          }
+          if (method === 'terminal.focus') {
+            return { focused: focusShouldSucceed }
+          }
+          if (method === 'statusBar.update') {
+            return { ok: true }
+          }
+          return null
+        }
+      }
+    } as unknown as OrcaWorkerApi
+
+    const runtime = await createWorkerRuntime(mockOrca, {
+      liveStateTracker,
+      remoteHistoryRegistry,
+      collectors: [
+        {
+          id: 'context',
+          refreshOnScopeChange: true,
+          async collect() {
+            contextCollects += 1
+            return { status: 'ready', data: { ok: true } }
+          }
+        },
+        {
+          id: 'tasks-and-threads',
+          refreshOnScopeChange: true,
+          async collect({ scope }) {
+            tasksCollects += 1
+            if (holdTasksCollect) {
+              await new Promise<void>((resolve) => {
+                holdTasksCollect = resolve
+              })
+            }
+            return { status: 'ready', data: makeTreeData(scope.sessionId) }
+          }
+        },
+        {
+          id: 'machine',
+          refreshOnScopeChange: true,
+          async collect({ scope }) {
+            return {
+              status: 'ready',
+              data: {
+                state: 'local',
+                hostLabel: scope.hostLabel,
+                isRemoteHost: scope.isRemote,
+                remoteTier: scope.isRemote ? (remoteSupportsHistory ? 'full' : 'basic') : undefined,
+                supportsHistory: scope.isRemote ? remoteSupportsHistory : true,
+                sampledAt: 1_798_500_000_000
+              }
+            }
+          }
+        }
+      ]
+    })
+
+    const ac = new AbortController()
+    try {
+      // Establish active panel presence and initial thread identity.
+      const presencePromise = handlers.get(IPC_METHODS.PRESENCE)!(
+        { clientId: 'panel-int', leaseGeneration: 1, pollMs: 5_000 },
+        { signal: ac.signal, panel: { id: 'panel-int' } }
+      )
+      await flushMicrotasks(6)
+      runtime.bus.updateThreadIdentity('identity:wt2:local:ws1', runtime.bus.getScope().generation, {
+        sessionId: 'orca-main',
+        sessionTitle: 'Main chat',
+        agent: 'claude'
+      })
+      await flushMicrotasks(6)
+
+      // 1. agent.status.changed using legacy repoId::/tmp/ws1 path + native sessionId pushes 0ms optimistic unread done.
+      const eventsBefore = postedEvents.length
+      const tasksBefore = tasksCollects
+      const ctxBefore = contextCollects
+      const emitStatus = (p: Record<string, unknown>) => {
+        for (const fn of eventListeners.get('agent.status.changed') ?? []) {
+          fn(p)
+        }
+      }
+      // First record working on native-bg so transition to done becomes unread.
+      emitStatus({
+        workspaceId: 'repo-uuid::/tmp/ws1',
+        paneKey: 'pane-bg',
+        terminalId: 'term-bg',
+        sessionId: 'native-bg',
+        state: 'working',
+        receivedAt: 1_000
+      })
+      emitStatus({
+        workspaceId: 'repo-uuid::/tmp/ws1',
+        paneKey: 'pane-bg',
+        terminalId: 'term-bg',
+        sessionId: 'native-bg',
+        state: 'done',
+        receivedAt: 2_000
+      })
+
+      // 0ms optimistic patch MUST already be posted synchronously before 50ms timer fires!
+      const optimisticUpdates = postedEvents
+        .slice(eventsBefore)
+        .filter((e) => e.name === IPC_EVENTS.BLOCK_UPDATED)
+        .map((e) => (e.payload as BlockUpdatedEvent).snapshot)
+        .filter((s) => s.blockId === 'tasks-and-threads')
+      assert.ok(optimisticUpdates.length >= 1, 'expected synchronous 0ms optimistic block.updated push')
+      const lastOptimistic = optimisticUpdates[optimisticUpdates.length - 1]!.data as TasksAndThreadsData
+      const bgAfterDone = lastOptimistic.threadTree?.roots?.find((r) => r.sessionId === 'orca-bg')
+      assert.equal(bgAfterDone?.state, 'done')
+      assert.equal(bgAfterDone?.unread, true)
+
+      // Wait ~200ms: single 50ms reconcile (exactly +1 tasks collect when idle) AND 150ms context refresh (+1).
+      await new Promise((r) => setTimeout(r, 220))
+      assert.equal(tasksCollects, tasksBefore + 1)
+      assert.equal(contextCollects, ctxBefore + 1)
+
+      // 2a. action.focusTerminal returning { focused: false } MUST preserve unread: true!
+      focusShouldSucceed = false
+      const failedFocusRes = (await handlers.get(IPC_METHODS.ACTION_FOCUS_TERMINAL)!(
+        {
+          expectedGeneration: runtime.bus.getScope().generation,
+          targetWorkspaceId: 'identity:wt2:local:ws1',
+          terminalId: 'term-bg'
+        },
+        {}
+      )) as { ok: boolean; focused?: boolean }
+      assert.equal(failedFocusRes.ok, true)
+      assert.equal(failedFocusRes.focused, false)
+      const bgAfterFailedFocus = (
+        runtime.isolator.getSnapshot('tasks-and-threads')?.data as TasksAndThreadsData
+      ).threadTree?.roots?.find((r) => r.sessionId === 'orca-bg')
+      assert.equal(bgAfterFailedFocus?.unread, true)
+
+      // 2b. action.focusTerminal returning { focused: true } on term-bg clears unread immediately in 0ms!
+      focusShouldSucceed = true
+      const focusEventsBefore = postedEvents.length
+      const focusRes = (await handlers.get(IPC_METHODS.ACTION_FOCUS_TERMINAL)!(
+        {
+          expectedGeneration: runtime.bus.getScope().generation,
+          targetWorkspaceId: 'identity:wt2:local:ws1',
+          terminalId: 'term-bg'
+        },
+        {}
+      )) as { ok: boolean; focused?: boolean }
+      assert.equal(focusRes.ok, true)
+      const focusUpdates = postedEvents
+        .slice(focusEventsBefore)
+        .filter((e) => e.name === IPC_EVENTS.BLOCK_UPDATED)
+        .map((e) => (e.payload as BlockUpdatedEvent).snapshot)
+        .filter((s) => s.blockId === 'tasks-and-threads')
+      assert.ok(focusUpdates.length >= 1)
+      const bgAfterFocus = (focusUpdates[focusUpdates.length - 1]!.data as TasksAndThreadsData).threadTree?.roots?.find(
+        (r) => r.sessionId === 'orca-bg'
+      )
+      assert.equal(bgAfterFocus?.unread, false)
+
+      // 3. Failure outcome maps to 'failed' (never green unread) and in-flight reconcile triggers exactly 1 trailing run.
+      emitStatus({
+        workspaceId: 'repo-uuid::/tmp/ws1',
+        paneKey: 'pane-bg',
+        terminalId: 'term-bg',
+        sessionId: 'native-bg',
+        state: 'done',
+        mainAgent: { state: 'done', outcome: 'failure', stateStartedAt: 3_000 },
+        receivedAt: 3_000
+      })
+      const snapAfterFail = runtime.isolator.getSnapshot('tasks-and-threads')?.data as TasksAndThreadsData
+      const bgAfterFail = snapAfterFail.threadTree?.roots?.find((r) => r.sessionId === 'orca-bg')
+      assert.equal(bgAfterFail?.state, 'failed')
+      assert.equal(bgAfterFail?.unread, undefined)
+
+      // Trigger an in-flight tasks collect and ensure event arriving mid-poll runs 1 trailing reconcile.
+      await new Promise((r) => setTimeout(r, 80))
+      const tasksBeforeInFlight = tasksCollects
+      holdTasksCollect = () => {}
+      const inFlightP = runtime.isolator.collect('tasks-and-threads')
+      await flushMicrotasks(2)
+      assert.equal(runtime.isolator.hasInFlight('tasks-and-threads'), true)
+      emitStatus({
+        workspaceId: 'repo-uuid::/tmp/ws1',
+        paneKey: 'pane-bg',
+        terminalId: 'term-bg',
+        sessionId: 'native-bg',
+        state: 'working',
+        receivedAt: 4_000
+      })
+      await new Promise((r) => setTimeout(r, 70))
+      // Release the held first collect; trailing reconcile MUST execute once.
+      const release = holdTasksCollect as (() => void) | null
+      holdTasksCollect = null
+      release?.()
+      await inFlightP
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(tasksCollects, tasksBeforeInFlight + 2)
+
+      // 4. Same-workspace tab switch clears unread BEFORE scheduler's synchronous scope-change collect!
+      emitStatus({
+        workspaceId: 'repo-uuid::/tmp/ws1',
+        paneKey: 'pane-bg',
+        terminalId: 'term-bg',
+        sessionId: 'native-bg',
+        state: 'done',
+        receivedAt: 5_000
+      })
+      const beforeSwitchSnap = runtime.isolator.getSnapshot('tasks-and-threads')?.data as TasksAndThreadsData
+      assert.equal(beforeSwitchSnap.threadTree?.roots?.find((r) => r.sessionId === 'orca-bg')?.unread, true)
+      runtime.bus.updateThreadIdentity('identity:wt2:local:ws1', runtime.bus.getScope().generation, {
+        sessionId: 'orca-bg',
+        sessionTitle: 'Background worker',
+        agent: 'codex'
+      })
+      await flushMicrotasks(6)
+      const afterSwitchSnap = runtime.isolator.getSnapshot('tasks-and-threads')?.data as TasksAndThreadsData
+      assert.equal(afterSwitchSnap.threadTree?.roots?.find((r) => r.sessionId === 'orca-bg')?.unread, false)
+
+      // 5. Remote host.getHistory returns history on Full tier (supportsHistory: true), and null after downgrading to Basic tier.
+      runtime.bus.applyWorkspaceContext({
+        workspaceId: 'identity:wt2:runtime:env-remote-1:wsr',
+        displayName: 'wsr',
+        branch: 'main'
+      })
+      // Manually populate environmentId via resolver mock by switching via workspace.changed or direct scope check:
+      // Ensure remote scope has environmentId set via a second runtime test below, or check current envId:
+      await flushMicrotasks(6)
+      ac.abort()
+      await presencePromise
+    } finally {
+      await runtime.dispose()
+    }
+
+    // dispose() clears shared registries cleanly.
+    assert.equal(remoteHistoryRegistry.hasHistory('env-remote-1'), false)
+
+    // Dedicated remote Full vs Basic history guard test with resolved environmentId.
+    const remoteHistoryRegistry2 = new RemoteHostHistoryRegistry()
+    remoteHistoryRegistry2.ingest('env-remote-1', [parsedBeacon])
+    const remoteHandlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown> | unknown>()
+    const remoteOrca = {
+      api: { major: 1, minor: 10 },
+      log() {},
+      events: { on: () => ({ dispose() {} }) },
+      panels: {
+        handle(name: string, fn: (input: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+          remoteHandlers.set(name, fn)
+          return { dispose: () => remoteHandlers.delete(name) }
+        },
+        post() {}
+      },
+      host: {
+        has: () => true,
+        async call(method: string) {
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'identity:wt2:runtime:env-remote-1:wsr', branch: 'main', displayName: 'wsr', terminals: [] }
+          }
+          if (method === 'workspace.list') {
+            return { workspaces: [], truncated: false }
+          }
+          if (method === 'statusBar.update') {
+            return { ok: true }
+          }
+          return null
+        }
+      }
+    } as unknown as OrcaWorkerApi
+
+    const remoteRuntime = await createWorkerRuntime(remoteOrca, {
+      remoteHistoryRegistry: remoteHistoryRegistry2,
+      resolveRemoteEnvironmentName: async (envId) =>
+        envId === 'env-remote-1' ? { envId: 'env-remote-1', name: 'Remote Mac' } : null,
+      collectors: [
+        {
+          id: 'machine',
+          refreshOnScopeChange: true,
+          async collect({ scope }) {
+            return {
+              status: 'ready',
+              data: {
+                state: 'local',
+                hostLabel: scope.hostLabel,
+                isRemoteHost: true,
+                remoteTier: remoteSupportsHistory ? 'full' : 'basic',
+                supportsHistory: remoteSupportsHistory,
+                sampledAt: 1_798_500_000_000
+              }
+            }
+          }
+        }
+      ]
+    })
+    try {
+      await flushMicrotasks(6)
+      await remoteRuntime.isolator.collect('machine')
+      const fullRes = (await remoteHandlers.get(IPC_METHODS.HOST_GET_HISTORY)!(
+        { range: '10m' },
+        {}
+      )) as HostHistoryIpcResponse
+      assert.equal(fullRes.ok, true)
+      assert.equal(fullRes.scopeKey, remoteRuntime.bus.getScope().scopeKey)
+      assert.equal(fullRes.generation, remoteRuntime.bus.getScope().generation)
+      assert.ok(fullRes.history, 'expected Full-tier remote history')
+      assert.equal(fullRes.history.timestamps.length > 0, true)
+      assert.equal(fullRes.history.cpu.avg.some((v) => v !== null), true)
+
+      // Downgrade to Basic tier (supportsHistory: false) while remoteHistoryRegistry still holds old points.
+      remoteSupportsHistory = false
+      await remoteRuntime.isolator.collect('machine')
+      const basicRes = (await remoteHandlers.get(IPC_METHODS.HOST_GET_HISTORY)!(
+        { range: '10m' },
+        {}
+      )) as HostHistoryIpcResponse
+      assert.equal(basicRes.ok, true)
+      assert.equal(basicRes.history, null, 'Basic tier MUST return null even if registry still holds old history')
+    } finally {
+      await remoteRuntime.dispose()
+    }
   })
 })
