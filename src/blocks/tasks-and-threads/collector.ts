@@ -27,7 +27,7 @@ import {
   checkSessionWorkspace,
   collectLineageSessionIds,
   extractThreadTreeFromSessionDb,
-  findLineageExcludedSessionIds,
+  findLineageExcludedWithPaths,
   ForkReverseIndexCache,
   MAX_DESCENDANT_NEST_DEPTH,
   MAX_LINEAGE_DEPTH,
@@ -181,7 +181,7 @@ function buildMergedChildrenUnbudgeted(
 
   const merged: ThreadTreeNode[] = []
   for (const [childId, entry] of orderedEntries) {
-    if (depth >= maxDepth) {
+    if (depth > maxDepth) {
       truncated = true
       addMergeReason(reasons, 'Tree depth limit reached')
       break
@@ -400,6 +400,91 @@ function runSubCollector<T>(
       reject(err)
     }
   })
+}
+
+function spliceDescendantPathsIntoTree(
+  tree: ThreadTreeData | null,
+  currentSessionId: string,
+  fallbackCurrentTitle: string,
+  descendantPaths: readonly (readonly string[])[],
+  resolveTitle: (sessionId: string) => string
+): ThreadTreeData | null {
+  if (descendantPaths.length === 0) {
+    return tree
+  }
+
+  interface MutableTreeNode {
+    sessionId: string
+    title: string
+    state: SideChatState | 'unknown'
+    isCurrent?: boolean
+    kind: 'session' | 'subagent'
+    children: MutableTreeNode[]
+  }
+
+  const cloneNode = (node: ThreadTreeNode): MutableTreeNode => ({
+    sessionId: node.sessionId,
+    title: node.title,
+    state: node.state,
+    ...(node.isCurrent ? { isCurrent: true } : {}),
+    kind: node.kind,
+    children: node.children.map(cloneNode)
+  })
+
+  const root: MutableTreeNode = tree
+    ? cloneNode(tree.current)
+    : {
+        sessionId: currentSessionId,
+        title: fallbackCurrentTitle,
+        state: 'unknown',
+        isCurrent: true,
+        kind: 'session',
+        children: []
+      }
+
+  const ancestorsSet = new Set<string>((tree?.ancestors ?? []).map((a) => a.sessionId))
+  let mutated = false
+
+  for (const pathIds of descendantPaths) {
+    if (pathIds.length < 2 || pathIds[0] !== currentSessionId) {
+      continue
+    }
+    let cursor = root
+    for (let i = 1; i < pathIds.length && i <= MAX_DESCENDANT_NEST_DEPTH; i += 1) {
+      const sid = pathIds[i]!
+      if (sid === currentSessionId || ancestorsSet.has(sid)) {
+        break
+      }
+      let nextChild = cursor.children.find((c) => c.kind === 'session' && c.sessionId === sid)
+      if (!nextChild) {
+        nextChild = {
+          sessionId: sid,
+          title: resolveTitle(sid),
+          state: 'done',
+          kind: 'session',
+          children: []
+        }
+        cursor.children.push(nextChild)
+        mutated = true
+      }
+      cursor = nextChild
+    }
+  }
+
+  if (!mutated) {
+    return tree
+  }
+  if (!tree) {
+    return {
+      depth: 1,
+      ancestors: [],
+      current: root
+    }
+  }
+  return {
+    ...tree,
+    current: root
+  }
 }
 
 function buildDegradedReason(
@@ -711,7 +796,7 @@ export function createTasksAndThreadsCollector(
 
                   const fallbackCurrentTitle =
                     lookupRecordMemo(sessionId)?.title ?? ctx.scope.sessionTitle ?? sessionId
-                  const tt = mergeThreadTreeWithOrchestration(
+                  let tt = mergeThreadTreeWithOrchestration(
                     sessionTree,
                     orchLineage,
                     sessionId,
@@ -789,14 +874,34 @@ export function createTasksAndThreadsCollector(
                     nativeToOrca.set(item.nativeId, list)
                   }
 
+                  const agentTitleById = new Map<string, string>()
+                  if (rawAgents) {
+                    for (const entry of rawAgents) {
+                      const entrySid = typeof entry.sessionId === 'string' ? entry.sessionId.trim() : ''
+                      const entryTitle = typeof entry.title === 'string' ? entry.title.trim() : ''
+                      if (entrySid && entryTitle) {
+                        agentTitleById.set(entrySid, entryTitle)
+                        const mapped = nativeToOrca.get(entrySid)
+                        if (mapped) {
+                          for (const orcaId of mapped) {
+                            if (!agentTitleById.has(orcaId)) {
+                              agentTitleById.set(orcaId, entryTitle)
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+
                   try {
+                    const discoveredDescendantPaths: (readonly string[])[] = []
                     const runLineageExclusion = (
                       orchParentLookup?: (
                         sid: string,
                         mode: 'ancestor' | 'descendant'
                       ) => string | null
                     ): void => {
-                      for (const id of findLineageExcludedSessionIds(
+                      const exclRes = findLineageExcludedWithPaths(
                         dbCtx,
                         sessionId,
                         candidateSessionIds,
@@ -804,8 +909,12 @@ export function createTasksAndThreadsCollector(
                         nativeToOrca,
                         currentWorkspaceId,
                         orchParentLookup
-                      )) {
+                      )
+                      for (const id of exclRes.excluded) {
                         excluded.add(id)
+                      }
+                      for (const pathIds of exclRes.descendantPaths) {
+                        discoveredDescendantPaths.push(pathIds)
                       }
                     }
 
@@ -875,6 +984,16 @@ export function createTasksAndThreadsCollector(
                       }
                     } else {
                       runLineageExclusion()
+                    }
+
+                    if (discoveredDescendantPaths.length > 0) {
+                      tt = spliceDescendantPathsIntoTree(
+                        tt,
+                        sessionId,
+                        fallbackCurrentTitle,
+                        discoveredDescendantPaths,
+                        (sid) => lookupRecordMemo(sid)?.title ?? agentTitleById.get(sid) ?? sid
+                      )
                     }
                   } catch {
                     // Best-effort PK lineage walk; keep display-tree lineage fallback.

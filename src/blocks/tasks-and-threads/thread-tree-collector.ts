@@ -1465,7 +1465,22 @@ export function resolveAgentNativeSessions(
  * Supports multi-value `nativeToOrcaMap` so duplicate non-unique native IDs never
  * hide a forked lineage match behind an unrelated row.
  */
-export function findLineageExcludedSessionIds(
+export interface LineageExclusionResult {
+  readonly excluded: ReadonlySet<string>
+  /** Verified `[currentSessionId, ..., descendantId]` paths within `MAX_DESCENDANT_NEST_DEPTH`. */
+  readonly descendantPaths: readonly (readonly string[])[]
+}
+
+/**
+ * Decouples strict sibling filtering from display-capped Thread Tree rendering:
+ * walks each candidate sessionId's primary-key ancestor chain (memoized, bounded
+ * by `MAX_LINEAGE_DEPTH`) to exclude ALL real ancestors, current, and forked/dispatched
+ * descendants from `Side chats` — even if > 40 nodes or outside the 100-row / 200-row windows.
+ * Also returns verified descendant paths within `MAX_DESCENDANT_NEST_DEPTH` so active
+ * (`waiting`/`working`) historical descendants can be spliced back into `Thread Tree`
+ * before active-first budgeting instead of vanishing from both views.
+ */
+export function findLineageExcludedWithPaths(
   ctx: SessionDbContext,
   currentSessionId: string,
   candidateSessionIds: readonly string[],
@@ -1473,14 +1488,15 @@ export function findLineageExcludedSessionIds(
   nativeToOrcaMap?: ReadonlyMap<string, readonly string[]>,
   currentWorkspaceId?: string | null,
   extraParentLookup?: (sessionId: string, mode: 'ancestor' | 'descendant') => string | null
-): ReadonlySet<string> {
+): LineageExclusionResult {
   const excluded = new Set<string>()
+  const descendantPaths: (readonly string[])[] = []
   if (!currentSessionId) {
-    return excluded
+    return { excluded, descendantPaths }
   }
   excluded.add(currentSessionId)
   if (!ctx.schema.hasSessionRecords && !extraParentLookup) {
-    return excluded
+    return { excluded, descendantPaths }
   }
 
   const recordMemo = new Map<string, ParsedSessionRecord | null>()
@@ -1528,7 +1544,7 @@ export function findLineageExcludedSessionIds(
   // reachable via any mix of forkedFrom and orchestration.db upward edges.
   excludeWithNativeIds(currentSessionId)
   if (currentWorkspaceId === null) {
-    return excluded
+    return { excluded, descendantPaths }
   }
 
   const ancestorQueue: Array<{ readonly sid: string; readonly depth: number }> = [
@@ -1566,7 +1582,7 @@ export function findLineageExcludedSessionIds(
   // 2. For each candidate from agents.list (max 50), resolve ALL matching Orca session IDs
   // (handling non-unique adopted_native_id collisions), then walk each candidate's mixed
   // parent chains (forkedFrom + orchestration.db); if any path reaches currentSessionId,
-  // exclude both IDs.
+  // exclude both IDs and record the root-to-descendant path for Thread Tree recovery.
   for (const rawCandidate of candidateSessionIds) {
     const candidate = asNonEmptyString(rawCandidate)
     if (!candidate || excluded.has(candidate)) {
@@ -1581,9 +1597,11 @@ export function findLineageExcludedSessionIds(
         break
       }
       const seen = new Set<string>([resolvedOrcaId])
-      const walkQueue: Array<{ readonly sid: string; readonly depth: number }> = [
-        { sid: resolvedOrcaId, depth: 0 }
-      ]
+      const walkQueue: Array<{
+        readonly sid: string
+        readonly depth: number
+        readonly trail: readonly string[]
+      }> = [{ sid: resolvedOrcaId, depth: 0, trail: [resolvedOrcaId] }]
       let matchedLineage = false
 
       while (walkQueue.length > 0 && seen.size < 64) {
@@ -1620,12 +1638,19 @@ export function findLineageExcludedSessionIds(
           if (p === currentSessionId) {
             excluded.add(candidate)
             excludeWithNativeIds(resolvedOrcaId)
+            if (current.trail.length <= MAX_DESCENDANT_NEST_DEPTH) {
+              descendantPaths.push([currentSessionId, ...current.trail])
+            }
             matchedLineage = true
             break
           }
           if (!seen.has(p)) {
             seen.add(p)
-            walkQueue.push({ sid: p, depth: current.depth + 1 })
+            walkQueue.push({
+              sid: p,
+              depth: current.depth + 1,
+              trail: [p, ...current.trail]
+            })
           }
         }
         if (matchedLineage) {
@@ -1638,7 +1663,27 @@ export function findLineageExcludedSessionIds(
     }
   }
 
-  return excluded
+  return { excluded, descendantPaths }
+}
+
+export function findLineageExcludedSessionIds(
+  ctx: SessionDbContext,
+  currentSessionId: string,
+  candidateSessionIds: readonly string[],
+  maxDepth: number = MAX_LINEAGE_DEPTH,
+  nativeToOrcaMap?: ReadonlyMap<string, readonly string[]>,
+  currentWorkspaceId?: string | null,
+  extraParentLookup?: (sessionId: string, mode: 'ancestor' | 'descendant') => string | null
+): ReadonlySet<string> {
+  return findLineageExcludedWithPaths(
+    ctx,
+    currentSessionId,
+    candidateSessionIds,
+    maxDepth,
+    nativeToOrcaMap,
+    currentWorkspaceId,
+    extraParentLookup
+  ).excluded
 }
 
 /**

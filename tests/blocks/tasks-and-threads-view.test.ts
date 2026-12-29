@@ -1423,8 +1423,8 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       let agentsList: AgentListEntry[] = [
         // Oldest within LIMIT 100 (#71, older than 40 newest) is waiting -> MUST appear in Thread Tree!
         { terminalId: 't-wait', title: 'Hist 71', agent: 'codex', state: 'waiting', stateStartedAt: 10, sessionId: 'sess-h-71' },
-        // #1 is beyond LIMIT 100 -> MUST STILL be excluded from Side chats!
-        { terminalId: 't-h1', title: 'Hist 1', agent: 'codex', state: 'done', stateStartedAt: 11, sessionId: 'sess-h-1' },
+        // #1 is beyond LIMIT 100 AND live waiting -> MUST be spliced into Thread Tree AND excluded from Side chats (never vanish from both!)
+        { terminalId: 't-h1', title: 'Hist 1 Oldest', agent: 'codex', state: 'waiting', stateStartedAt: 11, sessionId: 'sess-h-1' },
         // Depth 11 descendant -> MUST STILL be excluded from Side chats!
         { terminalId: 't-d11', title: 'Deep 11', agent: 'codex', state: 'done', stateStartedAt: 12, sessionId: 'sess-d-11' },
         // Mixed grandchildren -> MUST be in Thread Tree AND excluded from Side chats!
@@ -1451,10 +1451,15 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.ok(r1.data?.threadTree)
       const topChildren1 = r1.data.threadTree.current.children
 
-      // High #3: waiting older child sess-h-71 MUST be present in Thread Tree (not dropped by 40-node cap)!
+      // High #3 & R2 High #1: BOTH waiting older child sess-h-71 AND beyond-LIMIT-100 waiting sess-h-1
+      // MUST be present in Thread Tree (never dropped from both Thread Tree and Side chats)!
       const waiting71 = topChildren1.find((c) => c.sessionId === 'sess-h-71')
       assert.ok(waiting71)
       assert.equal(waiting71.state, 'waiting')
+      const waiting1 = topChildren1.find((c) => c.sessionId === 'sess-h-1')
+      assert.ok(waiting1)
+      assert.equal(waiting1.state, 'waiting')
+      assert.equal(waiting1.title, 'Hist 1 Oldest')
 
       // High #4: BOTH mixed grandchildren MUST appear nested in Thread Tree!
       const dispA = topChildren1.find((c) => c.sessionId === 'sess-disp-a')
@@ -1501,6 +1506,204 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       )
 
       collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
+
+  it('rejects ambiguous same-assignee path-suffix matches, preserves exact 10th descendant level, and rejects conflicting multi-round parent dispatches regardless of order', async () => {
+    const dir = makeTempDir('tt-review-r2-regressions-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createFullSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      // Case 1 (R2 High #2): Same assignee dispatched twice with A::/tmp/a and B::/tmp/a while session DB has NO workspaceId.
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-ambig',
+        JSON.stringify({ conversationName: 'Ambiguous Leader' })
+      )
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-ambig-fork',
+        JSON.stringify({
+          conversationName: 'Should Not Appear',
+          location: { workspaceId: 'repo-B::/tmp/a' },
+          forkedFrom: { sessionId: 'sess-ambig' }
+        })
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ambig-1',
+        null,
+        'sess-ambig',
+        'sess-same-worker',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ambig-1',
+        'repo-A::/tmp/a',
+        'stopped'
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ambig-2',
+        null,
+        'sess-ambig',
+        'sess-same-worker',
+        'dispatched'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ambig-2',
+        'repo-B::/tmp/a',
+        'ready'
+      )
+
+      const ambigCollector = createTasksAndThreadsCollector({
+        sideChatsHost: { listAgents: async () => [] },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+      const ambigRes = await ambigCollector.collect(
+        makeCtx(makeScope({ sessionId: 'sess-ambig', workspacePath: '/tmp/a' }))
+      )
+      // Must NOT misidentify repo-B::/tmp/a as unique and must NOT show forked child!
+      assert.equal(ambigRes.data?.threadTree ?? null, null)
+      ambigCollector.dispose?.()
+
+      // Case 2 (R2 Medium #1): 10-level deep active chain must retain exact 10th level!
+      const ws10 = 'repo-X::/tmp/depth10'
+      sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(
+        'root-10',
+        ws10,
+        'ep-1',
+        1,
+        0
+      )
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'root-10',
+        JSON.stringify({ conversationName: 'Root 10', location: { workspaceId: ws10 } })
+      )
+      let prev10 = 'root-10'
+      for (let level = 1; level <= 10; level += 1) {
+        const sid = `lvl-${level}`
+        odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+          `d-lvl-${level}`,
+          null,
+          prev10,
+          sid,
+          'dispatched'
+        )
+        odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+          `d-lvl-${level}`,
+          ws10,
+          'ready'
+        )
+        prev10 = sid
+      }
+
+      // Case 3 (R2 Medium #2): Conflicting multi-round dispatches (ws-other then ws10, AND ws10 then ws-other)
+      // must BOTH be rejected consistently in upward lineage exclusion!
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ba-1',
+        null,
+        'root-10',
+        'sess-conflict-ba',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ba-1',
+        'repo-OTHER::/tmp/other',
+        'stopped'
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ba-2',
+        null,
+        'root-10',
+        'sess-conflict-ba',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ba-2',
+        ws10,
+        'stopped'
+      )
+
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ab-1',
+        null,
+        'root-10',
+        'sess-conflict-ab',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ab-1',
+        ws10,
+        'stopped'
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ab-2',
+        null,
+        'root-10',
+        'sess-conflict-ab',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ab-2',
+        'repo-OTHER::/tmp/other',
+        'stopped'
+      )
+
+      const depth10Collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: 't-ba', title: 'Conflict BA', agent: 'codex', state: 'done', stateStartedAt: 10, sessionId: 'sess-conflict-ba' },
+            { terminalId: 't-ab', title: 'Conflict AB', agent: 'codex', state: 'done', stateStartedAt: 11, sessionId: 'sess-conflict-ab' }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+      const depth10Res = await depth10Collector.collect(
+        makeCtx(makeScope({ sessionId: 'root-10', workspacePath: '/tmp/depth10' }))
+      )
+      assert.equal(depth10Res.status, 'ready')
+      // Walk down 10 levels from current -> lvl-1 -> ... -> lvl-10!
+      let cursor = depth10Res.data?.threadTree?.current
+      for (let level = 1; level <= 10; level += 1) {
+        cursor = cursor?.children.find((c) => c.sessionId === `lvl-${level}`)
+        assert.ok(cursor, `expected level ${level} node to be present in Thread Tree`)
+      }
+      // Both conflicting multi-round sessions remain untouched in Side chats regardless of row order!
+      assert.deepEqual(
+        depth10Res.data?.sideChats?.items.map((i) => i.sessionId).sort(),
+        ['sess-conflict-ab', 'sess-conflict-ba']
+      )
+      depth10Collector.dispose?.()
     } finally {
       sdb.close()
       odb.close()

@@ -31,7 +31,7 @@ import type { SideChatState } from './types.ts'
 export const ORCHESTRATION_DB_FILE = 'orchestration.db'
 export const ORCHESTRATION_DB_FORCE_RECHECK_MS = 30_000
 
-export const MAX_ORCH_PARENT_CANDIDATES = 5
+export const MAX_ORCH_PARENT_CANDIDATES = 20
 export const MAX_ORCH_ACTIVE_CHILDREN = 50
 export const MAX_ORCH_ACTIVE_PAYLOAD_BYTES = 256 * 1024
 export const MAX_ORCH_RECENT_CHILDREN = 100
@@ -313,6 +313,18 @@ export function readParentDispatch(
     if (!row) {
       return null
     }
+    // Reject if the assignee has conflicting non-null worktree_id values across dispatch rounds
+    // (consistent with downward readChildDispatches, independent of row insertion order).
+    const distinctWorktrees = new Set<string>()
+    for (const candidateRow of res.rows) {
+      const wt = asNonEmptyString(candidateRow.worktree_id)
+      if (wt) {
+        distinctWorktrees.add(wt)
+      }
+    }
+    if (distinctWorktrees.size > 1) {
+      return null
+    }
     const creatorSessionId = asNonEmptyString(row.creator_orca_session_id)
     if (!creatorSessionId) {
       return null
@@ -549,6 +561,9 @@ export function resolveWorkspaceIdByPath(
       [sessionId],
       { maxRows: MAX_ORCH_PARENT_CANDIDATES, maxPayloadBytes: 32 * 1024 }
     )
+    if (assigneeRes.truncated) {
+      return null
+    }
     for (const row of assigneeRes.rows) {
       const wt = asNonEmptyString(row.worktree_id)
       if (!wt) {
@@ -565,11 +580,53 @@ export function resolveWorkspaceIdByPath(
     return null
   }
 
-  const childRes = readChildDispatches(db, sessionId, schema)
-  for (const row of childRes.rows) {
-    if (row.worktreeId && matchesWorkspacePathSuffix(row.worktreeId, normPath)) {
-      matchedWorktrees.add(row.worktreeId)
+  // Inspect raw (non-deduplicated) child dispatch rows so two rounds for the SAME assignee
+  // matching distinct canonical worktrees (e.g. A::/tmp/a and B::/tmp/a) are detected as
+  // ambiguous instead of being collapsed by assignee deduplication.
+  try {
+    if (schema.hasActiveCreatorIndex) {
+      const activeRes = queryBoundedRows<{ worktree_id?: unknown }>(
+        db,
+        `SELECT wd.worktree_id
+         FROM dispatch_contexts dc INDEXED BY ${IDX_ACTIVE_CREATOR}
+         LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+         WHERE dc.creator_orca_session_id = ? AND dc.status IN ('pending', 'dispatched')
+         ORDER BY dc.rowid DESC`,
+        [sessionId],
+        {
+          maxRows: MAX_ORCH_ACTIVE_CHILDREN,
+          maxPayloadBytes: MAX_ORCH_ACTIVE_PAYLOAD_BYTES
+        }
+      )
+      for (const row of activeRes.rows) {
+        const wt = asNonEmptyString(row.worktree_id)
+        if (wt && matchesWorkspacePathSuffix(wt, normPath)) {
+          matchedWorktrees.add(wt)
+        }
+      }
     }
+
+    const recentRes = queryBoundedRows<{ worktree_id?: unknown }>(
+      db,
+      `SELECT wd.worktree_id
+       FROM dispatch_contexts dc INDEXED BY ${IDX_CREATOR}
+       LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+       WHERE dc.creator_orca_session_id = ?
+       ORDER BY dc.rowid DESC`,
+      [sessionId],
+      {
+        maxRows: MAX_ORCH_VISITED_NODES,
+        maxPayloadBytes: MAX_ORCH_RECENT_PAYLOAD_BYTES
+      }
+    )
+    for (const row of recentRes.rows) {
+      const wt = asNonEmptyString(row.worktree_id)
+      if (wt && matchesWorkspacePathSuffix(wt, normPath)) {
+        matchedWorktrees.add(wt)
+      }
+    }
+  } catch {
+    return null
   }
 
   if (matchedWorktrees.size !== 1) {
