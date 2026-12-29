@@ -276,13 +276,6 @@ export function createMachineCollector(
           prevCpuSample: activePrevCpuSample,
           lastValidCpuMetric,
           minCpuElapsedMs,
-          onCpuSample: (next) => {
-            if (ctx.signal.aborted) {
-              return
-            }
-            prevCpuSample = next
-            prevCpuSampledAt = next.sampledAt ?? now()
-          },
           commandTimeoutMs,
           deps: effectiveDeps
         })

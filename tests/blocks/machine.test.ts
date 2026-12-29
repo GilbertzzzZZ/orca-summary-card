@@ -1264,5 +1264,56 @@ describe('Block 6: Host view', () => {
     assert.equal(thirdRes.status, 'ready')
     assert.deepEqual(thirdRes.data?.history?.cpu, [15, 15])
     assert.deepEqual(thirdRes.data?.history?.disk, [null, 80])
+
+    // Live sampleLocalVitals abort must NOT advance prevCpuSample before abort check.
+    let liveNow = 2_000_000_000_000
+    let liveTick = 0
+    let releaseAbortedCmd: (() => void) | null = null
+    const liveCollector = createMachineCollector({
+      now: () => liveNow,
+      readChipInfo: async () => null,
+      deps: {
+        platform: 'linux',
+        statDev: () => 5001,
+        totalmem: () => 16 * 1024 ** 3,
+        readTextFile: async () => 'MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n',
+        cpus: () => {
+          liveTick += 1
+          if (liveTick === 1) return [makeCpuInfo(200, 50, 750)]
+          if (liveTick === 2) return [makeCpuInfo(350, 150, 1500)]
+          return [makeCpuInfo(350, 150, 1500)]
+        },
+        runCommand: async () => {
+          if (liveTick === 2) {
+            await new Promise<void>((resolve) => {
+              releaseAbortedCmd = resolve
+            })
+          }
+          return { stdout: 'Filesystem 1024-blocks Used Available Use% Mounted on\n/dev/d 1000 400 600 40% /' }
+        }
+      }
+    })
+    await liveCollector.collect({ scope: makeScope(), signal: new AbortController().signal, bus, manual: false })
+    liveNow += 8_000
+    const liveAbort = new AbortController()
+    const abortedLiveP = liveCollector.collect({ scope: makeScope(), signal: liveAbort.signal, bus, manual: false })
+    await new Promise((r) => setTimeout(r, 5))
+    liveAbort.abort()
+    const finishLive = releaseAbortedCmd as (() => void) | null
+    assert.ok(finishLive)
+    finishLive()
+    assert.equal((await abortedLiveP).status, 'hidden')
+
+    // 100ms later: baseline was NOT overwritten by the aborted collect, so CPU computes valid 25%.
+    liveNow += 100
+    const recoveredLive = await liveCollector.collect({
+      scope: makeScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(recoveredLive.status, 'ready')
+    assert.equal(recoveredLive.data?.cpu.available, true)
+    assert.equal(recoveredLive.data?.cpu.percent, 25)
   })
 })

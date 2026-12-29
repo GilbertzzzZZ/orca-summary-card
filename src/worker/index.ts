@@ -566,6 +566,19 @@ export async function createWorkerRuntime(
           throw makeInvalidParamsError('Invalid ui.presence request payload')
         }
         const callerId = context.panel?.id || parsed.clientId
+        // Push the current live scope when a panel first establishes its presence lease
+        // so switches between snapshot.getAll and ui.presence (or initial snapshot errors) never leave stale bindings.
+        if (parsed.leaseGeneration === 0) {
+          try {
+            const scopePayload: ScopeChangedEvent = {
+              runtimeId: bus.runtimeId,
+              scope: bus.getScope()
+            }
+            orca.panels.post(IPC_EVENTS.SCOPE_CHANGED, scopePayload as unknown as JsonValue)
+          } catch {
+            // Best-effort scope sync on initial presence.
+          }
+        }
         return (await scheduler.handlePresence(
           parsed,
           callerId,

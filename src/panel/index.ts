@@ -845,16 +845,14 @@ export class PanelShell {
     const prevScopeKey = this.currentScope?.scopeKey ?? null
     this.currentScope = scope
 
-    // Hydrate workspaceId on any block that rendered before the initial scope arrived.
-    if (prevScopeKey === null) {
-      for (const rendered of this.lastRendered.values()) {
-        if (
-          rendered.binding.workspaceId === null &&
-          rendered.generation === scope.generation &&
-          (rendered.scopeKey === GLOBAL_SCOPE_KEY || rendered.scopeKey === scope.scopeKey)
-        ) {
-          rendered.binding.workspaceId = scope.workspaceId
-        }
+    // Hydrate workspaceId on any matching rendered block that arrived before this scope was hydrated.
+    for (const rendered of this.lastRendered.values()) {
+      if (
+        rendered.binding.workspaceId === null &&
+        rendered.generation === scope.generation &&
+        (rendered.scopeKey === GLOBAL_SCOPE_KEY || rendered.scopeKey === scope.scopeKey)
+      ) {
+        rendered.binding.workspaceId = scope.workspaceId
       }
     }
 

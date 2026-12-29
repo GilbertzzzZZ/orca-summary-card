@@ -472,6 +472,49 @@ describe('PanelShell zero-jitter SWR, inert stale guard, dedupe, and ready-only 
     shell.renderBlock('quota', { ...quotaSnap1, version: 3, updatedAt: 125_000 })
     assert.equal(quotaPatches, 1)
 
+    // 5. Block rendered for a new scope BEFORE SCOPE_CHANGED arrives still gets workspaceId hydrated once SCOPE_CHANGED lands.
+    const snapBeforeScope: BlockSnapshot<{ label: string }> = {
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-c::s3',
+      generation: 3,
+      version: 4,
+      updatedAt: 130_000,
+      data: { label: 'ws-c' }
+    }
+    shell.renderBlock('tasks-and-threads', snapBeforeScope)
+    listeners.get(IPC_EVENTS.SCOPE_CHANGED)!({
+      runtimeId: 'rt-1',
+      scope: {
+        runtimeId: 'rt-1',
+        workspaceId: 'ws-c',
+        workspaceName: 'C',
+        workspacePath: '/tmp/c',
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'dev-mac',
+        isRemote: false,
+        hostConfirmedLocal: true,
+        sessionId: 's3',
+        sessionTitle: 'Chat 3',
+        agent: 'claude',
+        scopeKey: 'local::ws-c::s3',
+        generation: 3
+      }
+    })
+    const hydratedHelpers = ttCapturedHelpers as BlockViewHelpers | null
+    assert.ok(hydratedHelpers)
+    const hydratedRes = await hydratedHelpers.focusTerminal!('term-c')
+    assert.equal(hydratedRes.ok, true)
+    assert.deepEqual(actionPayloads[1], {
+      name: IPC_METHODS.ACTION_FOCUS_TERMINAL,
+      input: {
+        expectedGeneration: 3,
+        targetWorkspaceId: 'ws-c',
+        terminalId: 'term-c'
+      }
+    })
+
     shell.dispose()
   })
 })
