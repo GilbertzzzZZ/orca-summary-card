@@ -31,7 +31,7 @@ status: active
   - **点击跳转与行尾功能按钮**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转；行尾图标按钮与 Orca 原生命名一致，分别为 `Resume in New Terminal`（调用 `agent.resume` 在当前工作区新终端恢复）与 `Resume in New Worktree`（前置检查运行状态后调用 `workspace.create` + `agent.resume` 在新 worktree 终端中恢复）。
   - **子项折叠与排序规则**：以页面是否仍打开（`agent_session_tabs` 索引、活动终端 `terminalId` 或 `isCurrent` 当前页）决定默认显隐；仍打开的线程及其祖先路径默认展开，已关闭且无打开后代的节点归入底部 `Show N closed` / `Hide closed` 折叠区；同级按 `last_activity_at` 倒序排列。
 - 既无多根对话、无父子关系也无会话内子代理时，上组自动隐藏。
-- **远程工作区安静降级**：`agents.list({ workspaceId })` 在未命中本机索引的远程配对工作区上返回 `selector_not_found` 时，回退无参 `agents.list()` 或安静隐藏，绝不渲染红色错误框与无效 `Retry` 按钮。
+- **远程配对工作区按能力统一展示**：远程配对工作区不读本机 SQLite，直接通过 `orca agent list --worktree <selector> --environment <envId> --json` 拉取远端同工作区活跃对话并复用同一套 `Thread Tree` 融合角标视图展示（不再触发本地 `agents.list` 的 `selector_not_found`）；未配对或远端离线时安静隐藏，绝不渲染红色错误框与无效 `Retry` 按钮。
 
 ### 下组：当前任务（`Current Task`）
 
@@ -62,7 +62,7 @@ status: active
 
 - 区块 4 内部拆为互不阻塞的子采集器：`agents.list` 实时状态、`current-task`（DB 索引查询）、`thread-tree`（DB 主键与有界缓存查询）。
 - 任一子采集器报错、超体积或表结构不兼容，仅隐藏或降级该子部分，并设循环引用深度保护（上限 16 层）防损坏数据死循环。
-- 远程工作区无法读取远端 `agent-session-domain.db` 或 `agents.list({ workspaceId })` 返回 `selector_not_found` 时，先尝试无参 `agents.list()`，仍为空时安静隐藏，绝不报红错。
+- 远程工作区无法读取远端 `agent-session-domain.db` 时跳过本地库读取，已配对主机走 `orca agent list --environment` 展示远端活跃线程，未配对或离线时安静隐藏，绝不报红错。
 
 ## 状态示意
 

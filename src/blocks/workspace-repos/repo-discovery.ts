@@ -10,7 +10,10 @@ import { existsSync as fsExistsSync, realpathSync } from 'node:fs'
 import { readFile as fsReadFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { ActiveScope } from '../../core/block-contract.ts'
-import { runOrcaJson as defaultRunOrcaJson } from '../../core/orca-cli.ts'
+import {
+  runOrcaJson as defaultRunOrcaJson,
+  withEnvironmentArgs
+} from '../../core/orca-cli.ts'
 import type { DiscoveredRepo } from './types.ts'
 
 export const DEFAULT_DISCOVERY_TIMEOUT_MS = 2_000
@@ -31,10 +34,18 @@ interface WorktreeShowResponse {
   readonly result?: {
     readonly worktree?: {
       readonly id?: unknown
+      readonly displayName?: unknown
       readonly identity?: {
         readonly key?: unknown
       }
       readonly path?: unknown
+      readonly branch?: unknown
+      readonly head?: unknown
+      readonly git?: {
+        readonly path?: unknown
+        readonly branch?: unknown
+        readonly head?: unknown
+      }
       readonly taskFolderRoot?: unknown
       readonly taskRootPath?: unknown
       readonly taskFolderMembers?: unknown
@@ -269,24 +280,47 @@ function cliWorktreeMatchesScope(
   scope: ActiveScope,
   realpathFn: (targetPath: string) => string
 ): boolean {
+  const effectiveSelector = scope.worktreeSelector ?? scope.workspaceId ?? ''
   const wsId = scope.workspaceId ?? ''
   const wtId = readNonEmptyString(worktree.id)
   const wtIdentityKey = readNonEmptyString(worktree.identity?.key)
 
-  if (wsId.startsWith('identity:')) {
-    const expectedKey = wsId.slice('identity:'.length)
-    if (wtIdentityKey) {
-      return wtIdentityKey === expectedKey
+  for (const candidate of [effectiveSelector, wsId]) {
+    if (candidate.startsWith('identity:')) {
+      const expectedKey = candidate.slice('identity:'.length)
+      if (wtIdentityKey && wtIdentityKey === expectedKey) {
+        return true
+      }
+    } else if (candidate.startsWith('id:')) {
+      const expectedId = candidate.slice('id:'.length)
+      if (wtId && wtId === expectedId) {
+        return true
+      }
+    } else if (candidate.startsWith('path:')) {
+      const expectedPath = candidate.slice('path:'.length)
+      const wtPath = readNonEmptyString(worktree.path)
+      if (wtPath && wtPath === expectedPath) {
+        return true
+      }
+    } else if (candidate.startsWith('name:')) {
+      const expectedName = candidate.slice('name:'.length)
+      const wtName = readNonEmptyString(worktree.displayName)
+      if (wtName && wtName === expectedName) {
+        return true
+      }
+    } else if (candidate.length > 0 && !candidate.startsWith('folder:')) {
+      if (wtId && wtId === candidate) {
+        return true
+      }
     }
-  } else if (wsId.startsWith('id:')) {
-    const expectedId = wsId.slice('id:'.length)
-    if (wtId) {
-      return wtId === expectedId
-    }
-  } else if (wsId.length > 0 && !wsId.startsWith('folder:')) {
-    if (wtId) {
-      return wtId === wsId
-    }
+  }
+
+  // Reject explicit identity mismatch when CLI returned a different identity key.
+  if (effectiveSelector.startsWith('identity:') && wtIdentityKey) {
+    return false
+  }
+  if ((wsId.startsWith('id:') || (wsId.length > 0 && !wsId.startsWith('folder:') && !wsId.startsWith('identity:'))) && wtId && !scope.isRemote) {
+    return false
   }
 
   // Fallback path match only when selector was folder: or the matching CLI identity field is absent.
@@ -307,6 +341,119 @@ function cliWorktreeMatchesScope(
   }
 
   return false
+}
+
+function mapRemoteCliWorktreeToRepos(
+  worktree: NonNullable<NonNullable<WorktreeShowResponse['result']>['worktree']>,
+  scope: ActiveScope
+): readonly DiscoveredRepo[] {
+  const worktreePath =
+    readNonEmptyString(worktree.path) ?? readNonEmptyString(worktree.git?.path) ?? ''
+  const rawMembers = Array.isArray(worktree.taskFolderMembers) ? worktree.taskFolderMembers : []
+  const collected: Array<{
+    readonly id: string
+    readonly name: string
+    readonly path: string
+    readonly branch: string | null
+    readonly head: string | null
+  }> = []
+  const seenKeys = new Set<string>()
+
+  for (const item of rawMembers) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const member = item as WorktreeMemberRecord
+    if (member.kind !== 'git') {
+      continue
+    }
+    const memberPath =
+      readNonEmptyString(member.checkoutPath) ??
+      readNonEmptyString(member.relativePath) ??
+      readNonEmptyString(member.sourcePath) ??
+      ''
+    const fallbackName = memberPath ? path.posix.basename(memberPath.replace(/\\/g, '/')) : 'repo'
+    const name = readNonEmptyString(member.displayName) ?? fallbackName
+    const id =
+      readNonEmptyString(member.memberId) ??
+      readNonEmptyString(member.repoId) ??
+      name
+    const dedupeKey = memberPath || id
+    if (seenKeys.has(dedupeKey)) {
+      continue
+    }
+    seenKeys.add(dedupeKey)
+    collected.push({
+      id,
+      name,
+      path: memberPath,
+      branch: readNonEmptyString(member.branch),
+      head: null
+    })
+  }
+
+  if (collected.length === 0) {
+    const fallbackBranch =
+      readNonEmptyString(worktree.branch) ??
+      readNonEmptyString(worktree.git?.branch) ??
+      scope.branch
+    const fallbackHead =
+      readNonEmptyString(worktree.head) ?? readNonEmptyString(worktree.git?.head)
+    const fallbackName =
+      (worktreePath ? path.posix.basename(worktreePath.replace(/\\/g, '/')) : null) ??
+      readNonEmptyString(worktree.displayName) ??
+      scope.workspaceName
+    if (!fallbackName) {
+      return []
+    }
+    return [
+      {
+        id: readNonEmptyString(worktree.id) ?? fallbackName,
+        name: fallbackName,
+        path: worktreePath,
+        isPrimary: true,
+        branch: fallbackBranch,
+        head: fallbackHead
+      }
+    ]
+  }
+
+  let primaryIndex = worktreePath
+    ? collected.findIndex((entry) => entry.path === worktreePath)
+    : -1
+  if (primaryIndex === -1) {
+    primaryIndex = 0
+  }
+
+  const primaryEntry = collected[primaryIndex]!
+  const primary: DiscoveredRepo = {
+    id: primaryEntry.id,
+    name: primaryEntry.name,
+    path: primaryEntry.path,
+    isPrimary: true,
+    branch:
+      primaryEntry.branch ??
+      readNonEmptyString(worktree.branch) ??
+      readNonEmptyString(worktree.git?.branch) ??
+      scope.branch,
+    head: readNonEmptyString(worktree.head) ?? readNonEmptyString(worktree.git?.head)
+  }
+  const additional: DiscoveredRepo[] = []
+  for (let i = 0; i < collected.length; i += 1) {
+    if (i === primaryIndex) {
+      continue
+    }
+    const entry = collected[i]!
+    additional.push({
+      id: entry.id,
+      name: entry.name,
+      path: entry.path,
+      isPrimary: false,
+      branch: entry.branch,
+      head: entry.head
+    })
+  }
+  return [primary, ...additional]
 }
 
 function findMatchingMemberKind(
@@ -344,12 +491,19 @@ async function tryDiscoverFromOrcaCli(
   if (!scope.workspaceId) {
     return null
   }
+  const isRemoteHost = scope.isRemote || !scope.hostConfirmedLocal
+  if (isRemoteHost && !scope.environmentId) {
+    return null
+  }
   const runJson = options.runOrcaJson ?? defaultRunOrcaJson
-  const selector = normalizeWorktreeSelector(scope.workspaceId)
+  const selector = scope.worktreeSelector ?? normalizeWorktreeSelector(scope.workspaceId)
 
   try {
     const response = await runJson<WorktreeShowResponse>(
-      ['worktree', 'show', '--worktree', selector, '--json'],
+      withEnvironmentArgs(
+        ['worktree', 'show', '--worktree', selector, '--json'],
+        isRemoteHost ? scope.environmentId : null
+      ),
       {
         timeoutMs: options.timeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS,
         signal: options.signal
@@ -359,10 +513,17 @@ async function tryDiscoverFromOrcaCli(
       return null
     }
     const worktree = response.result?.worktree
-    if (!worktree || !Array.isArray(worktree.taskFolderMembers)) {
+    if (!worktree) {
       return null
     }
     if (!cliWorktreeMatchesScope(worktree, scope, realpathFn)) {
+      return null
+    }
+    if (isRemoteHost) {
+      const remoteRepos = mapRemoteCliWorktreeToRepos(worktree, scope)
+      return remoteRepos.length > 0 ? remoteRepos : null
+    }
+    if (!Array.isArray(worktree.taskFolderMembers)) {
       return null
     }
 

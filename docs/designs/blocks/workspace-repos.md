@@ -14,7 +14,7 @@ status: active
 
 - **区块头与工作区身份（2026-12-29 全部确认）**：
   - 区块头为 `Workspace Repos`（正常大小写），无 Git 仓库的纯文件夹工作区仍可展示工作区与对话身份行（若无任何工作区则自动隐藏）。
-  - **承接原顶部 `Workspace` 与 `Chat` 信息**：在仓库列表上方紧凑展示当前工作区名称与当前跟随的 thread 标题（过长单行省略、悬停显示完整名称与 Agent 类型，点击 `Chat` 可复制标题或会话标识）；远程工作区保持安静单行降级提示，不弹警告横幅与无效 `Retry` 按钮。
+  - **承接原顶部 `Workspace` 与 `Chat` 信息**：在仓库列表上方紧凑展示当前工作区名称与当前跟随的 thread 标题（过长单行省略、悬停显示完整名称与 Agent 类型，点击 `Chat` 可复制标题或会话标识）；远程配对工作区复用同一套 `worktree show --environment` 采集并展示真实仓库列表与分支名，自动省略本地 Git diff 与本地 Source Control 跳转，仅在远端不可达或未配对时保持安静单行提示。
 - **主仓库常驻展开**：永远固定在第一条，不折叠。
 - **附加仓库平级展开与统一样式**：
   - 当存在附加仓库时，按钮统一置于附加仓库列表 **下方并右对齐**（与 `Issues & PRs` 折叠按钮一致）：收起时显示 `Show N additional repos`，展开后平级展示全部附加仓库（不缩进），底部按钮切换为 `Hide additional repos`；不显示折叠箭头图标，持久化至插件 `storage`（有界 LRU，上限 50 个工作区）。
@@ -31,7 +31,7 @@ status: active
 
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
-| 当前工作区成员仓库清单 | 仅呈现 · 直接调用 | 优先 `orca worktree show --worktree <selector> --json` 的 `taskFolderRoot` / `taskFolderMembers` | 仅过滤 `kind === 'git'` 成员；成员自带的 `baseRef` 属创建基线而非远端默认分支，不可直接等价为远端主分支；缺失时回退探测 `.orca-task-folder.json`（含父目录校验） |
+| 当前工作区成员仓库清单 | 仅呈现 · 直接调用 | 优先 `orca worktree show --worktree <selector> [--environment <envId>] --json` 的 `taskFolderRoot` / `taskFolderMembers` | 仅过滤 `kind === 'git'` 成员；本机同步做 realpath 与 `.git` 校验（缺失时回退 `.orca-task-folder.json`），远程配对主机直接透传远端仓库名与分支名，不触发本地 `fs`/`git` |
 | 实时分支 / 游离 HEAD | 功能 + 呈现 · 补充开发 | 本机只读 `git status --porcelain=v2 --branch` | 必须注入 `GIT_OPTIONAL_LOCKS=0` 禁止刷新索引写锁，实测约 9 ms |
 | 相对远端主分支 `↑N ↓M` | 功能 + 呈现 · 补充开发 | 先解析本地已有远端默认分支引用（`origin/HEAD` → `origin/main` → `origin/master`，仅确认一致时参考 `baseRef`），再跑 `git rev-list --left-right --count <base>...HEAD` | 注入 `GIT_NO_LAZY_FETCH=1` 与禁联网参数，实测约 6 ms；无法确认远端默认分支时降级提示 |
 | 代码变更行数 `+N -M` | 功能 + 呈现 · 补充开发 | 先算 `git merge-base <base> HEAD`，再跑 `git diff --numstat <mergeBase>` | 避免远端主分支前进时把他人提交反向计入当前分支；无独立分支或无基线时回退为工作区未提交 diff |

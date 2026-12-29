@@ -44,7 +44,7 @@ status: active
 | `7 Days` | 2 小时 | 84 | 15 分钟桶聚合 | 每 2 天 | `MM-DD HH:00` |
 | `14 Days` | 4 小时 | 84 | 15 分钟桶聚合 | 每 4 天 | `MM-DD HH:00` |
 | `28 Days` | 6 小时 | 112 | 15 分钟桶聚合 | 每 7 天 | `MM-DD HH:00` |
-- **远程工作区安静降级**：处于远程配对工作区时展示真实远端主机名加单行安静降级说明，不渲染黄色警告框与无效 `Retry` 按钮；远程作用域期间暂停本机采样，切回本机工作区后恢复。
+- **远程配对工作区按能力统一展示**：处于已配对远程工作区时通过 `orca diagnostics memory --environment <envId> --json` 采集远端内存占用、CPU 核数与 1 分钟负载，复用同一套 `Host` 视图展示主机名、核数与负载副标题（如 `remote-box · 12C · load 1.85`）以及真实 `Memory` 进度条，自动隐藏不可用的 `CPU`/`GPU`/`Disk` 行与历史趋势控件；仅在未配对或远端离线时回退为单行安静降级说明，远程作用域期间暂停本机采样，切回本机工作区后恢复。
 - **悬停信息**：悬停进度条显示采样时间、硬件规格与系统负载均值（1m / 5m / 15m load average）。
 
 ## 数据来源评估（原则 1）
@@ -55,7 +55,7 @@ status: active
 | 芯片型号与静态硬件参数 | 功能 + 呈现 · 必须自研 | 启动读一次：macOS `sysctl`（`machdep.cpu.brand_string`、`hw.ncpu`、`hw.perflevel0/1.physicalcpu`）+ `ioreg`（`gpu-core-count`）；Linux/Windows 回退 `os.cpus()` | 单次约 12 ms，启动缓存终身复用 |
 | 本机 CPU / 内存 / 磁盘 | 功能 + 呈现 · 必须自研 | Node 内置 `os.cpus()` + macOS `vm_stat` / `df -k`（Linux `/proc/meminfo`） | Orca 无系统资源接口，本机原生读取极轻量 |
 | 本机 GPU 占比 | 功能 + 呈现 · 必须自研 | macOS Apple Silicon：`ioreg -r -d 1 -w 0 -c IOAccelerator` 解析 `PerformanceStatistics["Device Utilization %"]`；其他平台按需探测或降级 | 本机实测约 14.7 ms、无需 root 权限 |
-| 远程机器 CPU / GPU / 内存 / 磁盘 | 已裁剪（安静降级） | 无 | 避免 SSH 建连与远端代理的维护及性能开销，远程仅展示已解析主机名与单行降级文案 |
+| 远程配对机器内存、核数与 1 分钟负载 | 仅呈现 · 直接调用 | Orca CLI `orca diagnostics memory --environment <envId> --json` 的 `result.host` | 零 SSH、复用原生配对通道；无实时 CPU/GPU/磁盘或历史趋势时按统一视图自动隐藏对应项，远端离线时回退安静降级文案 |
 
 ## 性能与维护损耗评估（原则 2）
 

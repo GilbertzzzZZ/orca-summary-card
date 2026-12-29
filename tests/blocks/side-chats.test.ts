@@ -782,4 +782,129 @@ describe('createTasksAndThreadsView', () => {
     taskToggle.click()
     assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 2)
   })
+
+  it('queries paired remote active threads via orca agent list --environment without calling local agents.list', async () => {
+    const cliArgs: Array<readonly string[]> = []
+    let localHostCalled = false
+    const collector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        listAgents: async () => {
+          localHostCalled = true
+          throw new Error('must not hit local selector_not_found for paired remote')
+        }
+      },
+      runOrcaJson: async <T>(args: readonly string[]) => {
+        cliArgs.push(args)
+        return {
+          ok: true,
+          result: {
+            agents: [
+              {
+                orcaSessionId: 'remote-sess-1',
+                title: 'Remote Review',
+                agent: 'codex',
+                state: 'working',
+                updatedAt: 200
+              },
+              {
+                orcaSessionId: 'remote-sess-2',
+                title: 'Remote Helper',
+                agent: 'antigravity',
+                state: 'done',
+                updatedAt: 100
+              }
+            ]
+          }
+        } as T
+      }
+    })
+
+    const remoteScope = makeScope({
+      workspaceId: 'identity:wt2:runtime:env-1:inst-5',
+      workspacePath: null,
+      hostId: 'runtime:env-1',
+      hostLabel: 'RemoteBox',
+      isRemote: true,
+      hostConfirmedLocal: false,
+      environmentId: 'env-1',
+      worktreeSelector: 'identity:wt2:local:inst-5',
+      sessionId: null
+    })
+    const res = await collector.collect(makeContext(remoteScope))
+
+    assert.equal(localHostCalled, false)
+    assert.deepEqual(cliArgs[0], [
+      'agent',
+      'list',
+      '--worktree',
+      'identity:wt2:local:inst-5',
+      '--json',
+      '--environment',
+      'env-1'
+    ])
+    assert.equal(res.status, 'ready')
+    assert.equal(res.data?.threadTree?.roots?.length, 2)
+    assert.equal(res.data?.threadTree?.roots?.[0]?.title, 'Remote Review')
+    assert.equal(res.data?.threadTree?.roots?.[0]?.agent, 'codex')
+    assert.equal(res.data?.threadTree?.roots?.[1]?.agent, 'antigravity')
+  })
+
+  it('highlights the active remote thread and preserves a 1-thread remote tree via readRemoteActiveSessionId', async () => {
+    let updatedPatch: { sessionId: string | null; sessionTitle: string | null; agent: string | null } | null = null
+    const collector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        listAgents: async () => []
+      },
+      readRemoteActiveSessionId: async (envId, wsId) =>
+        envId === 'env-1' && wsId === 'repo-a::/srv/demo' ? 'remote-only-1' : null,
+      runOrcaJson: async <T>() =>
+        ({
+          ok: true,
+          result: {
+            agents: [
+              {
+                orcaSessionId: 'remote-only-1',
+                title: 'Single Remote Chat',
+                agent: 'claude',
+                state: 'done',
+                updatedAt: 500
+              }
+            ]
+          }
+        }) as T
+    })
+
+    const remoteScope = makeScope({
+      workspaceId: 'repo-a::/srv/demo',
+      workspacePath: null,
+      hostId: 'runtime:env-1',
+      hostLabel: 'RemoteBox',
+      isRemote: true,
+      hostConfirmedLocal: false,
+      environmentId: 'env-1',
+      worktreeSelector: 'id:repo-a::/srv/demo',
+      sessionId: null
+    })
+    const ctx = makeContext(remoteScope)
+    const bus = {
+      ...ctx.bus,
+      updateThreadIdentity: (_wsId: string | null, _gen: number, patch: { sessionId: string | null; sessionTitle: string | null; agent: string | null }) => {
+        updatedPatch = patch
+        return true
+      }
+    }
+    const res = await collector.collect({ ...ctx, bus })
+
+    assert.deepEqual(updatedPatch, {
+      sessionId: 'remote-only-1',
+      sessionTitle: 'Single Remote Chat',
+      agent: 'claude'
+    })
+    assert.equal(res.status, 'ready')
+    assert.equal(res.data?.threadTree?.roots?.length, 1)
+    assert.equal(res.data?.threadTree?.roots?.[0]?.sessionId, 'remote-only-1')
+    assert.equal(res.data?.threadTree?.roots?.[0]?.title, 'Single Remote Chat')
+    assert.equal(res.data?.threadTree?.roots?.[0]?.isCurrent, true)
+    assert.equal(res.data?.threadTree?.roots?.[0]?.agent, 'claude')
+  })
 })

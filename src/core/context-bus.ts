@@ -23,10 +23,18 @@ export interface WorkspaceListEntryInput {
   readonly hostId: string | null
 }
 
+export interface ResolvedRemoteEnvironment {
+  readonly envId: string
+  readonly name: string
+}
+
 export interface ContextBusOptions {
   readonly runtimeId?: string
   readonly localHostname?: string | (() => string)
-  readonly resolveRemoteEnvironmentName?: (envId: string) => Promise<string | null>
+  readonly resolveRemoteEnvironmentName?: (
+    envId: string
+  ) => Promise<string | ResolvedRemoteEnvironment | null>
+  readonly resolveUnindexedWorkspaceHost?: (workspaceId: string) => Promise<string | null>
 }
 
 export interface ContextBusHostAdapter {
@@ -57,6 +65,18 @@ export function extractRuntimeEnvironmentId(hostId: string | null): string | nul
   }
   const decoded = safeDecodeComponent(hostId.slice('runtime:'.length).trim())
   return decoded.length > 0 ? decoded : null
+}
+
+export function extractRuntimeHostIdFromWorkspaceId(workspaceId: string | null): string | null {
+  if (!workspaceId) {
+    return null
+  }
+  const match = /^(?:identity:)?wt2:runtime:([^:]+):.+$/.exec(workspaceId.trim())
+  if (!match || !match[1]) {
+    return null
+  }
+  const envId = match[1].trim()
+  return envId.length > 0 ? `runtime:${envId}` : null
 }
 
 function resolveLocalHostDisplay(source?: string | (() => string)): string {
@@ -128,6 +148,55 @@ export function extractLocalWorkspacePath(
   return isRooted ? candidate : null
 }
 
+export function buildExecutionWorktreeSelector(
+  workspaceId: string | null,
+  remotePath: string | null,
+  workspaceName: string | null,
+  isRemote: boolean
+): string | null {
+  const rawId = typeof workspaceId === 'string' ? workspaceId.trim() : ''
+  if (!isRemote) {
+    if (!rawId) {
+      return null
+    }
+    if (
+      rawId.startsWith('identity:') ||
+      rawId.startsWith('folder:') ||
+      rawId.startsWith('id:') ||
+      rawId.startsWith('path:') ||
+      rawId.startsWith('name:')
+    ) {
+      return rawId
+    }
+    return `id:${rawId}`
+  }
+
+  // On a paired remote Orca server targeted via `--environment <envId>`, that server
+  // knows its own workspaces under `identity:wt2:local:<instanceId>`, not `runtime:<envId>`.
+  const runtimeIdentityMatch = /^identity:wt2:runtime:[^:]+:(.+)$/.exec(rawId)
+  if (runtimeIdentityMatch && runtimeIdentityMatch[1]) {
+    return `identity:wt2:local:${runtimeIdentityMatch[1]}`
+  }
+  if (
+    rawId.startsWith('identity:') ||
+    rawId.startsWith('folder:') ||
+    rawId.startsWith('id:') ||
+    rawId.startsWith('path:') ||
+    rawId.startsWith('name:')
+  ) {
+    return rawId
+  }
+  const cleanRemotePath = typeof remotePath === 'string' ? remotePath.trim() : ''
+  if (cleanRemotePath) {
+    return `path:${cleanRemotePath}`
+  }
+  if (rawId) {
+    return `id:${rawId}`
+  }
+  const cleanName = typeof workspaceName === 'string' ? workspaceName.trim() : ''
+  return cleanName ? `name:${cleanName}` : null
+}
+
 function createRuntimeId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID()
@@ -146,6 +215,8 @@ function makeInitialScope(runtimeId: string, localHostDisplay: string): ActiveSc
     hostLabel: localHostDisplay,
     isRemote: false,
     hostConfirmedLocal: true,
+    environmentId: null,
+    worktreeSelector: null,
     sessionId: null,
     sessionTitle: null,
     agent: null,
@@ -158,11 +229,17 @@ function makeInitialScope(runtimeId: string, localHostDisplay: string): ActiveSc
  * Authoritative workspace/host/thread scope state and cross-block read-only bus.
  * Owned by core so no block depends on another block's collector health.
  */
+const MAX_UNINDEXED_HOST_CACHE_ENTRIES = 64
+
 export class ContextBus implements SharedReadBus {
   readonly runtimeId: string
   private readonly localHostDisplay: string
-  private readonly resolveRemoteEnvironmentName?: (envId: string) => Promise<string | null>
-  private readonly envNameCache = new Map<string, string>()
+  private readonly resolveRemoteEnvironmentName?: (
+    envId: string
+  ) => Promise<string | ResolvedRemoteEnvironment | null>
+  private readonly resolveUnindexedWorkspaceHost?: (workspaceId: string) => Promise<string | null>
+  private readonly envInfoCache = new Map<string, ResolvedRemoteEnvironment>()
+  private readonly unindexedHostCache = new Map<string, string>()
   private scope: ActiveScope
   private quotaSummary: QuotaSummarySnapshot | null = null
   private workspaceIndex = new Map<string, WorkspaceListEntryInput>()
@@ -181,6 +258,7 @@ export class ContextBus implements SharedReadBus {
     this.runtimeId = opts.runtimeId ?? createRuntimeId()
     this.localHostDisplay = resolveLocalHostDisplay(opts.localHostname)
     this.resolveRemoteEnvironmentName = opts.resolveRemoteEnvironmentName
+    this.resolveUnindexedWorkspaceHost = opts.resolveUnindexedWorkspaceHost
     this.scope = makeInitialScope(this.runtimeId, this.localHostDisplay)
   }
 
@@ -265,6 +343,7 @@ export class ContextBus implements SharedReadBus {
         )
         for (const id of removedIds) {
           this.workspaceIndex.delete(id)
+          this.unindexedHostCache.delete(id)
           this.removedDuringRefresh.add(id)
         }
         // Only invalidate in-flight refresh when the active workspace itself is removed,
@@ -286,15 +365,21 @@ export class ContextBus implements SharedReadBus {
     const entry = workspaceId ? this.workspaceIndex.get(workspaceId) ?? null : null
     const hasWorkspace = workspaceId !== null
     const indexed = entry !== null
-    const hostId = indexed ? (entry.hostId ?? 'local') : null
+    const unindexedRemoteHostId =
+      !indexed && workspaceId
+        ? extractRuntimeHostIdFromWorkspaceId(workspaceId) ??
+          this.unindexedHostCache.get(workspaceId) ??
+          null
+        : null
+    const hostId = indexed ? (entry.hostId ?? 'local') : unindexedRemoteHostId
     const isRemote = hasWorkspace ? (!indexed || isRemoteHostId(hostId)) : false
     // Fail-closed: an unindexed workspace's host is unknown, never assume local filesystem access.
     const hostConfirmedLocal = !hasWorkspace || (indexed && !isRemote)
     const runtimeEnvId = extractRuntimeEnvironmentId(hostId)
-    const cachedEnvName = runtimeEnvId ? this.envNameCache.get(runtimeEnvId) ?? null : null
+    const cachedEnvInfo = runtimeEnvId ? this.envInfoCache.get(runtimeEnvId) ?? null : null
     const hostLabel = !hasWorkspace
       ? this.localHostDisplay
-      : resolveHostLabel(hostId, indexed, this.localHostDisplay, cachedEnvName)
+      : resolveHostLabel(hostId, indexed, this.localHostDisplay, cachedEnvInfo?.name ?? null)
     const workspaceName = ctx?.displayName ?? entry?.name ?? null
     const branch = ctx?.branch ?? entry?.branch ?? null
     const workspacePath = extractLocalWorkspacePath(
@@ -302,6 +387,13 @@ export class ContextBus implements SharedReadBus {
       entry?.path ?? null,
       hostId,
       hostConfirmedLocal
+    )
+    const environmentId = isRemote ? (cachedEnvInfo?.envId ?? null) : null
+    const worktreeSelector = buildExecutionWorktreeSelector(
+      workspaceId,
+      entry?.path ?? null,
+      workspaceName,
+      isRemote
     )
 
     const workspaceChanged =
@@ -322,17 +414,44 @@ export class ContextBus implements SharedReadBus {
       hostLabel,
       isRemote,
       hostConfirmedLocal,
+      environmentId,
+      worktreeSelector,
       sessionId: nextSessionId,
       sessionTitle: nextSessionTitle,
       agent: nextAgent
     })
 
-    if (runtimeEnvId && !cachedEnvName && this.resolveRemoteEnvironmentName) {
+    if (!indexed && workspaceId && !hostId && this.resolveUnindexedWorkspaceHost) {
+      const expectedToken = this.syncToken
+      const expectedWorkspaceId = workspaceId
+      void this.resolveUnindexedWorkspaceHost(workspaceId)
+        .then((resolvedHostId) => {
+          if (
+            this.disposed ||
+            expectedToken !== this.syncToken ||
+            this.scope.workspaceId !== expectedWorkspaceId ||
+            this.workspaceIndex.has(expectedWorkspaceId)
+          ) {
+            return
+          }
+          const cleanHostId = typeof resolvedHostId === 'string' ? resolvedHostId.trim() : ''
+          if (!cleanHostId || !isRemoteHostId(cleanHostId)) {
+            return
+          }
+          this.cacheUnindexedHost(expectedWorkspaceId, cleanHostId)
+          this.applyWorkspaceContext(ctx)
+        })
+        .catch(() => {
+          // Best-effort remote host lookup for workspaces absent from workspace.list().
+        })
+    }
+
+    if (runtimeEnvId && !cachedEnvInfo && this.resolveRemoteEnvironmentName) {
       const expectedToken = this.syncToken
       const expectedHostId = hostId
       const expectedWorkspaceId = workspaceId
       void this.resolveRemoteEnvironmentName(runtimeEnvId)
-        .then((resolvedName) => {
+        .then((resolved) => {
           if (
             this.disposed ||
             expectedToken !== this.syncToken ||
@@ -341,11 +460,23 @@ export class ContextBus implements SharedReadBus {
           ) {
             return
           }
-          const cleaned = resolvedName?.trim()
-          if (!cleaned) {
+          let info: ResolvedRemoteEnvironment | null = null
+          if (typeof resolved === 'string') {
+            const cleaned = resolved.trim()
+            if (cleaned) {
+              info = { envId: runtimeEnvId, name: cleaned }
+            }
+          } else if (resolved && typeof resolved === 'object') {
+            const envId = typeof resolved.envId === 'string' ? resolved.envId.trim() : ''
+            const name = typeof resolved.name === 'string' ? resolved.name.trim() : ''
+            if (envId && name) {
+              info = { envId, name }
+            }
+          }
+          if (!info) {
             return
           }
-          this.envNameCache.set(runtimeEnvId, cleaned)
+          this.envInfoCache.set(runtimeEnvId, info)
           this.commitScope({
             runtimeId: this.runtimeId,
             workspaceId: this.scope.workspaceId,
@@ -353,16 +484,18 @@ export class ContextBus implements SharedReadBus {
             workspacePath: this.scope.workspacePath,
             branch: this.scope.branch,
             hostId: this.scope.hostId,
-            hostLabel: resolveHostLabel(hostId, indexed, this.localHostDisplay, cleaned),
+            hostLabel: resolveHostLabel(hostId, indexed, this.localHostDisplay, info.name),
             isRemote: this.scope.isRemote,
             hostConfirmedLocal: this.scope.hostConfirmedLocal,
+            environmentId: info.envId,
+            worktreeSelector: this.scope.worktreeSelector,
             sessionId: this.scope.sessionId,
             sessionTitle: this.scope.sessionTitle,
             agent: this.scope.agent
           })
         })
         .catch(() => {
-          // Best-effort remote environment display name lookup.
+          // Best-effort remote environment display name & ID lookup.
         })
     }
 
@@ -377,11 +510,13 @@ export class ContextBus implements SharedReadBus {
     if (this.disposed) {
       return false
     }
+    const canAcceptThreadIdentity =
+      (this.scope.hostConfirmedLocal && !this.scope.isRemote) ||
+      (this.scope.isRemote && Boolean(this.scope.environmentId))
     if (
       this.scope.workspaceId !== expectedWorkspaceId ||
       this.scope.generation !== expectedGeneration ||
-      !this.scope.hostConfirmedLocal ||
-      this.scope.isRemote
+      !canAcceptThreadIdentity
     ) {
       return false
     }
@@ -395,6 +530,8 @@ export class ContextBus implements SharedReadBus {
       hostLabel: this.scope.hostLabel,
       isRemote: this.scope.isRemote,
       hostConfirmedLocal: this.scope.hostConfirmedLocal,
+      environmentId: this.scope.environmentId ?? null,
+      worktreeSelector: this.scope.worktreeSelector ?? null,
       sessionId: patch.sessionId,
       sessionTitle: patch.sessionTitle,
       agent: patch.agent
@@ -432,6 +569,7 @@ export class ContextBus implements SharedReadBus {
       for (const item of list) {
         if (!this.removedDuringRefresh.has(item.id)) {
           next.set(item.id, item)
+          this.unindexedHostCache.delete(item.id)
         }
       }
       this.removedDuringRefresh.clear()
@@ -439,6 +577,20 @@ export class ContextBus implements SharedReadBus {
       return true
     } catch {
       return false
+    }
+  }
+
+  private cacheUnindexedHost(workspaceId: string, hostId: string): void {
+    if (this.unindexedHostCache.has(workspaceId)) {
+      this.unindexedHostCache.delete(workspaceId)
+    }
+    this.unindexedHostCache.set(workspaceId, hostId)
+    while (this.unindexedHostCache.size > MAX_UNINDEXED_HOST_CACHE_ENTRIES) {
+      const oldest = this.unindexedHostCache.keys().next().value
+      if (oldest === undefined) {
+        break
+      }
+      this.unindexedHostCache.delete(oldest)
     }
   }
 
@@ -458,6 +610,8 @@ export class ContextBus implements SharedReadBus {
       prev.hostLabel === nextFields.hostLabel &&
       prev.isRemote === nextFields.isRemote &&
       prev.hostConfirmedLocal === nextFields.hostConfirmedLocal &&
+      (prev.environmentId ?? null) === (nextFields.environmentId ?? null) &&
+      (prev.worktreeSelector ?? null) === (nextFields.worktreeSelector ?? null) &&
       prev.sessionId === nextFields.sessionId &&
       prev.sessionTitle === nextFields.sessionTitle &&
       prev.agent === nextFields.agent &&

@@ -1,5 +1,9 @@
 import type { ActiveScope } from '../../core/block-contract.ts'
 import {
+  runOrcaJson as defaultRunOrcaJson,
+  withEnvironmentArgs
+} from '../../core/orca-cli.ts'
+import {
   isResumeSupportedAgent,
   type AgentListEntry,
   type AgentRawState,
@@ -125,20 +129,100 @@ function filterFallbackAgentsForWorkspace(
   })
 }
 
+interface RemoteAgentListResponse {
+  readonly ok?: unknown
+  readonly result?: {
+    readonly agents?: ReadonlyArray<{
+      readonly orcaSessionId?: unknown
+      readonly title?: unknown
+      readonly agent?: unknown
+      readonly state?: unknown
+      readonly mainAgentState?: unknown
+      readonly updatedAt?: unknown
+      readonly stateStartedAt?: unknown
+    }>
+  }
+}
+
+function normalizeRemoteRawState(raw: unknown): AgentRawState {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (s === 'working' || s === 'running' || s === 'in_progress') {
+    return 'working'
+  }
+  if (s === 'blocked' || s === 'waiting' || s === 'needs_input') {
+    return 'waiting'
+  }
+  return 'done'
+}
+
 /**
- * Fetches workspace agents via `agents.list(workspaceId)`.
- * On remote/unconfirmed hosts (any error) or unindexed workspaces (`selector_not_found`),
- * falls back to parameterless `agents.list()`, returning `null` if that also fails so
- * remote workspaces quietly hide instead of showing a red error box.
+ * Fetches workspace agents via Host API `agents.list(workspaceId)` locally, or via
+ * Orca's paired remote CLI `orca agent list --worktree <selector> --environment <envId> --json`
+ * on paired remote hosts (avoiding `selector_not_found` noise on remote workspaces).
+ * Unpaired / unindexed remote scopes gracefully fall back to parameterless `agents.list()`
+ * or `null` so no red error box ever appears.
  */
 export async function listWorkspaceAgentsWithFallback(
   adapter: SideChatsHostAdapter,
-  scope: ActiveScope
+  scope: ActiveScope,
+  options: {
+    readonly runOrcaJson?: <T>(
+      args: readonly string[],
+      opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+    ) => Promise<T>
+    readonly signal?: AbortSignal
+  } = {}
 ): Promise<readonly AgentListEntry[] | null> {
   if (!scope.workspaceId) {
     return null
   }
   const isRemoteScope = scope.isRemote || !scope.hostConfirmedLocal
+  if (isRemoteScope && scope.environmentId && scope.worktreeSelector) {
+    const runJson = options.runOrcaJson ?? defaultRunOrcaJson
+    try {
+      const response = await runJson<RemoteAgentListResponse>(
+        withEnvironmentArgs(
+          ['agent', 'list', '--worktree', scope.worktreeSelector, '--json'],
+          scope.environmentId
+        ),
+        { timeoutMs: 2_500, signal: options.signal }
+      )
+      const list = response?.result?.agents
+      if (!Array.isArray(list)) {
+        return []
+      }
+      const entries: AgentListEntry[] = []
+      for (const item of list) {
+        if (!item || typeof item !== 'object') {
+          continue
+        }
+        const sid = nonEmptyTrimmed(typeof item.orcaSessionId === 'string' ? item.orcaSessionId : null)
+        const title = nonEmptyTrimmed(typeof item.title === 'string' ? item.title : null)
+        const agent = nonEmptyTrimmed(typeof item.agent === 'string' ? item.agent : null)
+        if (!sid && !title) {
+          continue
+        }
+        const rawTs =
+          typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
+            ? item.updatedAt
+            : typeof item.stateStartedAt === 'number' && Number.isFinite(item.stateStartedAt)
+              ? item.stateStartedAt
+              : 0
+        entries.push({
+          terminalId: null,
+          title,
+          agent,
+          state: normalizeRemoteRawState(item.state ?? item.mainAgentState),
+          stateStartedAt: rawTs,
+          sessionId: sid
+        })
+      }
+      return entries
+    } catch {
+      return null
+    }
+  }
+
   try {
     return await adapter.listAgents(scope.workspaceId)
   } catch (err) {

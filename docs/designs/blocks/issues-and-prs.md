@@ -33,7 +33,7 @@ status: active
 
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
-| 关联 Issue / PR 编号、来源与链接 | 仅呈现 · 直接调用 | Orca CLI `orca reference list --worktree <selector> --json` | 参数固定为 `--worktree`；选择器规范为 `identity:` 与 `folder:` 透传、其余补 `id:` 前缀；单次约 30–60 ms |
+| 关联 Issue / PR 编号、来源与链接 | 仅呈现 · 直接调用 | Orca CLI `orca reference list --worktree <selector> [--environment <envId>] --json` | 参数固定为 `--worktree`；选择器统一由底座规范化（远端配对自动将 `identity:wt2:runtime:<env>:<id>` 转为 `identity:wt2:local:<id>` 并附加 `--environment <envId>`）；单次约 30–60 ms |
 | 标题、开关/合并状态、CI、负责人、评论数 | 功能 + 呈现 · 补充开发 | 共享 `github-cache.ts` 后台异步批量调用 `gh api graphql` | Orca 关联记录只存编号与 URL，不含实时元信息；依赖 `gh auth login` 凭据（Worker 环境过滤 `GH_TOKEN`） |
 | 新评论已读记录 | 功能 + 呈现 · 补充开发 | Host API `storage.get` / `storage.set` | 插件私有有界键值存储，记录 `<repo>#<num>: commentCount` |
 
@@ -44,7 +44,7 @@ status: active
   - **合并批查**：把同一工作区内的多条 GitHub Issue 与 PR 合并为单次 GraphQL 查询，压缩网络往返次数。
   - **长 TTL 缓存 + 持久化预热 + 事件即时刷新**：缓存有效期 120 秒，启动时从插件私有 `storage` 预热已知分支 PR 实现零空白首屏；当 `Workspace Repos` 注册新同仓非默认分支（冷启动竞态、展开附加仓或切分支）或检测到分支推送活动时，即时触发单次合批后台刷新并保持单飞行去重，绝不阻塞卡片渲染。
   - **macOS `PATH` 兼容**：GUI 启动的桌面端进程 `PATH` 常缺 Homebrew 路径，`orca-cli.ts` 在 `gh` 报 `ENOENT` 时回退探测 `/opt/homebrew/bin` 与 `/usr/local/bin`。
-  - **缺字段容错**：关联记录的 `origins` 或 `sessionId` 缺失时自动归入工作区折叠组；远程工作区第一版不跨机透传 `--environment`，直接按本机可达记录或降级处理。
+  - **缺字段容错与跨机复用**：关联记录的 `origins` 或 `sessionId` 缺失时自动归入工作区折叠组；远程配对工作区直接复用 `--environment <envId>` 透传查询并与本机共享 `github-cache.ts` 补齐详情，远端离线或未配对时安静隐藏。
 - **优雅降级**：无网络、未登录 `gh` 或触发限流时，仍直接展示 Orca 原生返回的链接与编号，保证可点击；非 GitHub 平台链接（如 GitLab / Linear / Jira）直接展示原生链接，不引入额外平台 SDK。
 
 ## 独立故障隔离边界（原则 3）

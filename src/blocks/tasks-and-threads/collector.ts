@@ -71,6 +71,14 @@ export interface TasksAndThreadsCollectorOptions extends TasksAndThreadsSubColle
   readonly orchestrationDbReader?: OrchestrationDbReader
   readonly forkIndexCache?: ForkReverseIndexCache
   readonly pollIntervalMs?: number
+  readonly runOrcaJson?: <T>(
+    args: readonly string[],
+    opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ) => Promise<T>
+  readonly readRemoteActiveSessionId?: (
+    environmentId: string,
+    workspaceId: string
+  ) => Promise<string | null>
 }
 
 const SUB_SECTION_LABELS: Record<TasksAndThreadsSubSection, string> = {
@@ -877,7 +885,11 @@ export function createTasksAndThreadsCollector(
       // Remote/unindexed workspaces fall back to parameterless listAgents() and quietly hide.
       const agentsPromise: Promise<readonly AgentListEntry[] | null> = ctx.scope.workspaceId
         ? runSubCollector(
-            () => listWorkspaceAgentsWithFallback(options.sideChatsHost, ctx.scope),
+            () =>
+              listWorkspaceAgentsWithFallback(options.sideChatsHost, ctx.scope, {
+                runOrcaJson: options.runOrcaJson,
+                signal: ctx.signal
+              }),
             'Side chats'
           )
         : Promise.resolve(null)
@@ -1616,12 +1628,56 @@ export function createTasksAndThreadsCollector(
         resolvedByNativeId,
         resolvedCurrentWorkspaceId
       )
+
+      let effectiveCurrentSid = nonEmptyString(ctx.scope.sessionId)
+      let effectiveCurrentTitle = nonEmptyString(ctx.scope.sessionTitle)
+      let effectiveCurrentAgent = nonEmptyString(ctx.scope.agent)
+
+      const isPairedRemoteScope =
+        (ctx.scope.isRemote || !ctx.scope.hostConfirmedLocal) &&
+        Boolean(ctx.scope.environmentId) &&
+        Boolean(ctx.scope.workspaceId)
+      if (isPairedRemoteScope && !subErrors.sideChats && rawAgents !== null && options.readRemoteActiveSessionId) {
+        const remoteActiveSid = await options
+          .readRemoteActiveSessionId(ctx.scope.environmentId!, ctx.scope.workspaceId!)
+          .catch(() => null)
+        if (remoteActiveSid) {
+          const matched = rawAgents.find((e) => nonEmptyString(e.sessionId) === remoteActiveSid)
+          const matchedTitle =
+            nonEmptyString(matched?.title) ?? nonEmptyString(matched?.task?.title) ?? null
+          const matchedAgent = nonEmptyString(matched?.agent) ?? null
+          effectiveCurrentSid = remoteActiveSid
+          effectiveCurrentTitle = matchedTitle
+          effectiveCurrentAgent = matchedAgent
+          if (
+            ctx.scope.sessionId !== remoteActiveSid ||
+            ctx.scope.sessionTitle !== matchedTitle ||
+            ctx.scope.agent !== matchedAgent
+          ) {
+            ctx.bus.updateThreadIdentity(ctx.scope.workspaceId!, ctx.scope.generation, {
+              sessionId: remoteActiveSid,
+              sessionTitle: matchedTitle,
+              agent: matchedAgent
+            })
+          }
+        } else if (ctx.scope.sessionId !== null) {
+          effectiveCurrentSid = null
+          effectiveCurrentTitle = null
+          effectiveCurrentAgent = null
+          ctx.bus.updateThreadIdentity(ctx.scope.workspaceId!, ctx.scope.generation, {
+            sessionId: null,
+            sessionTitle: null,
+            agent: null
+          })
+        }
+      }
+
       threadTree = applyLiveStatesAndBudgetOnTree(
         threadTree,
         sessionStates,
         liveMetaByOrcaId,
         dbNodeMetaBySessionId,
-        nonEmptyString(ctx.scope.agent),
+        effectiveCurrentAgent,
         useSharedDb && options.sessionDbReader !== undefined
       )
 
@@ -1634,12 +1690,12 @@ export function createTasksAndThreadsCollector(
           lineageIds.add(id)
         }
       }
-      if (ctx.scope.sessionId) {
-        lineageIds.add(ctx.scope.sessionId)
+      if (effectiveCurrentSid) {
+        lineageIds.add(effectiveCurrentSid)
       }
 
       if (!subErrors.sideChats && rawAgents !== null) {
-        const currentSid = nonEmptyString(ctx.scope.sessionId)
+        const currentSid = effectiveCurrentSid
         const otherRoots: ThreadTreeNode[] = []
         const seenRootIds = new Set<string>(lineageIds)
 
@@ -1712,14 +1768,20 @@ export function createTasksAndThreadsCollector(
           })
         }
 
-        if (otherRoots.length > 0) {
+        if (
+          otherRoots.length > 0 ||
+          (isPairedRemoteScope &&
+            threadTree === null &&
+            currentSid !== null &&
+            liveMetaByOrcaId.has(currentSid))
+        ) {
           const baseRoots: ThreadTreeNode[] = threadTree
             ? [...(threadTree.roots && threadTree.roots.length > 0 ? threadTree.roots : [threadTree.current])]
             : currentSid
               ? [
                   {
                     sessionId: currentSid,
-                    title: nonEmptyString(ctx.scope.sessionTitle) ?? currentSid,
+                    title: effectiveCurrentTitle ?? currentSid,
                     state: sessionStates.get(currentSid) ?? 'unknown',
                     isCurrent: true,
                     isOpen: true,
@@ -1728,7 +1790,7 @@ export function createTasksAndThreadsCollector(
                       (liveMetaByOrcaId.get(currentSid)?.stateStartedAt || null),
                     kind: 'session',
                     terminalId: liveMetaByOrcaId.get(currentSid)?.terminalId ?? null,
-                    agent: nonEmptyString(ctx.scope.agent) ?? liveMetaByOrcaId.get(currentSid)?.agent ?? null,
+                    agent: effectiveCurrentAgent ?? liveMetaByOrcaId.get(currentSid)?.agent ?? null,
                     ...(dbNodeMetaBySessionId.get(currentSid)?.model
                       ? { model: dbNodeMetaBySessionId.get(currentSid)!.model }
                       : {}),

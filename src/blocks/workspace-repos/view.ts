@@ -258,10 +258,11 @@ function renderRepoEntry(
     return item
   }
 
+  const hasLocalGit = repo.hasLocalGit !== false
   const hasSyncValues = repo.ahead !== null && repo.behind !== null
   const hasAhead = hasSyncValues && repo.ahead! > 0
   const hasBehind = hasSyncValues && repo.behind! > 0
-  const hasSyncFallback = !hasSyncValues
+  const hasSyncFallback = hasLocalGit && !hasSyncValues
   const hasSyncSegment = hasAhead || hasBehind || hasSyncFallback
 
   const wtInfo = buildWorkingTreeTokens(repo.workingTree)
@@ -287,16 +288,24 @@ function renderRepoEntry(
   const topRow = doc.createElement('div')
   topRow.className = 'sc-wr-row sc-wr-row-top'
 
-  const nameBtn = doc.createElement('button')
-  nameBtn.className = 'sc-wr-name sc-wr-name-btn'
-  nameBtn.setAttribute('type', 'button')
-  nameBtn.setAttribute('data-action', 'open-source-control')
-  nameBtn.setAttribute('title', `${repo.name} — open Source Control`)
-  nameBtn.textContent = repo.name
-  nameBtn.addEventListener('click', () => {
-    void helpers.runHostCommand?.('sidebar.sourceControl.toggle')
-  })
-  topRow.appendChild(nameBtn)
+  if (hasLocalGit) {
+    const nameBtn = doc.createElement('button')
+    nameBtn.className = 'sc-wr-name sc-wr-name-btn'
+    nameBtn.setAttribute('type', 'button')
+    nameBtn.setAttribute('data-action', 'open-source-control')
+    nameBtn.setAttribute('title', `${repo.name} — open Source Control`)
+    nameBtn.textContent = repo.name
+    nameBtn.addEventListener('click', () => {
+      void helpers.runHostCommand?.('sidebar.sourceControl.toggle')
+    })
+    topRow.appendChild(nameBtn)
+  } else {
+    const nameEl = doc.createElement('span')
+    nameEl.className = 'sc-wr-name'
+    nameEl.setAttribute('title', repo.name)
+    nameEl.textContent = repo.name
+    topRow.appendChild(nameEl)
+  }
 
   const branchValue = repo.branchFull || repo.branchLabel
   const branchTooltip = branchValue

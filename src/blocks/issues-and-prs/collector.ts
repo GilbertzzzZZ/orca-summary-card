@@ -238,14 +238,26 @@ export function createIssuesAndPrsCollector(
         }
       }
 
-      if (scope.isRemote || !scope.hostConfirmedLocal) {
+      const isRemoteHost = scope.isRemote || !scope.hostConfirmedLocal
+      if (isRemoteHost && !scope.environmentId) {
         return {
           status: 'hidden',
           data: null
         }
       }
 
-      const nativeReferences = await readRefs(scope, { signal })
+      let nativeReferences: readonly NormalizedReference[]
+      try {
+        nativeReferences = await readRefs(scope, { signal })
+      } catch (err) {
+        if (isRemoteHost) {
+          return {
+            status: 'hidden',
+            data: null
+          }
+        }
+        throw err
+      }
       const branchPrReferences = options.getBranchPrReferences
         ? options.getBranchPrReferences(scope.workspaceId)
         : []

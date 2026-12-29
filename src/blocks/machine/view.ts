@@ -93,21 +93,41 @@ function buildTooltip(data: MachineBlockData): string {
   if (data.chip?.detail) {
     parts.push(data.chip.detail)
   }
-  if (data.loadAvg) {
-    parts.push(
-      `Load: ${data.loadAvg[0].toFixed(2)} / ${data.loadAvg[1].toFixed(2)} / ${data.loadAvg[2].toFixed(2)}`
-    )
+  if (data.loadAvg && data.loadAvg.length > 0) {
+    const formattedLoad = data.loadAvg.map((v) => v.toFixed(2)).join(' / ')
+    parts.push(`Load: ${formattedLoad}`)
   }
   parts.push(`Sampled: ${formatTimestampUtc(data.sampledAt)}`)
   return parts.join(' · ')
 }
 
+function buildHostSummaryText(data: MachineBlockData): string | null {
+  const parts: string[] = []
+  if (data.chip?.summary) {
+    parts.push(data.chip.summary)
+  }
+  if (data.isRemoteHost && data.loadAvg && typeof data.loadAvg[0] === 'number') {
+    parts.push(`load ${data.loadAvg[0].toFixed(2)}`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : null
+}
+
 function buildHostCopyText(data: MachineBlockData): string {
-  return data.chip?.summary ? `${data.hostLabel} · ${data.chip.summary}` : data.hostLabel
+  const summary = buildHostSummaryText(data)
+  return summary ? `${data.hostLabel} · ${summary}` : data.hostLabel
 }
 
 function buildHostTooltip(data: MachineBlockData): string {
-  return data.chip?.detail ?? data.hostLabel
+  const parts: string[] = []
+  if (data.chip?.detail) {
+    parts.push(data.chip.detail)
+  } else {
+    parts.push(data.hostLabel)
+  }
+  if (data.isRemoteHost && data.loadAvg && typeof data.loadAvg[0] === 'number') {
+    parts.push(`Load 1m: ${data.loadAvg[0].toFixed(2)}`)
+  }
+  return parts.join(' · ')
 }
 
 function findMachineRoot(container: HTMLElement): HTMLElement | null {
@@ -154,7 +174,8 @@ function populateHostIdentityButton(
   nameEl.textContent = data.hostLabel
   btn.appendChild(nameEl)
 
-  if (data.chip?.summary) {
+  const summary = buildHostSummaryText(data)
+  if (summary) {
     const sepEl = doc.createElement('span')
     sepEl.className = 'sc-host-sep'
     sepEl.setAttribute('aria-hidden', 'true')
@@ -163,9 +184,16 @@ function populateHostIdentityButton(
 
     const chipEl = doc.createElement('span')
     chipEl.className = 'sc-host-chip'
-    chipEl.textContent = data.chip.summary
+    chipEl.textContent = summary
     btn.appendChild(chipEl)
   }
+}
+
+function getVisibleMetricSpecs(data: MachineBlockData): readonly (typeof METRIC_SPECS)[number][] {
+  if (!data.isRemoteHost) {
+    return METRIC_SPECS
+  }
+  return METRIC_SPECS.filter((spec) => data[spec.kind].available)
 }
 
 function buildMetricBarOptions(
@@ -174,7 +202,8 @@ function buildMetricBarOptions(
   metric: MachineMetricBar,
   tooltip: string,
   expanded: boolean,
-  onClick: () => void
+  onClick: () => void,
+  clickable: boolean = true
 ): MeterBarOptions {
   if (!metric.available || metric.percent === null) {
     return {
@@ -183,9 +212,9 @@ function buildMetricBarOptions(
       valueText: metric.valueText || 'N/A',
       tone: 'normal',
       tooltip,
-      clickable: true,
-      expanded,
-      onClick,
+      clickable,
+      expanded: clickable ? expanded : false,
+      onClick: clickable ? onClick : undefined,
       dataKey: spec.kind,
       documentRef: doc
     }
@@ -208,9 +237,9 @@ function buildMetricBarOptions(
     structuredValue,
     tone: getMachineMetricTone(spec.kind, metric.percent),
     tooltip,
-    clickable: true,
-    expanded,
-    onClick,
+    clickable,
+    expanded: clickable ? expanded : false,
+    onClick: clickable ? onClick : undefined,
     dataKey: spec.kind,
     documentRef: doc
   }
@@ -652,92 +681,108 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       header.appendChild(identityBtn)
       refs.identityBtn = identityBtn
 
-      const controls = doc.createElement('div')
-      controls.className = 'sc-host-controls'
+      const supportsHistory = data.supportsHistory !== false
+      if (supportsHistory) {
+        const controls = doc.createElement('div')
+        controls.className = 'sc-host-controls'
 
-      const rangeSelect = doc.createElement('select')
-      rangeSelect.className = 'sc-ctrl-select sc-host-range-select'
-      rangeSelect.setAttribute('data-action', 'select-trend-range')
-      rangeSelect.setAttribute('aria-label', 'Trend time range')
-      for (const rangeId of HOST_TREND_RANGES) {
-        const optionEl = doc.createElement('option')
-        optionEl.setAttribute('value', rangeId)
-        ;(optionEl as unknown as { value?: string }).value = rangeId
-        optionEl.textContent = HOST_TREND_RANGE_SPECS[rangeId].label
-        if (rangeId === selectedRange) {
-          optionEl.setAttribute('selected', '')
+        const rangeSelect = doc.createElement('select')
+        rangeSelect.className = 'sc-ctrl-select sc-host-range-select'
+        rangeSelect.setAttribute('data-action', 'select-trend-range')
+        rangeSelect.setAttribute('aria-label', 'Trend time range')
+        for (const rangeId of HOST_TREND_RANGES) {
+          const optionEl = doc.createElement('option')
+          optionEl.setAttribute('value', rangeId)
+          ;(optionEl as unknown as { value?: string }).value = rangeId
+          optionEl.textContent = HOST_TREND_RANGE_SPECS[rangeId].label
+          if (rangeId === selectedRange) {
+            optionEl.setAttribute('selected', '')
+          }
+          rangeSelect.appendChild(optionEl)
         }
-        rangeSelect.appendChild(optionEl)
+        rangeSelect.addEventListener('change', (ev?: Event) => {
+          const targetVal =
+            (ev?.target as { value?: unknown } | null)?.value ??
+            (rangeSelect as unknown as { value?: unknown }).value
+          if (!isHostTrendRange(targetVal)) {
+            return
+          }
+          userChangedRange = true
+          storageLoaded = true
+          if (targetVal === selectedRange) {
+            return
+          }
+          selectedRange = targetVal
+          const live = activeRefs
+          if (!live) {
+            return
+          }
+          syncRangeSelect(live)
+          void live.helpers.setStorage(HOST_TREND_RANGE_STORAGE_KEY, selectedRange).catch(() => {})
+          resetHistoryState()
+          if (expandedMetrics.size > 0 && live.data?.state === 'local' && live.data.supportsHistory !== false) {
+            refreshAllExpandedCharts(live)
+            void fetchHistory(live, { waitForStorage: false, force: true })
+          }
+        })
+        controls.appendChild(rangeSelect)
+        refs.rangeSelect = rangeSelect
+        syncRangeSelect(refs)
+
+        const trendsAllBtn = doc.createElement('button')
+        trendsAllBtn.className = 'sc-icon-btn sc-host-trends-all-btn'
+        trendsAllBtn.setAttribute('type', 'button')
+        trendsAllBtn.setAttribute('data-action', 'toggle-all-trends')
+        trendsAllBtn.setAttribute(
+          'aria-expanded',
+          expandedMetrics.size === METRIC_SPECS.length ? 'true' : 'false'
+        )
+        trendsAllBtn.setAttribute('aria-label', 'Toggle all trend charts')
+        trendsAllBtn.setAttribute('title', 'Toggle all trend charts')
+        trendsAllBtn.appendChild(createUiIcon(doc, 'bar-chart', 14) as unknown as HTMLElement)
+        trendsAllBtn.addEventListener('click', toggleAllTrends)
+        controls.appendChild(trendsAllBtn)
+        refs.trendsAllBtn = trendsAllBtn
+
+        header.appendChild(controls)
       }
-      rangeSelect.addEventListener('change', (ev?: Event) => {
-        const targetVal =
-          (ev?.target as { value?: unknown } | null)?.value ??
-          (rangeSelect as unknown as { value?: unknown }).value
-        if (!isHostTrendRange(targetVal)) {
-          return
-        }
-        userChangedRange = true
-        storageLoaded = true
-        if (targetVal === selectedRange) {
-          return
-        }
-        selectedRange = targetVal
-        const live = activeRefs
-        if (!live) {
-          return
-        }
-        syncRangeSelect(live)
-        void live.helpers.setStorage(HOST_TREND_RANGE_STORAGE_KEY, selectedRange).catch(() => {})
-        resetHistoryState()
-        if (expandedMetrics.size > 0 && live.data?.state === 'local') {
-          refreshAllExpandedCharts(live)
-          void fetchHistory(live, { waitForStorage: false, force: true })
-        }
-      })
-      controls.appendChild(rangeSelect)
-      refs.rangeSelect = rangeSelect
-      syncRangeSelect(refs)
-
-      const trendsAllBtn = doc.createElement('button')
-      trendsAllBtn.className = 'sc-icon-btn sc-host-trends-all-btn'
-      trendsAllBtn.setAttribute('type', 'button')
-      trendsAllBtn.setAttribute('data-action', 'toggle-all-trends')
-      trendsAllBtn.setAttribute(
-        'aria-expanded',
-        expandedMetrics.size === METRIC_SPECS.length ? 'true' : 'false'
-      )
-      trendsAllBtn.setAttribute('aria-label', 'Toggle all trend charts')
-      trendsAllBtn.setAttribute('title', 'Toggle all trend charts')
-      trendsAllBtn.appendChild(createUiIcon(doc, 'bar-chart', 14) as unknown as HTMLElement)
-      trendsAllBtn.addEventListener('click', toggleAllTrends)
-      controls.appendChild(trendsAllBtn)
-      refs.trendsAllBtn = trendsAllBtn
-
-      header.appendChild(controls)
       root.appendChild(header)
 
       const tooltip = buildTooltip(data)
-      for (const spec of METRIC_SPECS) {
+      const visibleSpecs = getVisibleMetricSpecs(data)
+      for (const spec of visibleSpecs) {
         const group = doc.createElement('div')
         group.className = 'sc-host-metric-group'
         group.setAttribute('data-metric', spec.kind)
 
-        const isExpanded = expandedMetrics.has(spec.kind)
+        const isExpanded = supportsHistory && expandedMetrics.has(spec.kind)
         const bar = renderMeterBar(
-          buildMetricBarOptions(doc, spec, data[spec.kind], tooltip, isExpanded, () => {
-            toggleMetric(spec.kind)
-          })
+          buildMetricBarOptions(
+            doc,
+            spec,
+            data[spec.kind],
+            tooltip,
+            isExpanded,
+            () => {
+              toggleMetric(spec.kind)
+            },
+            supportsHistory
+          )
         )
         group.appendChild(bar)
 
         const node: MetricDomNode = { group, bar, chart: null }
         refs.metricNodes.set(spec.kind, node)
-        syncMetricChart(refs, spec.kind, data)
+        if (supportsHistory) {
+          syncMetricChart(refs, spec.kind, data)
+        }
         root.appendChild(group)
       }
 
       container.appendChild(root)
-      maybeRefreshExpandedHistory(refs, data)
+      if (supportsHistory) {
+        maybeRefreshExpandedHistory(refs, data)
+      }
     },
 
     patch(
@@ -765,10 +810,16 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       if (data.state !== 'local' || activeRefs.data.state !== 'local') {
         return false
       }
-      if (!activeRefs.identityBtn || !activeRefs.trendsAllBtn) {
+      const supportsHistory = data.supportsHistory !== false
+      const prevSupportsHistory = activeRefs.data.supportsHistory !== false
+      if (supportsHistory !== prevSupportsHistory || Boolean(data.isRemoteHost) !== Boolean(activeRefs.data.isRemoteHost)) {
         return false
       }
-      if (activeRefs.metricNodes.size !== METRIC_SPECS.length) {
+      if (!activeRefs.identityBtn || (supportsHistory && !activeRefs.trendsAllBtn)) {
+        return false
+      }
+      const visibleSpecs = getVisibleMetricSpecs(data)
+      if (activeRefs.metricNodes.size !== visibleSpecs.length) {
         return false
       }
 
@@ -776,11 +827,13 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       activeRefs.helpers = helpers
       handleVolumeTransition(data)
       populateHostIdentityButton(activeRefs.doc, activeRefs.identityBtn, data)
-      syncRangeSelect(activeRefs)
-      syncTrendsAllButton(activeRefs)
+      if (supportsHistory) {
+        syncRangeSelect(activeRefs)
+        syncTrendsAllButton(activeRefs)
+      }
 
       const tooltip = buildTooltip(data)
-      for (const spec of METRIC_SPECS) {
+      for (const spec of visibleSpecs) {
         const node = activeRefs.metricNodes.get(spec.kind)
         if (!node) {
           return false
@@ -792,18 +845,23 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
             spec,
             data[spec.kind],
             tooltip,
-            expandedMetrics.has(spec.kind),
+            supportsHistory && expandedMetrics.has(spec.kind),
             () => {
               toggleMetric(spec.kind)
-            }
+            },
+            supportsHistory
           )
         )
         if (!ok) {
           return false
         }
-        syncMetricChart(activeRefs, spec.kind, data)
+        if (supportsHistory) {
+          syncMetricChart(activeRefs, spec.kind, data)
+        }
       }
-      maybeRefreshExpandedHistory(activeRefs, data)
+      if (supportsHistory) {
+        maybeRefreshExpandedHistory(activeRefs, data)
+      }
       return true
     },
 
@@ -813,7 +871,7 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
       }
       const data = snapshot.data
       activeRefs.helpers = helpers
-      if (!data || data.state !== 'local') {
+      if (!data || data.state !== 'local' || data.supportsHistory === false) {
         resetHistoryState()
         activeRefs.data = data
         return

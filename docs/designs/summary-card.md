@@ -118,7 +118,7 @@ Status Bar:  [Quota 46%]  [Waiting 2]                 <- 区块 7：底栏最紧
    - **原生平铺风格、字号、三级分隔线与对称垂直居中**：浅色底色使用 `--orca-secondary`、深色底色使用 `color-mix(--orca-secondary 95.5%, --orca-foreground)` 与原生右侧栏融为一体，通栏平铺取消外层卡片盒子；采用 4 档字号阶梯（`14px` 区块标题 / `13px` 主内容 / `12px` 次信息与控件 / `11px` 徽章与刻度）并遵循 `--orca-font-sans` 与 `--orca-font-mono`；建立三级分隔线体系（主区块全宽分隔线、子区全宽淡化分隔线、仓库条目弱分隔线）与对称垂直留白（全区块统一 `10px` 上下内边距、子区严格垂直居中、`AI Provider` 与 `Host` 行间距一致）；全卡同类交互控件统一视觉样式。
    - **图标规范**：常规 UI 图标采用现成轻量线性 SVG，Provider Logo 采用 Orca 原生 `16×16` 品牌图标，禁用 emoji。
    - **零抖动刷新**：切换 thread 采用 Stale-While-Revalidate 不清空塌缩，数据无变化跳过重绘，高频区块原地增量更新 DOM。
-   - **远程工作区策略**：修复 `agents.list` 触发 `selector_not_found` 的红错、通过 `orca environment list --json` 识别真实远端主机名、去除重复提示与无效 `Retry` 按钮，远端不可用区块保持安静降级。
+   - **统一能力驱动的跨机展示策略**：底座统一解析远端配对环境 ID（`environmentId`）与规范化工作区选择器（`worktreeSelector`）——由于 Orca 的 `workspace.list()` 仅返回本机工作区，未命中本地索引的远端工作区按本机只读 `profile-state.db`（活跃工作区宿主与 `hostRepoCatalogSnapshots`）及 `remote-server-tab-selection.json` 解析归属环境与当前激活远端线程，多环境歧义时 fail-closed 不猜测；各区块不拆两套 UI，而是按能力「能拿到哪些、显示哪些」——远程配对工作区通过 Orca 原生 `--environment` 通道复用同一套视图展示 `Workspace Repos`（主仓、附加仓、分支名与当前对话标题）、`Issues & PRs`（含评论数与 CI）、`Tasks & Threads`（远端活跃线程、当前高亮与服务商图标）及 `Host`（主机名、核数、1 分钟负载与真实内存进度条）；缺少本地权限或跨机接口的能力（`Context`、`AI Provider` 及本地 Git 变更/历史趋势）自动安静省略或隐藏，不渲染假数据、不报 `selector_not_found` 红错。
    - **跨区块细节约定**：详见 [UI 呈现与整体交互设计](ui-and-interaction.md)。
 
 ## 待确认

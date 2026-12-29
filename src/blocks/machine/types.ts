@@ -158,6 +158,10 @@ export interface HostHistoryQueryResult {
 export interface MachineBlockData {
   readonly state: 'local' | 'remote-unavailable'
   readonly hostLabel: string
+  /** True when metrics come from a paired remote Orca server (`diagnostics memory --environment`). */
+  readonly isRemoteHost?: boolean
+  /** False when local 3-tier trend history is not available for this host (hides trend controls). */
+  readonly supportsHistory?: boolean
   readonly cpu: MachineMetricBar
   readonly gpu: MachineMetricBar
   readonly memory: MachineMetricBar
@@ -165,7 +169,7 @@ export interface MachineBlockData {
   readonly chip: HostChipInfo | null
   readonly history: null
   readonly diskVolumeKey?: string | null
-  readonly loadAvg: readonly [number, number, number] | null
+  readonly loadAvg: readonly [number, number, number] | readonly [number] | null
   readonly sampledAt: number
   readonly degradedNote?: string
 }

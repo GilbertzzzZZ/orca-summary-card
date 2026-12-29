@@ -16,6 +16,9 @@ export interface DiscoveredRepo {
   readonly name: string
   readonly path: string
   readonly isPrimary: boolean
+  /** Optional branch metadata returned directly by Orca CLI (used when local Git inspection is unavailable). */
+  readonly branch?: string | null
+  readonly head?: string | null
 }
 
 export interface GitWorkingTreeStatus {
@@ -50,6 +53,8 @@ export interface RepoEntryStatus {
   readonly diffBaselineLabel: string | null
   readonly workingTree?: GitWorkingTreeStatus | null
   readonly branchPr?: BranchPrInfo | null
+  /** False when repo metadata came from Orca CLI on a remote host without local Git access. */
+  readonly hasLocalGit?: boolean
   readonly errorMessage?: string
 }
 
