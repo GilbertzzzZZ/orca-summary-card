@@ -16,26 +16,29 @@ status: active
 
 ### 上组：当前任务与同工作区对话（`TASKS & SIDE CHATS`）
 
-- **`Current Task`**：
+- **`Current Task`（2026-12-29 调整）**：
   - 只显示当前有效对话段（当前 `epoch` 且晚于 `/clear` 边界 `context_boundary`）正在进行的那一组任务步骤，不显示历史或已删除计划；无任务时自动隐藏。
-  - 默认收起为两行：头行 `Current Task` + 完成数 `已完成/总数` + 展开箭头 `>`，副行显示当前正在执行的步骤（全部完成时显示 `All done`）。
-  - 点击头行原地展开或收起全部步骤清单（标明完成、进行中、待办与跳过状态）。
-- **`Side chats`**：
-  - 批次 2 先诚实展示「同工作区其他可识别对话」（按可靠会话身份排除当前会话，最多显示前 5 条，其余折叠）；批次 5 获得父子关系数据后再补齐严格平级过滤。
-  - 每行显示状态圆点、截断标题与状态词（`Working` / `Waiting` / `Done`），无其他对话时自动隐藏。
+  - **默认展开**：头行显示 `Current Task` + 完成数 `已完成/总数` + 展开/收起箭头，下方默认直接展开完整步骤清单；点击头行可收起或重新展开。
+  - **步骤状态图标**：各步骤状态标记统一使用内置 SVG 图标（完成勾选、进行中指示、待办空心圈、跳过短横、失败感叹图标），不再使用 `[x]`、`[ ]`、`[>]` 等纯文本方括号。
+- **`Side chats`（2026-12-29 调整）**：
+  - 展示同工作区其他可识别对话（排除当前对话与纳入 `Thread Tree` 的派发及子代理成员，默认最多显示前 5 条，其余折叠）。
+  - **Fork 对话归属与标签（已确定）**：同工作区 `agent_session_records.forkedFrom` 产生的分叉对话不再归入 `Thread Tree` 父子层级，而是保留在平级 `Side chats` 中展示，并附加清晰的 `Fork` 标签（悬停提示来源对话标题）。
+  - 每行显示状态圆点、截断标题、可选 `Fork` 标签与状态词（`Working` / `Waiting` / `Done`），无其他对话时自动隐藏。
 
 ### 下组：线程家族树（`THREAD TREE`）
 
 - 与上组之间使用水平分隔符隔开，将 `Parent`（祖先链）与多级 `Subthreads` 合为一棵连续树。
 - **严格限定当前工作区内（不混入工作区层级）**：
-  - 仅展示当前工作区内线程之间的纵向关系（`orchestration.db` 中同 `worktree_id` 的 `worker-start` 派发父子线程、`agent-session-domain.db` 中同工作区的 `forkedFrom` 分叉线程、以及当前会话内的子代理）。
-  - 跨工作区的父子派发或工作区树层级一律不混入 `Thread Tree`，遇到跨工作区边界即停止向上或向下延伸。
-- **已确认规则（方案 A + 活跃优先折叠）**：
+  - 仅展示当前工作区内线程之间的纵向派发与子代理关系（`orchestration.db` 的 `worker-start` 父子派发 + 当前会话内子代理），不再将 `forkedFrom` 混作父子边；跨工作区的父子派发或工作区树层级一律不混入 `Thread Tree`，遇到跨工作区边界即停止向上或向下延伸。
+- **已确认规则（方案 A + 活跃优先折叠 + 树线增强 + 点击聚焦与恢复按钮）**：
   - 当前 thread 以实心圆点 `●` 与 `(Now)` 高亮定位。
-  - 向下从当前 thread 出发递归展示同工作区派发子线程（多轮 follow-up 按 `assignee_orca_session_id` 去重）、分叉子线程与会话内子代理，附状态圆点与状态词。
+  - 向下从当前 thread 出发递归展示同工作区派发子线程（多轮 follow-up 按 `assignee_orca_session_id` 去重）与会话内子代理，附状态圆点与状态词。
+  - **连接线视觉增强（2026-12-29 确认）**：显著增强树形竖线对比度，并为每个子节点与折叠按钮补齐清晰的 **横向连接线**（`├─` / `└─` 形态的 CSS 伪元素或 SVG 连线），避免只剩极淡竖线导致层级难以辨认。
+  - **点击跳转与行尾功能按钮（2026-12-29 确认）**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转，行尾悬停露出轻量 SVG 图标按钮 `Resume`（调用 `agent.resume` 在当前工作区恢复打开）与 `Resume in new worktree`（调用 `workspace.create` + `agent.resume` 在新 worktree 中恢复），插件清单相应新增 `agent:launch` 与 `workspace:write` 权限。
   - **子项折叠规则**：进行中或等待中（含后代仍活跃）的子线程/子代理默认展开置顶；已完成（`done` 且无活跃后代）的历史子线程默认折叠在底部紧凑按钮中（如 `Show N completed` / `Hide completed`），防止派发过大量历史子线程的主线程撑爆侧栏。
   - 向上祖先展示：当前处于第 1 层时直接作为树根；处于第 2–3 层时完整展示 `Root → Parent → Current`；处于第 4 层及以上时保留根祖先与直接父级，中间层折叠为 `... (N ancestors, click to expand)`，点击可展开完整祖先链。
 - 既无同工作区父级也无子线程/子代理时，下组整组自动隐藏。
+- **远程工作区报错修复（已确定）**：`agents.list({ workspaceId })` 在未命中本机索引的远程配对工作区上会返回 `selector_not_found`；遇到该错误或已确认处于远程工作区时直接回退无参 `agents.list()` 或安静隐藏，绝不渲染红色错误框 `Side chats unavailable` 与无效 `Retry` 按钮。
 
 ## 数据来源评估（原则 1）
 
@@ -96,4 +99,4 @@ status: active
 
 ## 待确认项
 
-- 无（点击 `Side chats` 或 `Thread Tree` 节点第一版已确认保持纯只读，不申请额外 `workspace:write` 权限）。
+- 无（`Current Task` 行尾打开原生 `view.tasks` 图标及 `Side chats` 统一点击聚焦与 `Resume` 交互已确认，见 [UI 呈现与整体交互设计](../ui-and-interaction.md)）。
