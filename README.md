@@ -80,20 +80,20 @@ orca plugin update --all
 orca plugin uninstall gilbertzzzzz.summary-card
 ```
 
-Upgrades from the same repository that request no new capabilities keep their existing approval automatically.
+Upgrades from the same repository that add no new capabilities, execution level, commands, shortcuts, or panels keep their existing approval automatically.
 
 ---
 
 ## Permissions, Data Flow & Privacy
 
-Summary Card runs as a local Orca `trusted-worker` plugin with strict read-only data boundaries and **zero third-party telemetry**.
+Summary Card runs as a local Orca `trusted-worker` plugin: background polling is strictly read-only, while explicit user clicks can invoke Orca workspace and agent actions (such as focusing terminals, resuming sessions, or creating a resume worktree). The plugin sends **zero third-party telemetry**.
 
 ### Declared Orca Capabilities
 
 | Capability | Why it is requested |
 | --- | --- |
 | `workspace:read` | Read active workspace metadata, repository list, and agent status changes. |
-| `workspace:write` | Focus open terminals, jump to Source Control, and toggle the Summary Card sidebar. |
+| `workspace:write` | Focus open terminals and run allowlisted Orca UI commands (such as opening Source Control or Tasks). |
 | `workspace:create` | Support the `Resume in New Worktree` action from the Thread Tree. |
 | `agent:read` | Subscribe to live agent status updates for Thread Tree and Status Bar badges. |
 | `agent:launch` | Support `Resume in New Terminal` and `Resume in New Worktree` actions. |
@@ -102,9 +102,9 @@ Summary Card runs as a local Orca `trusted-worker` plugin with strict read-only 
 ### Local Reads, Network Calls & Caches
 
 - **Local SQLite & Git**: Opens Orca's local databases (`profile-state.db`, `agent-session-domain.db`, `orchestration.db`) strictly with `readOnly: true`, bounded row/byte limits, and no WAL sidecar writes; local Git commands run with `GIT_OPTIONAL_LOCKS=0` and never perform network fetches.
-- **GitHub queries**: When local `gh` CLI is installed and authenticated, `Issues & PRs` and branch PR badges query GitHub via batched `gh api graphql` calls (with offline fallback when `gh` is unavailable or unauthenticated).
-- **Private plugin storage**: Caches branch PR metadata, Issue/PR unread read counts, additional-repo collapse preferences, and 3-tier host resource history (`10m`–`28d`) locally via Orca's plugin storage API.
-- **UI privacy**: Provider account labels are blurred by default and only revealed on explicit click while hovered; no external analytics, crash reporting, or remote servers outside Orca and GitHub are ever contacted.
+- **GitHub & provider quota queries**: When local `gh` CLI is installed and authenticated, `Issues & PRs` and branch PR badges query GitHub via batched `gh api graphql` calls (falling back cleanly offline). Refreshing `AI Provider` invokes Orca's `orca account list` CLI, which may prompt Orca to refresh usage from your signed-in provider accounts.
+- **Private plugin storage**: Stores branch PR caches, GitHub Issue unread comment baselines, additional-repo collapse preferences, UI display preferences (quota mode and host trend range), and 3-tier host resource history (`10m`–`28d`) locally via Orca's plugin storage API.
+- **UI privacy**: Provider account labels are blurred by default and only revealed on explicit click while hovered; no external analytics, crash reporting, or unrelated remote services are ever contacted.
 
 ---
 
@@ -113,7 +113,7 @@ Summary Card runs as a local Orca `trusted-worker` plugin with strict read-only 
 Summary Card uses Orca's native **zero-build TypeScript** plugin architecture (`orca-plugin.json` points directly to `src/worker/index.ts` and `src/panel/index.ts`, requiring no build artifacts in Git):
 
 - `src/core/`: Context bus, per-block fault isolator (timeouts, backoff, payload caps), dual-frequency scheduler with `whenHidden: "close"` suspension, read-only SQLite/CLI helpers, paired remote workspace resolver, and shared GitHub cache.
-- `src/blocks/`: 7 isolated blocks (6 sidebar panel views + 1 native status bar controller), each with its own collector, contract types, view, and error boundary.
+- `src/blocks/`: 7 isolated blocks (6 sidebar panel views + 1 native status bar controller), each with its own collector, contract types, and fault isolation (plus a dedicated panel view and DOM error boundary for the 6 sidebar blocks).
 - `src/panel/` & `src/worker/`: Lightweight native-DOM panel shell styled strictly from Orca `--orca-*` theme variables plus a single worker entry point.
 
 ### Local Setup & Verification
@@ -132,6 +132,7 @@ npm test
 
 ```sh
 orca plugin dev load .
+# first load for a trusted-worker folder requires approval (follow the printed --approve command)
 # after code edits:
 orca plugin dev reload .
 ```
