@@ -63,14 +63,11 @@ status: active
 |   obsidian-material-icon            HEAD@19d54c3 |  <- 补充开发：游离 HEAD 缩写标识
 |     ↑0 ↓1                                 +0 -0  |
 +--------------------------------------------------+
-| ISSUES & PRS                                     |  区块 3：关联事项（Issue 在上，PR 在下）
-| [Issue:Open] refine summary card layout          |  <- 补充开发：Issue 状态、标题、平台、负责人与评论
-|              #11  [GH] [AV]  [Msg 8]             |
-|   v Show 1 more                                  |
-|                                                  |
-| [PR:Open] docs: draft v1 summary card plan       |  <- 补充开发：PR 状态、标题、编号与检查状态（可点击）
-|           #12  [CI:OK]                           |
-|   v Show 2 more                                  |
+| ISSUES & PRS                                   ↻   |  区块 3：关联事项（Issue 在上，PR 在下）
+| [⊙ Open]   refine summary card layout   #11   8+2* |  <- 单行三段：状态图标色标 + 截断标题与固定 #N + 评论/未读
+|   Show 2 closed                                    |  <- 未关闭常驻展开，已关闭默认底部折叠
+| [⎇ Open]   docs: draft v1 summary plan  #12   FAIL |  <- 按创建时间倒序，未合并常驻展开，已合并/关闭默认折叠
+|   Show 3 closed                                    |
 +--------------------------------------------------+
 | TASKS & SIDE CHATS                               |  区块 4 上组：当前任务与同工作区对话
 | Current Task                               2/4 > |  <- 补充开发：当前任务进度与当前步骤
@@ -115,9 +112,9 @@ Status Bar:  [Quota 78%]  [Waiting 2]                 <- 区块 7：底栏最紧
    - 不使用 `0.1.0` 过渡版本，发布采用日期标签（`YYYY-MM-DD` / `-v2`）加清单 SemVer 映射（`YYYY.<M><DD>.<当日序号>`，其中 `M` 不补零、`DD` 固定两位补零），并同步为同一提交附加 `vYYYY.<M><DD>.<当日序号>` 兼容标签供 Orca Git 安装器自动更新。
    - **区块 1**：远程工作区无法可靠跟随单 thread 时按整工作区视图降级。
    - **区块 2**：游离 HEAD 缩写采用 `HEAD@<短SHA>`；第二行仅非默认分支且展开仓库复用批次 4 缓存显示分支 PR。
-   - **区块 3**：关联事项按当前 thread 优先、同工作区其余折叠展示，包含仅提及 PR（未合并置顶），Issue 同时展示总评论数与未读新评论提醒。
-   - **区块 4**：家族树先覆盖 `forkedFrom` 与会话内子代理；点击 `Side chats` 或 `Thread Tree` 节点保持纯只读，不申请额外写权限。
-   - **区块 5**：额度横条默认处于「剩余」模式，默认透传 Orca 原生 14 家 Provider。
+   - **区块 3**：关联事项按 `createdAt` 倒序排列，所有未关闭项（`OPEN` / `DRAFT` 及离线未知态）默认展开、已关闭/已合并项默认底部折叠；每条采用单行三段式（带图标与语义色状态标签 + 截断标题与固定尾部 `#N` + 评论/未读或 CI 汇总）。
+   - **区块 4**：家族树严格限定当前工作区内，融合同工作区 `orchestration.db` 派发父子线程、`forkedFrom` 分叉线程与会话内子代理，活跃子线程默认展开、已完成子线程默认折叠；点击 `Side chats` 或 `Thread Tree` 节点保持纯只读，不申请额外写权限。
+   - **区块 5**：额度横条采用单行三列紧凑对齐（缩写长分组名、完整名保留在 tooltip 与 `aria-label`），默认处于「剩余」模式并透传 Orca 原生 14 家 Provider。
    - **区块 6**：第一版仅本机采集、远程工作区降级。
    - **区块 7**：底部状态栏采用「最紧张额度 + 等待回复数」。
    - **暂缓项**：工作区快捷操作入口与卡片内切账号/上下文用量维持暂缓。
