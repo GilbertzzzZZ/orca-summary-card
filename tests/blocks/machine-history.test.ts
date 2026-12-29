@@ -473,9 +473,9 @@ describe('HostHistoryStore & IPC contracts', () => {
     assert.equal(finishedWrites, 2)
   })
 
-  it('reports real recordedSec instead of aligned 6h slot start on fresh single sample in 28d range', () => {
+  it('reports real recordedSec instead of aligned 6h slot start on fresh single sample in 28d range, after expired hydrate, and after restart', async () => {
+    // 1. Fresh store single sample at UTC 05:59:58
     const store = new HostHistoryStore()
-    // UTC 05:59:58 is at the very end of the 00:00..06:00 6-hour bucket.
     const t0 = Date.UTC(2026, 11, 29, 5, 59, 58)
     store.record({
       sampledAt: t0,
@@ -485,7 +485,58 @@ describe('HostHistoryStore & IPC contracts', () => {
       disk: 70,
       diskVolumeKey: 'dev:1'
     })
-    const q = store.query('28d', t0 + 8_000)
-    assert.ok(q.recordedSec <= 15, `Expected ~8s recordedSec, got ${q.recordedSec}`)
+    const q1 = store.query('28d', t0 + 8_000)
+    assert.ok(q1.recordedSec <= 15, `Expected ~8s recordedSec, got ${q1.recordedSec}`)
+
+    // 2. First sample flushed & re-hydrated after restart still preserves real ~8s recordedSec (not 15m)
+    const map = new Map<string, unknown>()
+    const memStorage: HostHistoryStorageAdapter = {
+      async get(key) {
+        return map.get(key) ?? null
+      },
+      async set(key, value) {
+        map.set(key, value)
+      }
+    }
+    await store.maybeFlush(memStorage, true, t0 + 8_000)
+    const restarted = new HostHistoryStore()
+    await restarted.hydrate(memStorage, t0 + 8_000)
+    const q2 = restarted.query('28d', t0 + 8_000)
+    assert.ok(q2.recordedSec <= 15, `Expected ~8s after restart, got ${q2.recordedSec}`)
+
+    // 3. Hydrating 29-day-expired history (pruned to 0 surviving buckets) + 1 fresh sample -> ~8s (not 15m)
+    const expiredStore = new HostHistoryStore()
+    const expiredTs = t0 - 29 * 86_400_000
+    expiredStore.record({
+      sampledAt: expiredTs,
+      cpu: 40,
+      gpu: 20,
+      memory: 50,
+      disk: 50,
+      diskVolumeKey: 'dev:1'
+    })
+    const expiredMap = new Map<string, unknown>()
+    const expiredStorage: HostHistoryStorageAdapter = {
+      async get(key) {
+        return expiredMap.get(key) ?? null
+      },
+      async set(key, value) {
+        expiredMap.set(key, value)
+      }
+    }
+    await expiredStore.maybeFlush(expiredStorage, true, expiredTs + 10_000)
+
+    const freshAfterExpired = new HostHistoryStore()
+    await freshAfterExpired.hydrate(expiredStorage, t0)
+    freshAfterExpired.record({
+      sampledAt: t0,
+      cpu: 18,
+      gpu: 9,
+      memory: 60,
+      disk: 70,
+      diskVolumeKey: 'dev:1'
+    })
+    const q3 = freshAfterExpired.query('28d', t0 + 8_000)
+    assert.ok(q3.recordedSec <= 15, `Expected ~8s after expired hydrate, got ${q3.recordedSec}`)
   })
 })

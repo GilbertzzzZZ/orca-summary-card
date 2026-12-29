@@ -59,6 +59,7 @@ export interface HostHistoryShardPayload {
   readonly diskVolumeKey: string | null
   readonly memTotalBytes: number | null
   readonly diskTotalBytes: number | null
+  readonly earliestSampleMs?: number | null
   readonly ts: number[]
   readonly cpuSum10: number[]
   readonly cpuMax: number[]
@@ -184,7 +185,8 @@ function serializeBuckets(
   stepSec: number,
   diskVolumeKey: string | null,
   memTotalBytes: number | null,
-  diskTotalBytes: number | null
+  diskTotalBytes: number | null,
+  earliestSampleMs: number | null
 ): HostHistoryShardPayload {
   const sorted = Array.from(buckets.values()).sort((a, b) => a.ts - b.ts)
   const ts: number[] = []
@@ -217,12 +219,31 @@ function serializeBuckets(
     diskCnt.push(bucket.disk.cnt)
   }
 
+  let validEarliestBucketMs: number | null = null
+  for (const bucket of sorted) {
+    if (
+      validEarliestBucketMs === null &&
+      (bucket.cpu.cnt > 0 || bucket.gpu.cnt > 0 || bucket.mem.cnt > 0 || bucket.disk.cnt > 0)
+    ) {
+      validEarliestBucketMs = bucket.ts * 1000
+    }
+  }
+  const shardEarliestSampleMs =
+    validEarliestBucketMs !== null &&
+    earliestSampleMs !== null &&
+    Number.isFinite(earliestSampleMs) &&
+    earliestSampleMs >= validEarliestBucketMs &&
+    earliestSampleMs < validEarliestBucketMs + stepSec * 1000
+      ? Math.round(earliestSampleMs)
+      : validEarliestBucketMs
+
   return {
     v: 1,
     stepSec,
     diskVolumeKey,
     memTotalBytes,
     diskTotalBytes,
+    ...(shardEarliestSampleMs !== null ? { earliestSampleMs: shardEarliestSampleMs } : {}),
     ts,
     cpuSum10,
     cpuMax,
@@ -266,6 +287,7 @@ function parseShardPayload(
   diskVolumeKey: string | null
   memTotalBytes: number | null
   diskTotalBytes: number | null
+  earliestSampleMs: number | null
   buckets: Map<number, BucketEntry>
   latestTs: number
 } | null {
@@ -351,10 +373,18 @@ function parseShardPayload(
       ? rec.diskVolumeKey
       : null
 
+  const earliestSampleMs =
+    typeof rec.earliestSampleMs === 'number' &&
+    Number.isFinite(rec.earliestSampleMs) &&
+    rec.earliestSampleMs > 0
+      ? Math.round(rec.earliestSampleMs)
+      : null
+
   return {
     diskVolumeKey,
     memTotalBytes: normalizeOptionalPositiveBytes(rec.memTotalBytes),
     diskTotalBytes: normalizeOptionalPositiveBytes(rec.diskTotalBytes),
+    earliestSampleMs,
     buckets,
     latestTs
   }
@@ -539,7 +569,8 @@ export class HostHistoryStore {
       M1_STEP_SEC,
       this.diskVolumeKey,
       this.memTotalBytes,
-      this.diskTotalBytes
+      this.diskTotalBytes,
+      this.earliestSampleMs
     )
   }
 
@@ -550,7 +581,8 @@ export class HostHistoryStore {
       M15_STEP_SEC,
       this.diskVolumeKey,
       this.memTotalBytes,
-      this.diskTotalBytes
+      this.diskTotalBytes,
+      this.earliestSampleMs
     )
   }
 
@@ -639,15 +671,12 @@ export class HostHistoryStore {
       }
       for (const [ts, bucket] of m1Parsed.buckets) {
         this.mergeIntoMap(this.m1Buckets, ts, bucket)
-        const bucketMs = ts * 1000
-        if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
-          this.earliestSampleMs = bucketMs
-        }
       }
       const pruned = pruneBucketMap(this.m1Buckets, nowSec - M1_RETENTION_SEC, M1_MAX_BUCKETS)
       if (diskCleared || pruned) {
         this.dirtyM1 = true
       }
+      this.considerSurvivingEarliest(this.m1Buckets, M1_STEP_SEC, m1Parsed.earliestSampleMs)
     }
 
     for (const { slot, parsed } of m15ParsedList) {
@@ -661,14 +690,12 @@ export class HostHistoryStore {
           }
         }
       }
+      const touchedSlots = new Set<number>([slot])
       for (const [ts, bucket] of parsed.buckets) {
         // Place hydrated buckets into their canonical calendar slot so stale cross-slot data stays consistent.
         const canonicalSlot = getM15ShardSlot(ts)
         this.mergeIntoMap(this.m15Shards[canonicalSlot]!, ts, bucket)
-        const bucketMs = ts * 1000
-        if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
-          this.earliestSampleMs = bucketMs
-        }
+        touchedSlots.add(canonicalSlot)
         if (canonicalSlot !== slot) {
           this.dirtyM15Slots.add(canonicalSlot)
         }
@@ -676,6 +703,20 @@ export class HostHistoryStore {
       const pruned = pruneBucketMap(target, nowSec - M15_RETENTION_SEC, M15_MAX_BUCKETS_PER_SHARD)
       if (diskCleared || pruned) {
         this.dirtyM15Slots.add(slot)
+      }
+      for (const touchedSlot of touchedSlots) {
+        if (touchedSlot !== slot) {
+          pruneBucketMap(
+            this.m15Shards[touchedSlot]!,
+            nowSec - M15_RETENTION_SEC,
+            M15_MAX_BUCKETS_PER_SHARD
+          )
+        }
+        this.considerSurvivingEarliest(
+          this.m15Shards[touchedSlot]!,
+          M15_STEP_SEC,
+          parsed.earliestSampleMs
+        )
       }
     }
 
@@ -750,12 +791,9 @@ export class HostHistoryStore {
               clearAccumulator(bucket.disk)
             }
             this.mergeIntoMap(this.m1Buckets, ts, bucket)
-            const bucketMs = ts * 1000
-            if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
-              this.earliestSampleMs = bucketMs
-            }
           }
           pruneBucketMap(this.m1Buckets, Math.floor(nowMs / 1000) - M1_RETENTION_SEC, M1_MAX_BUCKETS)
+          this.considerSurvivingEarliest(this.m1Buckets, M1_STEP_SEC, parsed.earliestSampleMs)
         }
         this.unhydratedM1 = false
         return true
@@ -782,15 +820,16 @@ export class HostHistoryStore {
             }
             const canonicalSlot = getM15ShardSlot(ts)
             this.mergeIntoMap(this.m15Shards[canonicalSlot]!, ts, bucket)
-            const bucketMs = ts * 1000
-            if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
-              this.earliestSampleMs = bucketMs
-            }
           }
           pruneBucketMap(
             this.m15Shards[slot]!,
             Math.floor(nowMs / 1000) - M15_RETENTION_SEC,
             M15_MAX_BUCKETS_PER_SHARD
+          )
+          this.considerSurvivingEarliest(
+            this.m15Shards[slot]!,
+            M15_STEP_SEC,
+            parsed.earliestSampleMs
           )
         }
         this.unhydratedM15Slots.delete(slot)
@@ -835,6 +874,37 @@ export class HostHistoryStore {
     const next = this.flushChain.then(run, run)
     this.flushChain = next
     return next.then(() => wroteAny)
+  }
+
+  private considerSurvivingEarliest(
+    map: Map<number, BucketEntry>,
+    stepSec: number,
+    persistedEarliestMs: number | null
+  ): void {
+    let earliestBucketMs: number | null = null
+    for (const bucket of map.values()) {
+      const hasValid =
+        bucket.cpu.cnt > 0 || bucket.gpu.cnt > 0 || bucket.mem.cnt > 0 || bucket.disk.cnt > 0
+      if (!hasValid) {
+        continue
+      }
+      const ms = bucket.ts * 1000
+      if (earliestBucketMs === null || ms < earliestBucketMs) {
+        earliestBucketMs = ms
+      }
+    }
+    if (earliestBucketMs === null) {
+      return
+    }
+    const candidateMs =
+      persistedEarliestMs !== null &&
+      persistedEarliestMs >= earliestBucketMs &&
+      persistedEarliestMs < earliestBucketMs + stepSec * 1000
+        ? persistedEarliestMs
+        : earliestBucketMs
+    if (this.earliestSampleMs === null || candidateMs < this.earliestSampleMs) {
+      this.earliestSampleMs = candidateMs
+    }
   }
 
   private clearDiskSeries(): void {
