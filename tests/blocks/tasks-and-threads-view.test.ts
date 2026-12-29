@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -46,6 +46,7 @@ afterEach(() => {
 class FakeElement {
   readonly tagName: string
   className = ''
+  style: Record<string, string> = {}
   children: FakeElement[] = []
   private _textContent = ''
   private attrs = new Map<string, string>()
@@ -77,6 +78,10 @@ class FakeElement {
 
   getAttribute(name: string): string | null {
     return this.attrs.get(name) ?? null
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name)
   }
 
   appendChild(child: FakeElement): FakeElement {
@@ -125,7 +130,8 @@ class FakeElement {
 
 function makeFakeDocument(): Document {
   return {
-    createElement: (tag: string) => new FakeElement(tag) as unknown as HTMLElement
+    createElement: (tag: string) => new FakeElement(tag) as unknown as HTMLElement,
+    createElementNS: (_ns: string, tag: string) => new FakeElement(tag) as unknown as HTMLElement
   } as unknown as Document
 }
 
@@ -324,19 +330,25 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(res.data?.currentTask?.total, 2)
       assert.equal(res.data?.currentTask?.currentStepTitle, 'Wire Thread Tree & Side chats')
 
-      // Thread tree has root ancestor + child session with overlaid live state ('working').
-      assert.equal(res.data?.threadTree?.depth, 2)
-      assert.equal(res.data?.threadTree?.ancestors[0]?.sessionId, 'sess-root')
-      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'sess-child')
-      assert.equal(res.data?.threadTree?.current.children[0]?.state, 'working')
+      // Option A unified workspace Thread Tree: forked chats sit under their parent inside Thread Tree
+      // (anchored at L1 root `sess-root`), independent sibling chats sit as sibling L1 roots, and sideChats is null.
+      assert.equal(res.data?.sideChats, null)
+      assert.ok(res.data?.threadTree)
+      assert.equal(res.data.threadTree.depth, 2)
+      assert.equal(res.data.threadTree.ancestors.length, 0)
+      assert.equal(res.data.threadTree.current.sessionId, 'sess-root')
+      const curNode = res.data.threadTree.current.children.find((c) => c.sessionId === 'sess-cur')
+      assert.ok(curNode)
+      assert.equal(curNode.isCurrent, true)
+      assert.equal(curNode.isFork, true)
+      const childNode = curNode.children.find((c) => c.sessionId === 'sess-child')
+      assert.ok(childNode)
+      assert.equal(childNode.isFork, true)
+      assert.equal(childNode.state, 'working')
+      const rootIds = (res.data.threadTree.roots ?? []).map((r) => r.sessionId).sort()
+      assert.deepEqual(rootIds, ['sess-root', 'sess-sibling'])
 
-      // Strict sibling filtering: Side chats contains ONLY 'sess-sibling' (excludes root, current, and child!).
-      assert.deepEqual(
-        res.data?.sideChats?.items.map((item) => item.sessionId),
-        ['sess-sibling']
-      )
-
-      // Remote workspace skips local DB completely (no extra fingerprint check) and still shows Side chats.
+      // Remote workspace skips local DB completely (no extra fingerprint check) and surfaces remote chats as roots.
       fingerprintChecks = 0
       const remoteRes = await collector.collect(
         makeCtx(makeScope({ isRemote: true, hostConfirmedLocal: false, sessionId: 'sess-cur' }))
@@ -344,8 +356,8 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(fingerprintChecks, 0)
       assert.equal(remoteRes.status, 'ready')
       assert.equal(remoteRes.data?.currentTask, null)
-      assert.equal(remoteRes.data?.threadTree, null)
-      assert.ok((remoteRes.data?.sideChats?.items.length ?? 0) >= 1)
+      assert.equal(remoteRes.data?.sideChats, null)
+      assert.ok((remoteRes.data?.threadTree?.roots?.length ?? 0) >= 1)
 
       collector.dispose?.()
     } finally {
@@ -381,8 +393,9 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.equal(res.status, 'degraded')
     assert.equal(res.degradedReason, 'Current Task unavailable')
     assert.equal(res.data?.currentTask, null)
-    assert.equal(res.data?.sideChats?.items.length, 1)
+    assert.equal(res.data?.sideChats, null)
     assert.equal(res.data?.threadTree?.depth, 2)
+    assert.ok(res.data?.threadTree?.roots?.some((r) => r.sessionId === 'sess-sib'))
   })
 
   it('renders divider only when both groups exist, expands Current Task, folds L5 ancestors per Plan A, and preserves PanelShell banners', () => {
@@ -482,15 +495,34 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     foldBtn.click()
     assert.equal(container.findAll((el) => el.className === 'sc-tree-ancestor-row').length, 4)
 
-    // Clicking Current Task header expands all 3 steps including failed marker [!].
+    // Current Task is collapsed by default, previewing ONLY the active in_progress step.
+    const collapsedSteps = container.findAll(
+      (el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')
+    )
+    assert.equal(collapsedSteps.length, 1)
+    assert.equal(collapsedSteps[0]?.getAttribute('data-status'), 'in_progress')
+    assert.equal(collapsedSteps[0]?.findOne((el) => el.getAttribute('data-icon') === 'play')?.tagName, 'SVG')
+
+    // Expanding Current Task reveals all 3 steps with SVG icons (no [x]/[ ]/[!] text markers).
     const taskToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
     assert.ok(taskToggle)
     taskToggle.click()
-    const steps = container.findAll(
+    const expandedSteps = container.findAll(
       (el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')
     )
-    assert.equal(steps.length, 3)
-    assert.ok(steps[2]?.textContent.includes('[!]'))
+    assert.equal(expandedSteps.length, 3)
+    assert.equal(container.findOne((el) => el.className === 'sc-current-task-subtitle'), null)
+    assert.equal(expandedSteps[0]?.findOne((el) => el.getAttribute('data-icon') === 'check')?.tagName, 'SVG')
+    assert.equal(expandedSteps[1]?.findOne((el) => el.getAttribute('data-icon') === 'play')?.tagName, 'SVG')
+    assert.equal(expandedSteps[2]?.findOne((el) => el.getAttribute('data-icon') === 'alert')?.tagName, 'SVG')
+    assert.equal(expandedSteps[2]?.textContent.includes('[!]'), false)
+
+    // Collapsing again returns to the 1-row active in_progress step preview.
+    taskToggle.click()
+    assert.equal(
+      container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length,
+      1
+    )
 
     // When only lower group (Thread Tree) exists, divider is omitted.
     view.render(
@@ -612,18 +644,31 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-cur' })))
       assert.equal(res.status, 'ready')
-      // Even though sess-old-child fell outside maxForkRows=2 and sess-depth-15 exceeded nesting depth 10,
-      // PK-walked lineage exclusion removes BOTH from Side chats!
-      assert.deepEqual(
-        res.data?.sideChats?.items.map((i) => i.sessionId),
-        ['sess-true-sibling']
+      // Unified workspace Thread Tree keeps sideChats null and surfaces out-of-window / sibling sessions as roots.
+      assert.equal(res.data?.sideChats, null)
+      const rootIds = (res.data?.threadTree?.roots ?? []).map((r) => r.sessionId).sort()
+      assert.ok(rootIds.includes('sess-cur'))
+      assert.ok(rootIds.includes('sess-true-sibling'))
+      assert.ok(rootIds.includes('sess-old-child'))
+      assert.ok(rootIds.includes('sess-depth-15'))
+      assert.equal(
+        res.data?.threadTree?.roots?.find((r) => r.sessionId === 'sess-old-child')?.isFork,
+        true
+      )
+      assert.equal(
+        res.data?.threadTree?.roots?.find((r) => r.sessionId === 'sess-depth-15')?.isFork,
+        true
+      )
+      assert.equal(
+        res.data?.threadTree?.roots?.find((r) => r.sessionId === 'sess-true-sibling')?.isFork,
+        undefined
       )
       collector.dispose?.()
     } finally {
       writer.close()
     }
 
-    // Truncated Current Task with all visible steps done must display "Summary incomplete", NOT "All done".
+    // Truncated Current Task collapsed shows "Summary incomplete", NOT "All done".
     const doc = makeFakeDocument()
     const view = createTasksAndThreadsView(doc)
     const container = new FakeElement('div')
@@ -656,6 +701,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         setStorage: async () => {}
       }
     )
+    // Already collapsed by default with no active step -> shows Summary incomplete immediately.
     assert.equal(
       container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
       'Summary incomplete'
@@ -813,15 +859,25 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-cur' })))
       assert.equal(res.status, 'ready')
-      // Current chat (native-cur-123) and forked child (native-child-456) are BOTH excluded from Side chats!
-      assert.equal(res.data?.sideChats?.items.length, 1)
-      assert.equal(res.data?.sideChats?.items[0]?.sessionId, 'native-sibling-789')
-      // Real sibling native chat gets its real conversationName instead of falling back to "claude"!
-      assert.equal(res.data?.sideChats?.items[0]?.title, 'Real Sibling Chat')
-      // Thread Tree current & forked child get live states overlaid via native -> orcaSessionId mapping!
-      assert.equal(res.data?.threadTree?.current.state, 'working')
-      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'orca-child')
-      assert.equal(res.data?.threadTree?.current.children[0]?.state, 'waiting')
+      // Forked child hangs under current node inside unified Thread Tree; sibling sits as a second L1 root.
+      assert.equal(res.data?.sideChats, null)
+      assert.ok(res.data?.threadTree)
+      assert.equal(res.data.threadTree.current.sessionId, 'orca-cur')
+      assert.equal(res.data.threadTree.current.state, 'working')
+      const forkedNode = res.data.threadTree.current.children.find((c) => c.sessionId === 'orca-child')
+      assert.ok(forkedNode)
+      assert.equal(forkedNode.title, 'Forked Child Chat')
+      assert.equal(forkedNode.isFork, true)
+      assert.equal(forkedNode.resumeSessionId, 'native-child-456')
+      assert.equal(forkedNode.canResume, true)
+      assert.equal(forkedNode.state, 'waiting')
+
+      const siblingRoot = res.data.threadTree.roots?.find((r) => r.sessionId === 'orca-sibling')
+      assert.ok(siblingRoot)
+      assert.equal(siblingRoot.title, 'Real Sibling Chat')
+      assert.equal(siblingRoot.isFork, undefined)
+      assert.equal(siblingRoot.resumeSessionId, 'native-sibling-789')
+      assert.equal(siblingRoot.canResume, true)
 
       // Single-chat workspace with ONLY the active chat returns status: 'hidden' (no bogus Side chat row).
       const soloCollector = createTasksAndThreadsCollector({
@@ -997,11 +1053,13 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-root' })))
       assert.equal(res.status, 'ready')
-      // Both 'native-shared' (despite unrelated collision) and 'native-old' (historical handle) MUST be excluded from Side chats!
+      // Forked child hangs cleanly under orca-root inside unified Thread Tree; duplicate/rotated handles never duplicate it.
       assert.equal(res.data?.sideChats, null)
-      // Forked child in Thread Tree MUST receive live state (not 'unknown')!
-      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'orca-forked-child')
-      assert.notEqual(res.data?.threadTree?.current.children[0]?.state, 'unknown')
+      assert.ok(res.data?.threadTree)
+      assert.equal(
+        res.data.threadTree.current.children.some((c) => c.sessionId === 'orca-forked-child' && c.isFork === true),
+        true
+      )
       collector.dispose?.()
     } finally {
       dbDup.close()
@@ -1122,11 +1180,12 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         orchestrationDbReader: orchReader
       })
 
-      // First collect: sess-wal-child is NOT yet dispatched -> appears in Side chats!
-      // sess-done-1 IS beyond the 40-node cap -> MUST STILL be excluded from Side chats!
+      // First collect: sess-wal-child is NOT yet dispatched -> appears as sibling root in Thread Tree!
+      // sess-done-1 IS beyond the 40-node cap -> MUST NOT duplicate as a sibling root!
       // sess-conflict MUST NOT appear in Thread Tree!
       const r1 = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-lead' })))
       assert.equal(r1.status, 'ready')
+      assert.equal(r1.data?.sideChats, null)
       assert.equal(r1.data?.threadTree?.truncated, true)
       assert.equal((r1.data?.threadTree?.current.children.length ?? 0) <= 39, true)
       assert.equal(
@@ -1134,7 +1193,10 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         false
       )
       assert.deepEqual(
-        r1.data?.sideChats?.items.map((i) => i.sessionId).sort(),
+        (r1.data?.threadTree?.roots ?? [])
+          .filter((r) => r.sessionId !== 'sess-lead')
+          .map((r) => r.sessionId)
+          .sort(),
         ['sess-sibling', 'sess-wal-child']
       )
 
@@ -1154,9 +1216,11 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       // Active child appears at TOP of Thread Tree immediately (zero 30s stale lag)!
       assert.equal(r2.data?.threadTree?.current.children[0]?.sessionId, 'sess-wal-child')
       assert.equal(r2.data?.threadTree?.current.children[0]?.state, 'working')
-      // AND Side chats IMMEDIATELY excludes sess-wal-child!
+      // AND sibling roots immediately exclude sess-wal-child!
       assert.deepEqual(
-        r2.data?.sideChats?.items.map((i) => i.sessionId),
+        (r2.data?.threadTree?.roots ?? [])
+          .filter((r) => r.sessionId !== 'sess-lead')
+          .map((r) => r.sessionId),
         ['sess-sibling']
       )
 
@@ -1166,7 +1230,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         makeCtx(makeScope({ sessionId: 'sess-lead', isRemote: true, hostConfirmedLocal: false }))
       )
       assert.equal(orchFpChecks, checksBeforeRemote)
-      assert.equal(rRemote.data?.threadTree, null)
+      assert.equal(rRemote.data?.sideChats, null)
 
       collector.dispose?.()
     } finally {
@@ -1265,11 +1329,12 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
     view.render(container as unknown as HTMLElement, snap, helpers)
 
-    // Current Task arrow uses crisp ▸ / ▾.
-    const arrow = container.findOne((el) => el.className === 'sc-current-task-arrow')
-    assert.equal(arrow?.textContent, '▸')
+    // Current Task defaults to collapsed (chevron-right SVG); clicking expands to chevron-down SVG.
+    const arrowIcon = () =>
+      container.findOne((el) => el.className === 'sc-current-task-arrow')?.children[0]
+    assert.equal(arrowIcon()?.getAttribute('data-icon'), 'chevron-right')
     container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')?.click()
-    assert.equal(container.findOne((el) => el.className === 'sc-current-task-arrow')?.textContent, '▾')
+    assert.equal(arrowIcon()?.getAttribute('data-icon'), 'chevron-down')
 
     // Active child & parent with active grandchild render immediately; purely done children are folded!
     assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-working'))
@@ -1281,19 +1346,19 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-2'), null)
     assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'grandchild-done'), null)
 
-    // Expand root completed toggle -> shows 2 completed children and button flips to Hide completed.
+    // Expand root closed toggle -> shows 2 closed children and button flips to Hide closed.
     const rootToggle = container.findOne(
       (el) =>
         el.getAttribute('data-action') === 'toggle-completed-children' &&
         el.getAttribute('data-parent-session-id') === 'cur-1'
     )
     assert.ok(rootToggle)
-    assert.equal(rootToggle.textContent, 'Show 2 completed')
+    assert.equal(rootToggle.textContent, 'Show 2 closed')
     rootToggle.click()
 
     assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-1'))
     assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-2'))
-    // Grandchild done toggle is still independent & collapsed.
+    // Grandchild closed toggle is still independent & collapsed.
     assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'grandchild-done'), null)
 
     const rootToggleExpanded = container.findOne(
@@ -1301,7 +1366,56 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         el.getAttribute('data-action') === 'toggle-completed-children' &&
         el.getAttribute('data-parent-session-id') === 'cur-1'
     )
-    assert.equal(rootToggleExpanded?.textContent, 'Hide completed')
+    assert.equal(rootToggleExpanded?.textContent, 'Hide closed')
+
+    // Open completed node (`state: 'done', isOpen: true`) stays visible while closed node (`isOpen: false`) folds.
+    const openDoneTree: TasksAndThreadsData = {
+      currentTask: null,
+      sideChats: null,
+      threadTree: {
+        depth: 1,
+        ancestors: [],
+        current: {
+          sessionId: 'cur-open-check',
+          title: 'Leader',
+          state: 'working',
+          isCurrent: true,
+          isOpen: true,
+          kind: 'session',
+          children: [
+            {
+              sessionId: 'done-but-open',
+              title: 'Done But Open Tab',
+              state: 'done',
+              isOpen: true,
+              kind: 'session',
+              children: []
+            },
+            {
+              sessionId: 'closed-tab',
+              title: 'Closed Tab',
+              state: 'done',
+              isOpen: false,
+              kind: 'session',
+              children: []
+            }
+          ]
+        }
+      }
+    }
+    const openSnap: BlockSnapshot<TasksAndThreadsData> = {
+      ...snap,
+      scopeKey: 'local::ws-1::cur-open-check',
+      version: 3,
+      data: openDoneTree
+    }
+    view.render(container as unknown as HTMLElement, openSnap, helpers)
+    assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'done-but-open'))
+    assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'closed-tab'), null)
+    assert.equal(
+      container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')?.textContent,
+      'Show 1 closed'
+    )
 
     // Changing scopeKey resets expandedCompletedParentIds!
     view.render(
@@ -1461,15 +1575,27 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(waiting1.state, 'waiting')
       assert.equal(waiting1.title, 'Hist 1 Oldest')
 
-      // High #4: BOTH mixed grandchildren MUST appear nested in Thread Tree!
+      // Mixed dispatch -> fork and fork -> dispatch chains are traversed inside unified Thread Tree!
       const dispA = topChildren1.find((c) => c.sessionId === 'sess-disp-a')
-      assert.ok(dispA?.children.some((c) => c.sessionId === 'sess-disp-fork-grand'))
+      assert.ok(dispA)
+      assert.equal(
+        dispA.children.some((c) => c.sessionId === 'sess-disp-fork-grand' && c.isFork === true),
+        true
+      )
       const forkB = topChildren1.find((c) => c.sessionId === 'sess-fork-b')
-      assert.ok(forkB?.children.some((c) => c.sessionId === 'sess-fork-disp-grand'))
+      assert.ok(forkB)
+      assert.equal(forkB.isFork, true)
+      assert.equal(
+        forkB.children.some((c) => c.sessionId === 'sess-fork-disp-grand'),
+        true
+      )
 
-      // High #4 & Medium #2: ONLY sess-true-sib remains in Side chats (sess-h-1, sess-d-11, and both mixed grandchildren excluded!).
+      // True sibling appears as an independent L1 root in threadTree.roots; sideChats is null.
+      assert.equal(r1.data.sideChats, null)
       assert.deepEqual(
-        r1.data.sideChats?.items.map((i) => i.sessionId),
+        (r1.data.threadTree.roots ?? [])
+          .filter((r) => r.sessionId !== 'sess-lead')
+          .map((r) => r.sessionId),
         ['sess-true-sib']
       )
 
@@ -1698,12 +1824,732 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         cursor = cursor?.children.find((c) => c.sessionId === `lvl-${level}`)
         assert.ok(cursor, `expected level ${level} node to be present in Thread Tree`)
       }
-      // Both conflicting multi-round sessions remain untouched in Side chats regardless of row order!
+      // Both conflicting multi-round sessions remain independent roots (never merged into root-10 tree) regardless of row order!
+      assert.equal(depth10Res.data?.sideChats, null)
       assert.deepEqual(
-        depth10Res.data?.sideChats?.items.map((i) => i.sessionId).sort(),
+        (depth10Res.data?.threadTree?.roots ?? [])
+          .filter((r) => r.sessionId !== 'root-10')
+          .map((r) => r.sessionId)
+          .sort(),
         ['sess-conflict-ab', 'sess-conflict-ba']
       )
       depth10Collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
+
+  it('populates distinct sessionId vs provider native resumeSessionId, terminalId, agent, and canResume on ThreadTreeNode and ancestors', async () => {
+    const dir = makeTempDir('tt-resume-meta-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = new DatabaseSync(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      sdb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT,
+          epoch TEXT,
+          last_sequence INTEGER,
+          context_boundary INTEGER
+        );
+        CREATE TABLE journal_items (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0,
+          root INTEGER NOT NULL DEFAULT 1,
+          kind TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT NOT NULL,
+          adopted_native_id TEXT GENERATED ALWAYS AS (
+            CASE WHEN json_valid(record_json) THEN COALESCE(
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId'),
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.sessionId'),
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId')) END
+          ) VIRTUAL
+        );
+        CREATE INDEX agent_session_records_adopted_native
+          ON agent_session_records(adopted_native_id);
+        CREATE TABLE journal_item_subagent_names (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          subagent_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0
+        );
+      `)
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      const wsId = 'ws-meta'
+      const insChat = sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+      const insRec = sdb.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+
+      insChat.run('orca-parent', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-cur', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-child-ok', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-child-unsupported', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-child-no-native', wsId, 'ep-1', 1, 0)
+
+      insRec.run(
+        'orca-parent',
+        JSON.stringify({
+          conversationName: 'Parent Leader',
+          provider: 'claude',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-parent-001' } }]
+        })
+      )
+      insRec.run(
+        'orca-cur',
+        JSON.stringify({
+          conversationName: 'Current Worker',
+          provider: 'codex',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-cur-002' } }]
+        })
+      )
+      insRec.run(
+        'orca-child-ok',
+        JSON.stringify({
+          conversationName: 'Child Supported',
+          provider: 'gemini',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-child-003' } }]
+        })
+      )
+      insRec.run(
+        'orca-child-unsupported',
+        JSON.stringify({
+          conversationName: 'Child Unsupported',
+          provider: 'custom-unsupported-agent',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-child-004' } }]
+        })
+      )
+      insRec.run(
+        'orca-child-no-native',
+        JSON.stringify({
+          conversationName: 'Child Without Native ID',
+          provider: 'codex',
+          location: { workspaceId: wsId }
+        })
+      )
+
+      insDc.run('d-p', null, 'orca-parent', 'orca-cur', 'dispatched')
+      insWd.run('d-p', wsId, 'ready')
+      insDc.run('d-c1', null, 'orca-cur', 'orca-child-ok', 'dispatched')
+      insWd.run('d-c1', wsId, 'ready')
+      insDc.run('d-c2', null, 'orca-cur', 'orca-child-unsupported', 'dispatched')
+      insWd.run('d-c2', wsId, 'ready')
+      insDc.run('d-c3', null, 'orca-cur', 'orca-child-no-native', 'dispatched')
+      insWd.run('d-c3', wsId, 'ready')
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: 'term-parent', title: null, agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 'native-parent-001' },
+            { terminalId: 'term-cur', title: null, agent: 'codex', state: 'working', stateStartedAt: 2, sessionId: 'native-cur-002' },
+            { terminalId: 'term-child', title: null, agent: 'gemini', state: 'working', stateStartedAt: 3, sessionId: 'native-child-003' },
+            // Matching direct Orca ID without native handle MUST NOT leak internal session_id into resumeSessionId!
+            { terminalId: 'term-no-native', title: null, agent: 'codex', state: 'working', stateStartedAt: 4, sessionId: 'orca-child-no-native' }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-cur', agent: 'codex' })))
+      assert.equal(res.status, 'ready')
+      assert.ok(res.data?.threadTree)
+
+      // L1 root (orca-parent) enrichment in full root-anchored tree
+      assert.equal(res.data.threadTree.depth, 2)
+      assert.equal(res.data.threadTree.ancestors.length, 0)
+      const rootNode = res.data.threadTree.current
+      assert.equal(rootNode.sessionId, 'orca-parent')
+      assert.equal(rootNode.resumeSessionId, 'native-parent-001')
+      assert.equal(rootNode.terminalId, 'term-parent')
+      assert.equal(rootNode.agent, 'claude')
+      assert.equal(rootNode.canResume, true)
+
+      // Current node (L2 child) enrichment with isCurrent=true
+      const cur = rootNode.children.find((c) => c.sessionId === 'orca-cur')
+      assert.ok(cur)
+      assert.equal(cur.sessionId, 'orca-cur')
+      assert.equal(cur.isCurrent, true)
+      assert.equal(cur.resumeSessionId, 'native-cur-002')
+      assert.equal(cur.terminalId, 'term-cur')
+      assert.equal(cur.agent, 'codex')
+      assert.equal(cur.canResume, true)
+
+      // Supported child
+      const cOk = cur.children.find((c) => c.sessionId === 'orca-child-ok')
+      assert.equal(cOk?.resumeSessionId, 'native-child-003')
+      assert.equal(cOk?.terminalId, 'term-child')
+      assert.equal(cOk?.agent, 'gemini')
+      assert.equal(cOk?.canResume, true)
+
+      // Unsupported agent child
+      const cUnsupported = cur.children.find((c) => c.sessionId === 'orca-child-unsupported')
+      assert.equal(cUnsupported?.resumeSessionId, 'native-child-004')
+      assert.equal(cUnsupported?.agent, 'custom-unsupported-agent')
+      assert.equal(cUnsupported?.canResume, false)
+
+      // Child with no native ID MUST NOT leak Orca internal session_id into resumeSessionId
+      const cNoNative = cur.children.find((c) => c.sessionId === 'orca-child-no-native')
+      assert.equal(cNoNative?.resumeSessionId, null)
+      assert.equal(cNoNative?.terminalId, 'term-no-native')
+      assert.equal(cNoNative?.canResume, false)
+
+      // Remote workspace selector_not_found fallback hides quietly with zero error box
+      const remoteRes = await createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async (wid) => {
+            if (wid) {
+              throw Object.assign(new Error('not indexed'), { code: 'selector_not_found' })
+            }
+            return []
+          }
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      }).collect(makeCtx(makeScope({ isRemote: true, hostConfirmedLocal: false, sessionId: 'orca-cur' })))
+      assert.deepEqual(remoteRes, { status: 'hidden', data: null })
+
+      collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
+
+  it('supports Stage 2B-2 view interactions: view.tasks button, SVG step icons, Fork badge, focus/Resume/worktree buttons with native resumeSessionId, tree branches, and partial feedback', async () => {
+    const viewSource = readFileSync(
+      path.join(process.cwd(), 'src/blocks/tasks-and-threads/view.ts'),
+      'utf8'
+    )
+    assert.doesNotMatch(viewSource, /['"]node:/)
+    assert.doesNotMatch(viewSource, /\binnerHTML\b/)
+
+    const doc = makeFakeDocument()
+    const view = createTasksAndThreadsView(doc)
+    const container = new FakeElement('div')
+
+    const commands: string[] = []
+    const focused: string[] = []
+    const resumed: Array<{ agent: string; resumeSessionId: string }> = []
+    const worktreeResumed: Array<{ agent: string; resumeSessionId: string; title?: string | null }> = []
+
+    const helpers = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {},
+      runHostCommand: async (action: 'view.tasks' | 'sidebar.sourceControl.toggle' | 'sidebar.checks.toggle') => {
+        commands.push(action)
+        return { ok: true, ran: true }
+      },
+      focusTerminal: async (terminalId: string) => {
+        focused.push(terminalId)
+        return { ok: true, focused: true }
+      },
+      resumeSession: async (params: { agent: string; resumeSessionId: string }) => {
+        resumed.push(params)
+        return { ok: true, terminalId: 't-new', started: true }
+      },
+      resumeInNewWorktree: async (params: { agent: string; resumeSessionId: string; title?: string | null }) => {
+        worktreeResumed.push(params)
+        return {
+          ok: false,
+          status: 'partial-workspace-created' as const,
+          workspaceId: 'ws-created',
+          error: 'agent failed to start'
+        }
+      }
+    }
+
+    const snap: BlockSnapshot<TasksAndThreadsData> = {
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-1::s-cur',
+      generation: 1,
+      version: 1,
+      updatedAt: Date.now(),
+      data: {
+        currentTask: {
+          completed: 1,
+          total: 5,
+          currentStepTitle: 'In flight step',
+          steps: [
+            { title: 'Done step', status: 'done' },
+            { title: 'In flight step', status: 'in_progress' },
+            { title: 'Pending step', status: 'pending' },
+            { title: 'Skipped step', status: 'skipped' },
+            { title: 'Failed step', status: 'failed' }
+          ]
+        },
+        sideChats: {
+          items: [
+            {
+              id: 'sc-live',
+              title: 'Forked Live Chat',
+              agent: 'codex',
+              state: 'working',
+              stateStartedAt: 100,
+              sessionId: 'orca-sc-live',
+              terminalId: 'term-sc-live',
+              isFork: true,
+              forkedFromTitle: 'Main Leader'
+            },
+            {
+              id: 'sc-closed',
+              title: 'Closed Chat',
+              agent: 'claude',
+              state: 'done',
+              stateStartedAt: 50,
+              sessionId: 'orca-sc-closed',
+              terminalId: null,
+              resumeSessionId: 'native-closed-chat',
+              canResume: true
+            }
+          ],
+          totalCount: 2,
+          truncated: false
+        },
+        threadTree: {
+          depth: 2,
+          ancestors: [
+            {
+              sessionId: 'orca-parent',
+              title: 'Parent Leader',
+              terminalId: 'term-parent',
+              agent: 'claude',
+              resumeSessionId: 'native-parent',
+              canResume: true
+            }
+          ],
+          current: {
+            sessionId: 'orca-cur',
+            title: 'Current Worker',
+            state: 'working',
+            isCurrent: true,
+            kind: 'session',
+            children: [
+              {
+                sessionId: 'orca-child-live',
+                title: 'Live Child',
+                state: 'waiting',
+                isFork: true,
+                forkedFromTitle: 'Main Leader',
+                kind: 'session',
+                terminalId: 'term-child-live',
+                agent: 'codex',
+                resumeSessionId: 'native-child-live',
+                canResume: true,
+                children: []
+              },
+              {
+                sessionId: 'orca-child-done',
+                title: 'Done Child',
+                state: 'done',
+                kind: 'session',
+                terminalId: null,
+                agent: 'gemini',
+                resumeSessionId: 'native-child-done',
+                canResume: true,
+                children: []
+              }
+            ]
+          }
+        }
+      }
+    }
+
+    view.render(container as unknown as HTMLElement, snap, helpers)
+
+    // Current Task defaults to collapsed, showing ONLY the active in_progress step preview.
+    const collapsedStepIcons = container
+      .findAll((el) => el.className === 'sc-step-marker')
+      .map((el) => el.children[0]?.getAttribute('data-icon'))
+    assert.deepEqual(collapsedStepIcons, ['play'])
+
+    // Unrelated Orca native Tasks launcher button is removed; expanding shows all 5 SVG step icons.
+    const openTasksBtn = container.findOne((el) => el.getAttribute('data-action') === 'open-native-tasks')
+    assert.equal(openTasksBtn, null)
+    const toggleCurrentTaskBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
+    assert.ok(toggleCurrentTaskBtn)
+    toggleCurrentTaskBtn.click()
+    const expandedStepIcons = container
+      .findAll((el) => el.className === 'sc-step-marker')
+      .map((el) => el.children[0]?.getAttribute('data-icon'))
+    assert.deepEqual(expandedStepIcons, ['check', 'play', 'circle', 'minus', 'alert'])
+    assert.deepEqual(commands, [])
+
+    // Current page thread uses full-row highlight (sc-tree-current) + unified status dot (no arrow, no redundant (Now) or right-side state labels).
+    const currentRow = container.findOne((el) => el.className.includes('sc-tree-current'))
+    assert.ok(currentRow)
+    const currentDot = currentRow.findOne((el) => el.className.includes('sc-dot-working'))
+    assert.ok(currentDot)
+    assert.equal(currentDot.getAttribute('title'), 'Working')
+    assert.equal(container.findOne((el) => el.className.includes('sc-tree-current-arrow')), null)
+    assert.equal(container.findOne((el) => el.className === 'sc-tree-state'), null)
+    assert.equal(
+      container.findOne((el) => el.getAttribute('data-action') === 'resume-thread')?.getAttribute('title'),
+      'Resume in New Terminal'
+    )
+    assert.equal(
+      container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')?.getAttribute('title'),
+      'Resume in New Worktree'
+    )
+
+    // Forked thread node displays git-fork SVG + Fork label + source tooltip inside Thread Tree.
+    const forkBadge = container.findOne((el) => el.className === 'sc-fork-badge')
+    assert.ok(forkBadge)
+    assert.equal(forkBadge.getAttribute('title'), 'Forked from Main Leader')
+    assert.equal(forkBadge.children[0]?.getAttribute('data-icon'), 'git-fork')
+    assert.equal(forkBadge.textContent, 'Fork')
+
+    // Side chats section is removed.
+    assert.equal(container.findOne((el) => el.getAttribute('data-section') === 'side-chats'), null)
+
+    // Thread Tree branch connector classes: active child + completed toggle => last gets sc-tree-branch-last.
+    const branches = container.findAll((el) => el.className.includes('sc-tree-branch'))
+    assert.equal(branches.length, 2)
+    assert.equal(branches[0]?.className, 'sc-tree-branch')
+    assert.equal(branches[1]?.className, 'sc-tree-branch sc-tree-branch-last')
+
+    // Ancestor and active child title buttons focus terminals.
+    const focusThreadBtns = container.findAll((el) => el.getAttribute('data-action') === 'focus-thread')
+    assert.equal(focusThreadBtns.length, 2)
+    focusThreadBtns[0]?.click()
+    focusThreadBtns[1]?.click()
+    assert.deepEqual(focused, ['term-parent', 'term-child-live'])
+
+    // Thread node Resume & Resume in new worktree pass native resumeSessionId (NOT internal sessionId) and guard double-click.
+    const childNode = container.findOne((el) => el.getAttribute('data-session-id') === 'orca-child-live')
+    assert.ok(childNode)
+    const resumeThreadBtn = childNode.findOne((el) => el.getAttribute('data-action') === 'resume-thread')
+    const resumeWorktreeBtn = childNode.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')
+    assert.ok(resumeThreadBtn)
+    assert.ok(resumeWorktreeBtn)
+    assert.equal(resumeWorktreeBtn.children[0]?.getAttribute('data-icon'), 'plus-square')
+
+    resumeThreadBtn.click()
+    resumeThreadBtn.click()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(resumed.length, 1)
+    assert.deepEqual(resumed[0], { agent: 'codex', resumeSessionId: 'native-child-live' })
+
+    resumeWorktreeBtn.click()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.deepEqual(worktreeResumed[0], {
+      agent: 'codex',
+      resumeSessionId: 'native-child-live',
+      title: 'Live Child'
+    })
+
+    // Partial workspace creation surfaces feedback badge with status attribute.
+    const feedbackBadge = container.findOne((el) => el.className === 'sc-tree-action-feedback')
+    assert.ok(feedbackBadge)
+    assert.equal(feedbackBadge.getAttribute('data-feedback'), 'partial-workspace-created')
+    assert.match(feedbackBadge.textContent, /agent failed to start/)
+  })
+
+  it('unlocks buttons and renders feedback on the latest DOM when a poll re-renders during an in-flight resume action', async () => {
+    const doc = makeFakeDocument()
+    const container = new FakeElement('div')
+    const view = createTasksAndThreadsView(doc)
+
+    let resolveAction: ((res: { ok: boolean; status: 'failed'; error: string }) => void) | undefined
+    const helpers: Parameters<typeof view.render>[2] = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {},
+      resumeInNewWorktree: async () =>
+        new Promise((resolve) => {
+          resolveAction = resolve
+        })
+    }
+
+    const makeSnap = (version: number): BlockSnapshot<TasksAndThreadsData> => ({
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-1::lead',
+      generation: 1,
+      version,
+      updatedAt: 1000 + version * 1000,
+      data: {
+        currentTask: null,
+        sideChats: null,
+        threadTree: {
+          depth: 1,
+          truncated: false,
+          ancestors: [],
+          current: {
+            sessionId: 'lead',
+            title: 'Lead',
+            state: 'working',
+            kind: 'session',
+            isCurrent: true,
+            children: [
+              {
+                sessionId: 'child-1',
+                resumeSessionId: 'native-child-1',
+                agent: 'codex',
+                canResume: true,
+                title: 'Child',
+                state: 'working',
+                kind: 'session',
+                isCurrent: false,
+                children: []
+              }
+            ]
+          }
+        }
+      }
+    })
+
+    view.render(container as unknown as HTMLElement, makeSnap(1), helpers)
+    const btn1 = container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')!
+    btn1.click()
+
+    // Simulate a poll re-rendering the same scopeKey while the action is still in flight.
+    view.render(container as unknown as HTMLElement, makeSnap(2), helpers)
+    const btn2WhileBusy = container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')!
+    assert.equal(btn2WhileBusy.getAttribute('disabled'), 'true')
+
+    // Action settles with failure -> latest rendered DOM unlocks button and surfaces feedback badge.
+    resolveAction!({ ok: false, status: 'failed', error: 'Worktree denied' })
+    await new Promise((r) => setTimeout(r, 10))
+
+    const btn2After = container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')!
+    assert.equal(btn2After.getAttribute('disabled'), null)
+    const feedback = container.findOne((el) => el.className === 'sc-tree-action-feedback')
+    assert.ok(feedback)
+    assert.equal(feedback.textContent, 'Worktree denied')
+  })
+
+  it('applies unified sc-inline-toggle and sc-icon-btn classes to fold toggles and row action buttons', () => {
+    const doc = makeFakeDocument()
+    const container = new FakeElement('div')
+    const view = createTasksAndThreadsView(doc)
+    const helpers: Parameters<typeof view.render>[2] = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    }
+
+    const sideItems = Array.from({ length: 6 }, (_, i) => ({
+      id: `chat-${i}`,
+      title: `Chat ${i}`,
+      agent: 'codex',
+      state: 'done' as const,
+      stateStartedAt: i,
+      sessionId: `chat-${i}`,
+      terminalId: null,
+      canResume: true,
+      resumeSessionId: `native-chat-${i}`
+    }))
+
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'tasks-and-threads',
+        status: 'ready',
+        scopeKey: 'local::ws-1::classes',
+        generation: 1,
+        version: 1,
+        updatedAt: 1000,
+        data: {
+          currentTask: null,
+          sideChats: { items: sideItems, totalCount: 6, truncated: false },
+          threadTree: {
+            depth: 4,
+            ancestors: [
+              { sessionId: 'a1', title: 'A1' },
+              { sessionId: 'a2', title: 'A2' },
+              { sessionId: 'a3', title: 'A3' }
+            ],
+            current: {
+              sessionId: 'cur',
+              title: 'Current',
+              state: 'working',
+              kind: 'session',
+              isCurrent: true,
+              children: [
+                {
+                  sessionId: 'done-child',
+                  resumeSessionId: 'native-done-child',
+                  agent: 'codex',
+                  canResume: true,
+                  title: 'Done Child',
+                  state: 'done',
+                  kind: 'session',
+                  isCurrent: false,
+                  children: []
+                }
+              ]
+            }
+          }
+        }
+      },
+      helpers
+    )
+
+    const ancestorsToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-ancestors')!
+    const completedToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')!
+    assert.ok(ancestorsToggle.className.includes('sc-inline-toggle'))
+    assert.ok(completedToggle.className.includes('sc-inline-toggle'))
+
+    completedToggle.click()
+    const rowActionBtns = container.findAll((el) => el.className.includes('sc-row-action-btn'))
+    assert.ok(rowActionBtns.length > 0)
+    for (const btn of rowActionBtns) {
+      assert.ok(btn.className.includes('sc-icon-btn'))
+    }
+  })
+
+  it('keeps full L1->L4 tree structure intact when viewing an L3 leaf page with siblings and cousins (zero Side chats)', async () => {
+    const dir = makeTempDir('tt-l3-full-tree-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createFullSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+      const wsId = 'ws-tree-demo'
+      const insChat = sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+      const insRec = sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+      const insTask = odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+
+      for (const [sid, title] of [
+        ['sess-l1', 'Team Leader'],
+        ['sess-l2-a', 'Subthread L2-A'],
+        ['sess-l2-b', 'Subthread L2-B'],
+        ['sess-l3-a1', 'Subthread L3-A1'],
+        ['sess-l3-a2', 'Subthread L3-A2'],
+        ['sess-l4-a1a', 'Subthread L4-A1a']
+      ] as const) {
+        insChat.run(sid, wsId, 'ep-1', 1, 0)
+        insRec.run(sid, JSON.stringify({ conversationName: title, location: { workspaceId: wsId } }))
+      }
+
+      const edges = [
+        ['d-2a', 'sess-l1', 'sess-l2-a', 'Subthread L2-A'],
+        ['d-2b', 'sess-l1', 'sess-l2-b', 'Subthread L2-B'],
+        ['d-3a1', 'sess-l2-a', 'sess-l3-a1', 'Subthread L3-A1'],
+        ['d-3a2', 'sess-l2-a', 'sess-l3-a2', 'Subthread L3-A2'],
+        ['d-4a1a', 'sess-l3-a1', 'sess-l4-a1a', 'Subthread L4-A1a']
+      ] as const
+      for (const [did, parent, child, title] of edges) {
+        insTask.run(`t-${did}`, title, title)
+        insDc.run(did, `t-${did}`, parent, child, 'dispatched')
+        insWd.run(did, wsId, 'ready')
+      }
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: null, title: 'Subthread L2-B', agent: 'antigravity', state: 'done', stateStartedAt: 10, sessionId: 'sess-l2-b' },
+            { terminalId: null, title: 'Subthread L3-A1', agent: 'antigravity', state: 'done', stateStartedAt: 20, sessionId: 'sess-l3-a1' },
+            { terminalId: null, title: 'Subthread L4-A1a', agent: 'antigravity', state: 'done', stateStartedAt: 30, sessionId: 'sess-l4-a1a' }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+
+      // Viewing the L3 leaf page `sess-l3-a2` MUST still anchor the tree at L1 `sess-l1`
+      // with L2-A, L2-B, L3-A1, L3-A2 (isCurrent=true), and L4-A1a intact and sideChats=null!
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-l3-a2', sessionTitle: 'Subthread L3-A2' })))
+      assert.equal(res.status, 'ready')
+      assert.equal(res.data?.sideChats, null)
+      const tree = res.data?.threadTree
+      assert.ok(tree)
+      assert.equal(tree.depth, 3)
+      assert.equal(tree.ancestors.length, 0)
+      assert.equal(tree.roots?.length, 1)
+      assert.equal(tree.current.sessionId, 'sess-l1')
+      assert.equal(tree.current.isCurrent, undefined)
+
+      const l2a = tree.current.children.find((c) => c.sessionId === 'sess-l2-a')
+      const l2b = tree.current.children.find((c) => c.sessionId === 'sess-l2-b')
+      assert.ok(l2a)
+      assert.ok(l2b)
+      const l3a1 = l2a.children.find((c) => c.sessionId === 'sess-l3-a1')
+      const l3a2 = l2a.children.find((c) => c.sessionId === 'sess-l3-a2')
+      assert.ok(l3a1)
+      assert.ok(l3a2)
+      assert.equal(l3a2.isCurrent, true)
+      assert.ok(l3a1.children.find((c) => c.sessionId === 'sess-l4-a1a'))
+      collector.dispose?.()
     } finally {
       sdb.close()
       odb.close()

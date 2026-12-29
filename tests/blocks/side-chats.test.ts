@@ -11,14 +11,18 @@ import { createTasksAndThreadsCollector } from '../../src/blocks/tasks-and-threa
 import {
   AGENTS_LIST_HOST_CAP,
   collectSideChats,
+  isSelectorNotFoundError,
+  listWorkspaceAgentsWithFallback,
   MAX_STORED_SIDE_CHATS,
   type SideChatsHostAdapter
 } from '../../src/blocks/tasks-and-threads/side-chats-collector.ts'
-import type {
-  AgentListEntry,
-  CurrentTaskData,
-  TasksAndThreadsData,
-  ThreadTreeData
+import {
+  isResumeSupportedAgent,
+  SUPPORTED_RESUME_AGENTS,
+  type AgentListEntry,
+  type CurrentTaskData,
+  type TasksAndThreadsData,
+  type ThreadTreeData
 } from '../../src/blocks/tasks-and-threads/types.ts'
 import {
   createTasksAndThreadsView,
@@ -370,7 +374,7 @@ describe('createTasksAndThreadsCollector', () => {
     assert.deepEqual(empty, { status: 'hidden', data: null })
   })
 
-  it('isolates sub-collector failures and keeps sibling sideChats intact as degraded', async () => {
+  it('isolates sub-collector failures and keeps sibling threadTree roots intact as degraded', async () => {
     const { adapter } = makeHost([
       {
         terminalId: 't-2',
@@ -395,9 +399,10 @@ describe('createTasksAndThreadsCollector', () => {
     assert.ok(result.degradedReason?.includes('Current Task'))
     assert.ok(result.data)
     assert.equal(result.data.currentTask, null)
-    assert.equal(result.data.threadTree, null)
-    assert.equal(result.data.sideChats?.items.length, 1)
-    assert.equal(result.data.sideChats?.items[0]?.state, 'waiting')
+    assert.equal(result.data.sideChats, null)
+    const peerNode = result.data.threadTree?.roots?.find((r) => r.sessionId === 'sess-peer')
+    assert.ok(peerNode)
+    assert.equal(peerNode?.state, 'waiting')
     assert.equal(result.data.subErrors?.currentTask, 'sqlite schema mismatch')
 
     // When all subsections fail with no data, return status: 'error' so FaultIsolator trips circuit breaker.
@@ -451,66 +456,218 @@ describe('createTasksAndThreadsCollector', () => {
     assert.deepEqual(result.data, {
       currentTask,
       sideChats: null,
-      threadTree
+      threadTree: {
+        depth: 2,
+        ancestors: [
+          {
+            sessionId: 'sess-root',
+            title: 'Parent session',
+            terminalId: null,
+            agent: null,
+            resumeSessionId: null,
+            canResume: false
+          }
+        ],
+        current: {
+          sessionId: 'sess-current',
+          title: 'Current session',
+          state: 'working',
+          isCurrent: true,
+          isOpen: true,
+          lastActiveAt: null,
+          kind: 'session',
+          terminalId: null,
+          agent: 'codex',
+          resumeSessionId: null,
+          canResume: false,
+          children: []
+        }
+      }
     })
+  })
+
+  it('validates the 26 supported resume agents and populates SideChatItem resume metadata', async () => {
+    assert.equal(SUPPORTED_RESUME_AGENTS.length, 26)
+    assert.equal(isResumeSupportedAgent('codex'), true)
+    assert.equal(isResumeSupportedAgent('claude'), true)
+    assert.equal(isResumeSupportedAgent('hermes'), true)
+    assert.equal(isResumeSupportedAgent('Claude'), true)
+    assert.equal(isResumeSupportedAgent('unknown-agent'), false)
+    assert.equal(isResumeSupportedAgent(null), false)
+
+    const { adapter } = makeHost([
+      {
+        terminalId: 't-1',
+        title: 'Supported chat',
+        agent: 'codex',
+        state: 'working',
+        stateStartedAt: 100,
+        sessionId: 'native-1'
+      },
+      {
+        terminalId: 't-2',
+        title: 'Unsupported chat',
+        agent: 'custom-cli',
+        state: 'done',
+        stateStartedAt: 90,
+        sessionId: 'native-2'
+      }
+    ])
+
+    const result = await collectSideChats(adapter, makeScope())
+    assert.ok(result)
+    assert.equal(result.items[0]?.resumeSessionId, 'native-1')
+    assert.equal(result.items[0]?.canResume, true)
+    assert.equal(result.items[1]?.resumeSessionId, 'native-2')
+    assert.equal(result.items[1]?.canResume, false)
+  })
+
+  it('falls back to listAgents() on remote/unindexed selector_not_found and hides quietly when unavailable', async () => {
+    const selectorErr = Object.assign(new Error('Workspace not indexed'), {
+      code: 'selector_not_found'
+    })
+    const actionErr = Object.assign(new Error('Remote RPC action_failed'), {
+      code: 'action_failed'
+    })
+    assert.equal(isSelectorNotFoundError(selectorErr), true)
+    assert.equal(isSelectorNotFoundError(actionErr), false)
+
+    // Case 1: remote workspace where listAgents(workspaceId) throws selector_not_found
+    // and parameterless listAgents() succeeds (filtering out other workspaces when tagged).
+    const calls1: Array<string | undefined> = []
+    const fallbackOkHost: SideChatsHostAdapter = {
+      async listAgents(workspaceId) {
+        calls1.push(workspaceId)
+        if (workspaceId) {
+          throw selectorErr
+        }
+        return [
+          {
+            terminalId: 't-other',
+            title: 'Other workspace',
+            agent: 'codex',
+            state: 'working',
+            stateStartedAt: 200,
+            sessionId: 'native-other',
+            workspaceId: 'ws-other'
+          } as AgentListEntry,
+          {
+            terminalId: 't-remote',
+            title: 'Remote peer',
+            agent: 'claude',
+            state: 'done',
+            stateStartedAt: 100,
+            sessionId: 'native-remote'
+          }
+        ]
+      }
+    }
+
+    const remoteScope = makeScope({ isRemote: true, hostConfirmedLocal: false })
+    const list1 = await listWorkspaceAgentsWithFallback(fallbackOkHost, remoteScope)
+    assert.deepEqual(calls1, ['ws-alpha', undefined])
+    assert.equal(list1?.length, 1)
+    assert.equal(list1?.[0]?.sessionId, 'native-remote')
+
+    // Case 2: remote workspace where both calls fail -> quietly hidden (never red error).
+    const bothFailCollector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        async listAgents(workspaceId) {
+          throw workspaceId ? actionErr : new Error('remote offline')
+        }
+      }
+    })
+    const hiddenRes = await bothFailCollector.collect(makeContext(remoteScope))
+    assert.deepEqual(hiddenRes, { status: 'hidden', data: null })
+
+    // Case 3: local unindexed workspace throwing selector_not_found falls back quietly.
+    const unindexedLocalCollector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        async listAgents(workspaceId) {
+          if (workspaceId) {
+            throw selectorErr
+          }
+          return []
+        }
+      }
+    })
+    const localHiddenRes = await unindexedLocalCollector.collect(makeContext(makeScope()))
+    assert.deepEqual(localHiddenRes, { status: 'hidden', data: null })
   })
 })
 
 describe('createTasksAndThreadsView', () => {
-  it('maps blocked/waiting to Waiting, working to Working, done to Done, and toggles >5 items', () => {
+  it('renders unified multi-root Thread Tree with states, Fork badge, and closed toggle (no Side chats)', () => {
     const { doc, createContainer } = createFakeDocument()
     const container = createContainer()
     const view = createTasksAndThreadsView(doc)
 
-    const items = [
-      { id: 'c1', title: 'blocked-chat', agent: 'claude', state: 'waiting' as const, stateStartedAt: 8, sessionId: 's1', terminalId: 't1' },
-      { id: 'c2', title: 'work-chat', agent: 'codex', state: 'working' as const, stateStartedAt: 7, sessionId: 's2', terminalId: 't2' },
-      { id: 'c3', title: 'done-chat', agent: 'gemini', state: 'done' as const, stateStartedAt: 6, sessionId: 's3', terminalId: 't3' },
-      { id: 'c4', title: 'extra-4', agent: 'codex', state: 'done' as const, stateStartedAt: 5, sessionId: 's4', terminalId: 't4' },
-      { id: 'c5', title: 'extra-5', agent: 'codex', state: 'done' as const, stateStartedAt: 4, sessionId: 's5', terminalId: 't5' },
-      { id: 'c6', title: 'extra-6', agent: 'codex', state: 'done' as const, stateStartedAt: 3, sessionId: 's6', terminalId: 't6' },
-      { id: 'c7', title: 'extra-7', agent: 'codex', state: 'done' as const, stateStartedAt: 2, sessionId: 's7', terminalId: 't7' },
-      { id: 'c8', title: 'extra-8', agent: 'codex', state: 'done' as const, stateStartedAt: 1, sessionId: 's8', terminalId: 't8' }
-    ]
+    const root1 = {
+      sessionId: 's1',
+      title: 'root-chat',
+      state: 'working' as const,
+      isCurrent: true,
+      isOpen: true,
+      kind: 'session' as const,
+      children: [
+        {
+          sessionId: 's2',
+          title: 'forked-child',
+          state: 'waiting' as const,
+          isOpen: true,
+          isFork: true,
+          forkedFromTitle: 'root-chat',
+          kind: 'session' as const,
+          children: []
+        },
+        {
+          sessionId: 's3',
+          title: 'closed-child',
+          state: 'done' as const,
+          isOpen: false,
+          kind: 'session' as const,
+          children: []
+        }
+      ]
+    }
+    const root2 = {
+      sessionId: 's4',
+      title: 'peer-root',
+      state: 'done' as const,
+      isOpen: true,
+      kind: 'session' as const,
+      children: []
+    }
 
     view.render(
       container as unknown as HTMLElement,
       makeSnapshot({
         currentTask: null,
-        sideChats: { items, totalCount: 8, truncated: true },
-        threadTree: null
+        sideChats: null,
+        threadTree: { depth: 1, ancestors: [], current: root1, roots: [root1, root2], truncated: true }
       }),
       dummyHelpers
     )
 
-    // No divider when only upper group is present.
+    // No Side chats section and no divider when only Thread Tree is present.
+    assert.equal(container.findOne((el) => el.getAttribute('data-section') === 'side-chats'), null)
     assert.equal(container.findOne((el) => el.tagName === 'HR'), null)
-    // Truncated badge present on header.
     assert.equal(container.findOne((el) => el.className.includes('sc-truncated-indicator'))?.textContent, '+')
 
-    const initialRows = container.findAll((el) => el.className === 'sc-side-chat-row')
-    assert.equal(initialRows.length, SIDE_CHATS_COLLAPSED_LIMIT)
-    assert.equal(initialRows[0]?.findOne((el) => el.className.includes('sc-dot-waiting')) !== null, true)
-    assert.equal(initialRows[0]?.findOne((el) => el.className === 'sc-side-chat-state')?.textContent, 'Waiting')
-    assert.equal(initialRows[1]?.findOne((el) => el.className.includes('sc-dot-working')) !== null, true)
-    assert.equal(initialRows[1]?.findOne((el) => el.className === 'sc-side-chat-state')?.textContent, 'Working')
-    assert.equal(initialRows[2]?.findOne((el) => el.className.includes('sc-dot-done')) !== null, true)
-    assert.equal(initialRows[2]?.findOne((el) => el.className === 'sc-side-chat-state')?.textContent, 'Done')
+    // Fork badge renders on forked node inside Thread Tree.
+    assert.ok(container.findOne((el) => el.className === 'sc-fork-badge'))
+    // Both roots + open child visible initially (closed child folded).
+    assert.equal(container.findAll((el) => el.className.includes('sc-tree-row')).length, 3)
+    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')
+    assert.equal(toggle?.textContent, 'Show 1 closed')
 
-    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')
-    assert.ok(toggle)
-    assert.equal(toggle.textContent, 'Show 3 more')
-
-    toggle.click()
-    assert.equal(container.findAll((el) => el.className === 'sc-side-chat-row').length, 8)
-    const collapseBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')
-    assert.equal(collapseBtn?.textContent, 'Show less')
-
-    collapseBtn?.click()
-    assert.equal(container.findAll((el) => el.className === 'sc-side-chat-row').length, SIDE_CHATS_COLLAPSED_LIMIT)
+    toggle?.click()
+    assert.equal(container.findAll((el) => el.className.includes('sc-tree-row')).length, 4)
+    const collapseBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')
+    assert.equal(collapseBtn?.textContent, 'Hide closed')
   })
 
-  it('escapes HTML/script characters in titles via textContent and preserves sibling degraded banner on toggle', () => {
+  it('escapes HTML/script characters in Thread Tree titles via textContent and preserves sibling degraded banner on toggle', () => {
     const { doc, createContainer } = createFakeDocument()
     const container = createContainer()
     const banner = doc.createElement('div')
@@ -520,25 +677,31 @@ describe('createTasksAndThreadsView', () => {
 
     const xssTitle = '<script>alert("xss")</script> & <b>bold</b>'
     const view = createTasksAndThreadsView(doc)
+    const rootNode = {
+      sessionId: 's-0',
+      title: xssTitle,
+      state: 'working' as const,
+      isCurrent: true,
+      isOpen: true,
+      kind: 'session' as const,
+      children: [
+        {
+          sessionId: 's-closed',
+          title: 'closed-branch',
+          state: 'done' as const,
+          isOpen: false,
+          kind: 'session' as const,
+          children: []
+        }
+      ]
+    }
     view.render(
       container as unknown as HTMLElement,
       makeSnapshot(
         {
           currentTask: null,
-          sideChats: {
-            items: Array.from({ length: 6 }, (_, i) => ({
-              id: `c-${i}`,
-              title: i === 0 ? xssTitle : `chat-${i}`,
-              agent: 'codex',
-              state: 'working' as const,
-              stateStartedAt: 10 - i,
-              sessionId: `s-${i}`,
-              terminalId: `t-${i}`
-            })),
-            totalCount: 6,
-            truncated: false
-          },
-          threadTree: null
+          sideChats: null,
+          threadTree: { depth: 1, ancestors: [], current: rootNode, roots: [rootNode] }
         },
         { status: 'degraded', degradedReason: 'Current Task unavailable' }
       ),
@@ -547,11 +710,11 @@ describe('createTasksAndThreadsView', () => {
 
     assert.equal(container.findOne((el) => el.tagName === 'SCRIPT'), null)
     assert.equal(container.findOne((el) => el.tagName === 'B'), null)
-    const titleEl = container.findOne((el) => el.className === 'sc-side-chat-title')
+    const titleEl = container.findOne((el) => el.className === 'sc-tree-title')
     assert.equal(titleEl?.textContent, xssTitle)
     assert.equal(titleEl?.getAttribute('title'), xssTitle)
 
-    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')
+    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')
     toggle?.click()
     assert.equal(container.findOne((el) => el.className === 'sc-block-degraded')?.textContent, 'Current Task unavailable')
   })
@@ -613,7 +776,8 @@ describe('createTasksAndThreadsView', () => {
 
     const taskToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
     assert.ok(taskToggle)
-    assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 0)
+    // Collapsed by default: shows only the 1 active in_progress step preview.
+    assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 1)
     taskToggle.click()
     assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 2)
   })

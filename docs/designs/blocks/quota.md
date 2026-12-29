@@ -2,7 +2,7 @@
 status: active
 ---
 
-# 区块 5 设计：Quota（Provider 额度与重置）
+# 区块 5 设计：AI Provider（Provider 额度与重置）
 
 所属整体设计：[Summary Card 整体设计](../summary-card.md)
 
@@ -12,19 +12,21 @@ status: active
 
 ## 呈现内容与交互设计
 
-- **账号归属诚实口径**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，第一版明确展示「本机当前活跃账户的 Provider 额度」，卡片头部标明 `[Provider · 套餐]` 与当前活跃账户简称（仅当未来可可靠关联会话账户时才标明归属当前 thread，避免同 Provider 多账户误导）。
-- **头部行**：左侧显示 `[Provider · 套餐]` 与当前活跃账户标识，右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`），切换状态持久化至插件 `storage`。
-- **统一单行紧凑横条样式（百分比窗口型 Provider）**：
-  - 每条窗口（如 5h 短周期、7d 周额度或 Antigravity 多模型分组桶）以单行三列（固定标签列 + 弹性进度条列 + 固定数值列）复用 `src/panel/components/meter-bar.ts`，与 `CPU`、`Memory`、`Disk` 保持一致的左右对齐风格。
-  - 对过长的模型分组名做可读缩写（例如 `Gemini Models · Five Hour` → `Gemini 5h`、`Gemini Models · Weekly` → `Gemini 7d`、`Claude and GPT models · Five Hour` → `Claude/GPT 5h`、`Claude and GPT models · Weekly` → `Claude/GPT 7d`），确保单行内不被挤压且完整原名保留在悬停 tooltip 与 `aria-label` 中。
-  - 横条填充长度表示用量占比，按所选模式显示「还剩多少」或「已用多少」。
-  - 横条上的竖线 `|` 表示当前周期的时间倒计时刻度，行尾右对齐展示百分比与周期重置倒计时（如 `78% · 3d 18h`）；悬停显示完整分组名、精确重置时刻与数据更新时间。
+- **账号归属与精简脚注**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，卡片头部标明 Provider 图标、名称与套餐及完整当前活跃账户标识；本机正常态不再在底部重复渲染多余的 `Local active account` 文字（仅在缓存过期 `Stale` 或远程降级时展示提示）。
+- **区块标题、原生比例 16×16 彩色图标与磨砂账号隐私保护（2026-12-29 调整）**：
+  - 区块展示标题由 `Quota` 改为 **`AI Provider`**（内部 `blockId` 保持 `quota` 不变）。
+  - 左侧直接使用与 Orca 原生 `AgentIcon` 完全一致的 `16×16` 品牌图标（Claude、Codex、Copilot、Grok、OpenCode Go 采用官方原生矢量路径，Antigravity、Gemini、Cursor、DeepSeek、Kimi、MiniMax、Mistral Vibe、ZCode、Muse 采用内联 64×64 原生 PNG data URI，零外链请求）+ `Provider · 套餐` + **默认自然高斯模糊的无框账号文字**（无背景底框、无生硬裁切边缘，未点击不泄露原始邮箱提示；点击清晰显示并保持悬停可见，鼠标移开或失焦立即恢复模糊）；右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`）与带防抖手动刷新按钮，切换状态持久化至插件 `storage`。
+- **统一单行紧凑横条样式（2026-12-29 调整）**：
+  - 每条窗口以单行三列（固定标签列 + 弹性进度条列 + 定宽数值列）复用 `src/panel/components/meter-bar.ts`，与 `Host` 指标保持一致的左右对齐风格。
+  - **窗口排序与大写规范**：固定将 `5H` 放在上方、`7D` 放在下方，周期标签统一大写（例如 `5H`、`7D`；多模型分组桶缩写同步大写，如 `Gemini 5H`、`Gemini 7D`、`Claude/GPT 5H`、`Claude/GPT 7D`，完整原名保留在 tooltip 与 `aria-label` 中）。
+  - **右侧定宽垂直对齐与时间单位大小写**：行尾拆为固定宽度的「百分比子列」与固定宽度的「倒计时子列」（即使 100% 无倒计时也不让百分比漂移到最右侧），确保上下行垂直对齐；时间单位固定 **`D` 与 `H` 大写、`m` 保持小写**（例如 `1D 17H`、`3H 54m`、`28m`）。
+  - 横条填充长度表示用量占比，按所选模式显示「还剩多少」或「已用多少」；横条上的竖线 `|` 表示当前周期的时间倒计时刻度，悬停显示完整分组名、精确重置时刻与数据更新时间。
 - **手动重置券只读提示**：当当前 Provider 返回可用重置券（如 `Codex` 的 `rateLimitResetCredits.availableCount > 0` 或 `Antigravity` 预留只读提示）时，在额度区底部追加一行只读提示；无券时隐藏，不放写入按钮。
 - **无单 thread 回退与降级**：
   - 当聚焦终端/文件编辑器或处于本机整工作区视图而无单一 `agent` 时，优先回退展示当前工作区 `agents.list` 中最近活跃的 Provider；若工作区无对话，则展示本机已有数据的活跃 Provider 紧凑汇总。
   - 预付费余额型（如 `DeepSeek`）或 API Key 按量计费型自动切换为余额或当日估算花费文本行。
   - 未接入 Orca 额度系统的其他 Agent 诚实提示 `Quota not supported by Orca` 或自动收起，不自研第三方采集器。
-  - 处于远程配对工作区时诚实提示 `Unavailable for remote account`，绝不拿本机账号额度冒充远程账号。
+  - 处于远程配对工作区时展示单行安静提示 `Unavailable for remote account`，不渲染重复警告框与无效 `Retry` 按钮，绝不拿本机账号额度冒充远程账号。
 - **交互**：点击 `[Remaining]` / `[Used]` 即时在前端切换口径，不触发网络请求；提供带防抖的单区块手动刷新按钮。
 
 ## 数据来源评估（原则 1）
@@ -52,33 +54,33 @@ status: active
 ## 状态示意
 
 ```text
-# Antigravity（剩余模式，多模型分组桶）
+# Antigravity（剩余模式，Orca 原生 16x16 图标 + 无框高斯模糊账号 + 5H/7D 定宽对齐）
 +--------------------------------------------------+
-| QUOTA                                            |
-| [Antigravity] Account A              [Remaining] |
-| Gemini 5h  [==============|-]       95% · 3h 54m |
-| Gemini 7d  [===========|----]       78% · 3d 18h |
-| 3P 5h      [================]      100%          |
-| 3P 7d      [=============|--]       87% · 1d 20h |
+| AI Provider                                      |
+| <native> Antigravity  ░░░░░░░░░░░   [Remaining]↻ |
+| Gemini 5H      [============|-]   95% ·  3H 54m  |
+| Gemini 7D      [=========|----]   78% ·  3D 18H  |
+| Claude/GPT 5H  [==============]  100%            |
+| Claude/GPT 7D  [===========|--]   87% ·  1D 20H  |
 +--------------------------------------------------+
 
-# Claude（已用模式）
+# Claude（剩余模式，官方矢量星芒图标 + 无框高斯模糊账号）
 +--------------------------------------------------+
-| QUOTA                                            |
-| [Claude · Pro] Account B                  [Used] |
-| 5h         [=--------------|-]       3% · 4h 12m |
-| Weekly     [========|--------]      54% · 2d 05h |
+| AI Provider                                      |
+| <native> Claude · Pro ░░░░░░░░░░░   [Remaining]↻ |
+| 5H             [==============]  100%            |
+| 7D             [======|-------]   46% ·  1D 17H  |
 +--------------------------------------------------+
 
 # Codex（含手动重置券只读提示）
 +--------------------------------------------------+
-| QUOTA                                            |
-| [Codex · ProLite] Account C          [Remaining] |
-| Weekly     [===============|-]      97% · 6d 14h |
-| Reset credits: 1 available (expires in 12d)      |
+| AI Provider                                      |
+| <native> Codex · Pro  ░░░░░░░░░░░   [Remaining]↻ |
+| 7D             [=============|-]  97% ·  6D 14H  |
+| Reset credits: 1 available (expires in 12D)      |
 +--------------------------------------------------+
 ```
 
 ## 待确认项
 
-- 无（已确认默认处于「剩余」模式，并默认透传 Orca 原生 14 家 Provider）。
+- 无（保持专注当前活跃 Provider，不增加头部切 Provider 交互，见 [UI 呈现与整体交互设计](../ui-and-interaction.md)）。

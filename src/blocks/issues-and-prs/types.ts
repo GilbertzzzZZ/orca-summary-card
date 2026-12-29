@@ -88,6 +88,7 @@ export interface PrItemViewModel {
   readonly title: string | null
   readonly state: PrState | null
   readonly ciStatus: CiStatus | null
+  readonly commentCount: number | null
   readonly url: string | null
   readonly createdAt: string | null
   readonly updatedAt: string | null

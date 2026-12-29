@@ -46,6 +46,7 @@ export interface IssuesAndPrsCollectorOptions {
     scope: ActiveScope,
     options?: { readonly signal?: AbortSignal }
   ) => Promise<readonly NormalizedReference[]>
+  readonly getBranchPrReferences?: (workspaceId: string) => readonly NormalizedReference[]
   readonly getReadCount?: (readKey: string) => number | undefined
   readonly pollIntervalMs?: number
   readonly timeoutMs?: number
@@ -184,6 +185,7 @@ function toPrViewModel(
       title: meta.title,
       state: meta.state,
       ciStatus: meta.ciStatus,
+      commentCount: meta.commentCount,
       url: ref.url ? (meta.url || ref.url) : null,
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
@@ -200,6 +202,7 @@ function toPrViewModel(
     title: ref.title,
     state: null,
     ciStatus: null,
+    commentCount: null,
     url: ref.url,
     createdAt: null,
     updatedAt: null,
@@ -237,13 +240,44 @@ export function createIssuesAndPrsCollector(
 
       if (scope.isRemote || !scope.hostConfirmedLocal) {
         return {
-          status: 'degraded',
-          data: null,
-          degradedReason: 'Remote workspace references unavailable'
+          status: 'hidden',
+          data: null
         }
       }
 
-      const references = await readRefs(scope, { signal })
+      const nativeReferences = await readRefs(scope, { signal })
+      const branchPrReferences = options.getBranchPrReferences
+        ? options.getBranchPrReferences(scope.workspaceId)
+        : []
+      const seenPrKeys = new Set<string>()
+      for (const ref of nativeReferences) {
+        if (ref.kind === 'pr' && ref.githubRef) {
+          seenPrKeys.add(
+            makeGitHubItemKey(
+              ref.githubRef.owner,
+              ref.githubRef.repo,
+              'pr',
+              ref.githubRef.number
+            )
+          )
+        }
+      }
+      const references: NormalizedReference[] = [...nativeReferences]
+      for (const branchRef of branchPrReferences) {
+        if (branchRef.kind !== 'pr' || !branchRef.githubRef) {
+          continue
+        }
+        const key = makeGitHubItemKey(
+          branchRef.githubRef.owner,
+          branchRef.githubRef.repo,
+          'pr',
+          branchRef.githubRef.number
+        )
+        if (!seenPrKeys.has(key)) {
+          seenPrKeys.add(key)
+          references.push(branchRef)
+        }
+      }
       const issueRefs = references.filter((ref) => ref.kind === 'issue')
       const prRefs = references.filter((ref) => ref.kind === 'pr')
 

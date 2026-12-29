@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, it } from 'node:test'
@@ -228,7 +228,8 @@ class FakeElement {
 
 function makeFakeDocument(): Document {
   return {
-    createElement: (tag: string) => new FakeElement(tag) as unknown as HTMLElement
+    createElement: (tag: string) => new FakeElement(tag) as unknown as HTMLElement,
+    createElementNS: (_ns: string, tag: string) => new FakeElement(tag) as unknown as Element
   } as unknown as Document
 }
 
@@ -389,7 +390,7 @@ describe('Block 2: workspace-repos git-inspector', () => {
     assert.equal(result.stdout.trim(), 'true')
   })
 
-  it('passes --untracked-files=no to git status, avoids local ref shadowing, and keeps main default when ahead > 0', async () => {
+  it('passes --untracked-files=normal to git status, parses working-tree counters, avoids local ref shadowing, and keeps main default when ahead > 0', async () => {
     const { repoDir } = initRepoWithOriginMain('acme-ref-shadow')
 
     // Create an unpushed commit on main so ahead === 1, and a conflicting local branch named origin/main.
@@ -397,6 +398,8 @@ describe('Block 2: workspace-repos git-inspector', () => {
     writeFileSync(path.join(repoDir, 'app.txt'), 'line 1\nline 2\nline 3\nunpushed\n', 'utf8')
     git(repoDir, ['add', 'app.txt'])
     git(repoDir, ['commit', '-m', 'unpushed on main'])
+    // Add one untracked file to verify workingTree.untracked counter.
+    writeFileSync(path.join(repoDir, 'scratch.txt'), 'untracked\n', 'utf8')
     // Create a local branch literally named `origin/main` pointing at HEAD (ahead=0 if shadowed).
     git(repoDir, ['branch', 'origin/main', 'HEAD'])
     assert.notEqual(git(repoDir, ['rev-parse', 'HEAD']), baseSha)
@@ -416,9 +419,9 @@ describe('Block 2: workspace-repos git-inspector', () => {
       seenCommands.some(
         (cmd) =>
           cmd[0] === 'status' &&
-          cmd.includes('--untracked-files=no')
+          cmd.includes('--untracked-files=normal')
       ),
-      'git status must include --untracked-files=no'
+      'git status must include --untracked-files=normal'
     )
     assert.ok(
       seenCommands.some(
@@ -431,6 +434,7 @@ describe('Block 2: workspace-repos git-inspector', () => {
     assert.equal(status.behind, 0)
     assert.equal(status.isDefaultBranch, true)
     assert.equal(status.diffBaselineLabel, 'uncommitted')
+    assert.equal(status.workingTree?.untracked, 1)
   })
 
   it('extracts GitHub owner/repo slug from local HTTPS and SSH remotes and returns null otherwise', async () => {
@@ -681,7 +685,7 @@ describe('Block 2: workspace-repos discovery', () => {
 })
 
 describe('Block 2: workspace-repos collector & view', () => {
-  it('hides when no workspace or no git repos, and degrades remote workspace without running git', async () => {
+  it('hides when no workspace or nameless empty folder, returns quiet ready state for remote workspaces and pure folders with workspaceName', async () => {
     let gitCalls = 0
     const collector = createWorkspaceReposCollector({
       discoverRepos: async () => [
@@ -714,17 +718,80 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(noWorkspace.data, null)
 
     const remoteResult = await collector.collect(
-      makeCollectContext(makeScope({ isRemote: true, hostConfirmedLocal: false }))
+      makeCollectContext(
+        makeScope({
+          isRemote: true,
+          hostConfirmedLocal: false,
+          sessionId: 'sess-remote',
+          sessionTitle: 'Remote chat',
+          agent: 'codex'
+        })
+      )
     )
-    assert.equal(remoteResult.status, 'degraded')
-    assert.equal(remoteResult.data, null)
+    assert.equal(remoteResult.status, 'ready')
+    assert.equal(remoteResult.degradedReason, undefined)
+    assert.deepEqual(remoteResult.data, {
+      workspaceId: 'ws-acme-1',
+      workspaceName: 'acme-app',
+      chatTitle: null,
+      sessionId: null,
+      agent: null,
+      totalCount: 0,
+      primary: null,
+      additional: [],
+      additionalExpanded: false,
+      isRemote: true,
+      remoteNote: 'Local repository inspection unavailable for remote workspace'
+    })
     assert.equal(gitCalls, 0)
 
     const noReposCollector = createWorkspaceReposCollector({
       discoverRepos: async () => []
     })
-    const hiddenNoRepos = await noReposCollector.collect(makeCollectContext(makeScope()))
-    assert.equal(hiddenNoRepos.status, 'hidden')
+    const pureFolderReady = await noReposCollector.collect(
+      makeCollectContext(
+        makeScope({
+          workspaceName: 'notes-folder',
+          sessionId: 'sess-1',
+          sessionTitle: 'Review notes',
+          agent: 'claude'
+        })
+      )
+    )
+    assert.equal(pureFolderReady.status, 'ready')
+    assert.deepEqual(pureFolderReady.data, {
+      workspaceId: 'ws-acme-1',
+      workspaceName: 'notes-folder',
+      chatTitle: 'Review notes',
+      sessionId: 'sess-1',
+      agent: 'claude',
+      totalCount: 0,
+      primary: null,
+      additional: [],
+      additionalExpanded: false
+    })
+
+    const hiddenNoName = await noReposCollector.collect(
+      makeCollectContext(makeScope({ workspaceName: null }))
+    )
+    assert.equal(hiddenNoName.status, 'hidden')
+    assert.equal(hiddenNoName.data, null)
+
+    const readyWithRepo = await collector.collect(
+      makeCollectContext(
+        makeScope({
+          workspaceName: 'acme-app',
+          sessionId: 'sess-local',
+          sessionTitle: 'Local task',
+          agent: 'codex'
+        })
+      )
+    )
+    assert.equal(readyWithRepo.status, 'ready')
+    assert.equal(readyWithRepo.data?.workspaceName, 'acme-app')
+    assert.equal(readyWithRepo.data?.chatTitle, 'Local task')
+    assert.equal(readyWithRepo.data?.sessionId, 'sess-local')
+    assert.equal(readyWithRepo.data?.agent, 'codex')
   })
 
   it('skips additional repo inspection when collapsed, isolates broken repo, and attaches branchPr hook', async () => {
@@ -775,7 +842,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(collapsedRes.status, 'ready')
     assert.deepEqual(inspectedIds, ['r-primary'])
     assert.equal(collapsedRes.data?.additionalExpanded, false)
-    assert.equal(collapsedRes.data?.primary.branchPr?.number, 12)
+    assert.equal(collapsedRes.data?.primary?.branchPr?.number, 12)
     assert.equal(collapsedRes.data?.additional.length, 2)
     assert.equal(collapsedRes.data?.additional[0]?.collected, false)
     assert.equal(collapsedRes.data?.additional[1]?.collected, false)
@@ -930,11 +997,13 @@ describe('Block 2: workspace-repos collector & view', () => {
     realCollector.dispose?.()
   })
 
-  it('renders 2-row layout safely via textContent, opens PR synchronously, preserves banner, and persists toggle', async () => {
+  it('renders identity rows, flat 2-row layout with SVG chevrons, semantic diff spans, holistic interactions, quiet remote note, and safe persistence', async () => {
     const doc = makeFakeDocument()
     const storage = new Map<string, unknown>()
     const openedUrls: string[] = []
     const refreshedBlocks: string[] = []
+    const copiedTexts: string[] = []
+    const hostCommands: string[] = []
     const toggleCalls: Array<{ workspaceId: string; expanded: boolean }> = []
 
     const helpers: BlockViewHelpers = {
@@ -950,6 +1019,14 @@ describe('Block 2: workspace-repos collector & view', () => {
       },
       setStorage: async (key: string, value: unknown) => {
         storage.set(key, value)
+      },
+      copyText: async (text: string) => {
+        copiedTexts.push(text)
+        return true
+      },
+      runHostCommand: async (action) => {
+        hostCommands.push(action)
+        return { ok: true, ran: true }
       }
     }
 
@@ -968,6 +1045,10 @@ describe('Block 2: workspace-repos collector & view', () => {
 
     const data: WorkspaceReposBlockData = {
       workspaceId: 'ws-view-1',
+      workspaceName: 'acme-app',
+      chatTitle: 'Build workspace view',
+      sessionId: 'sess-view-1',
+      agent: 'codex',
       totalCount: 2,
       additionalExpanded: false,
       primary: {
@@ -1030,35 +1111,183 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.ok(container.findByClass('sc-block-degraded'))
     assert.equal(container.findByClass('sc-wr-header'), null)
     assert.equal(container.findByClass('sc-wr-root')?.getAttribute('data-repo-count'), '2')
-    assert.equal(container.findByClass('sc-wr-name')?.textContent, '<img src=x onerror=alert(1)>')
-    assert.equal(container.findByClass('sc-wr-branch')?.textContent, 'feat/safe')
-    assert.equal(container.findByClass('sc-wr-branch')?.getAttribute('title'), 'feat/safe-full')
-    assert.equal(container.findByClass('sc-wr-sync')?.textContent, '↑2 ↓1')
-    assert.equal(container.findByClass('sc-wr-sync')?.getAttribute('title'), 'vs origin/main')
-    assert.equal(container.findByClass('sc-wr-diff')?.textContent, '+148 -24')
-    assert.equal(
-      container.findByClass('sc-wr-diff')?.getAttribute('title'),
-      '4 files changed (vs origin/main)'
-    )
 
-    // PR button invokes openExternal synchronously inside click handler.
+    // Identity rows migrated from Context block.
+    const identity = container.findByClass('sc-wr-identity')
+    assert.ok(identity)
+    const wsRow = identity.findByAttr('data-identity', 'workspace')
+    assert.equal(wsRow?.findByClass('sc-wr-id-key')?.textContent, 'Workspace')
+    assert.equal(wsRow?.findByClass('sc-wr-id-val')?.textContent, 'acme-app')
+    assert.equal(wsRow?.findByClass('sc-wr-id-val')?.getAttribute('title'), 'acme-app')
+
+    const chatBtn = identity.findByAttr('data-action', 'copy-chat')
+    assert.ok(chatBtn)
+    assert.equal(chatBtn.textContent, 'Build workspace view')
+    assert.ok(chatBtn.getAttribute('title')?.includes('codex'))
+    chatBtn.click()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.deepEqual(copiedTexts, ['Build workspace view'])
+    assert.equal(chatBtn.getAttribute('data-copied'), 'true')
+    assert.equal(chatBtn.getAttribute('title'), 'Copied')
+
+    // Repo name button opens native Source Control; branch button copies full branch.
+    const nameBtn = container.findByClass('sc-wr-name-btn')
+    assert.ok(nameBtn)
+    assert.equal(nameBtn.textContent, '<img src=x onerror=alert(1)>')
+    assert.equal(nameBtn.getAttribute('data-action'), 'open-source-control')
+    nameBtn.click()
+    assert.deepEqual(hostCommands, ['sidebar.sourceControl.toggle'])
+
+    // Row 1 holds repo name + branch (1:2 fixed grid); Row 2 holds optimized PR pill + non-zero sync & diff.
+    const topRow = container.findByClass('sc-wr-row-top')
+    const bottomRow = container.findByClass('sc-wr-row-bottom')
+    assert.ok(topRow?.findByClass('sc-wr-name-btn'))
+    assert.ok(topRow?.findByClass('sc-wr-branch-btn'))
+    assert.equal(topRow?.findByClass('sc-wr-sync'), null)
+    assert.ok(bottomRow?.findByClass('sc-wr-pr-btn'))
+    assert.ok(bottomRow?.findByClass('sc-wr-sync'))
+    assert.ok(bottomRow?.findByClass('sc-wr-diff'))
+
+    const branchBtn = container.findByClass('sc-wr-branch-btn')
+    assert.ok(branchBtn)
+    assert.equal(branchBtn.textContent, 'feat/safe')
+    assert.equal(branchBtn.getAttribute('data-action'), 'copy-branch')
+    assert.ok(branchBtn.getAttribute('title')?.includes('feat/safe-full'))
+    branchBtn.click()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.deepEqual(copiedTexts, ['Build workspace view', 'feat/safe-full'])
+    assert.equal(branchBtn.getAttribute('data-copied'), 'true')
+
+    const syncEl = container.findByClass('sc-wr-sync')
+    assert.equal(syncEl?.getAttribute('title'), 'vs origin/main')
+    const aheadEl = syncEl?.findByClass('sc-wr-ahead')
+    const behindEl = syncEl?.findByClass('sc-wr-behind')
+    assert.equal(aheadEl?.findByClass('sc-wr-sync-num')?.textContent, '2')
+    assert.equal(behindEl?.findByClass('sc-wr-sync-num')?.textContent, '1')
+    assert.equal(aheadEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-up').length, 1)
+    assert.equal(behindEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-down').length, 1)
+
+    // Whole right-side git metrics cluster is a single unified Source Control button with crisp +N -M.
+    const metricsBtn = container.findByClass('sc-wr-metrics-btn')
+    assert.ok(metricsBtn)
+    assert.equal(metricsBtn.getAttribute('data-action'), 'open-source-control')
+    assert.ok(metricsBtn.className.split(/\s+/).includes('sc-inline-toggle'))
+    const diffEl = metricsBtn.findByClass('sc-wr-diff')
+    assert.equal(diffEl?.textContent, '+148 -24')
+    assert.equal(diffEl?.findByClass('sc-wr-add')?.textContent, '+148')
+    assert.equal(diffEl?.findByClass('sc-wr-del')?.textContent, '-24')
+    assert.equal(diffEl?.getAttribute('title'), '4 files changed (vs origin/main)')
+    metricsBtn.click()
+    assert.deepEqual(hostCommands, ['sidebar.sourceControl.toggle', 'sidebar.sourceControl.toggle'])
+
+    // PR pill button invokes openExternal synchronously inside click handler and renders vector PR icon + PR #N.
     const prBtn = container.findByClass('sc-wr-pr-btn')
     assert.ok(prBtn)
-    assert.equal(prBtn.textContent, '[PR #12]')
+    assert.ok(prBtn.className.split(/\s+/).includes('sc-wr-pr-open'))
+    assert.equal(prBtn.queryAll((el) => el.getAttribute('data-icon') === 'pr-open').length, 1)
+    assert.equal(prBtn.findByClass('sc-wr-pr-label')?.textContent, 'PR #12')
     prBtn.click()
     assert.deepEqual(openedUrls, ['https://github.com/acme/app/pull/12'])
 
-    // Toggle expands additional repos, persists bounded LRU storage, calls callback, and requests refresh.
+    // Toggle renders plain text with unified .sc-inline-toggle class (no chevron SVG) and moves BELOW expanded list.
     const toggleBtn = container.findByClass('sc-wr-toggle')
     assert.ok(toggleBtn)
-    assert.equal(toggleBtn.textContent, '> Additional Repos (1)')
+    assert.ok(toggleBtn.className.split(/\s+/).includes('sc-inline-toggle'))
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false')
+    assert.equal(toggleBtn.queryAll((el) => el.tagName === 'SVG').length, 0)
+    assert.equal(toggleBtn.findByClass('sc-wr-toggle-label')?.textContent, 'Show 1 additional repo')
     toggleBtn.click()
 
     await new Promise((resolve) => setTimeout(resolve, 20))
     assert.deepEqual(toggleCalls, [{ workspaceId: 'ws-view-1', expanded: true }])
     assert.deepEqual(refreshedBlocks, ['workspace-repos'])
     assert.deepEqual(storage.get(ADDITIONAL_EXPANDED_STORAGE_KEY), { 'ws-view-1': true })
-    assert.equal(container.findByClass('sc-wr-toggle')?.textContent, 'v Additional Repos (1)')
+    const expandedToggle = container.findByClass('sc-wr-toggle')
+    assert.equal(expandedToggle?.getAttribute('aria-expanded'), 'true')
+    assert.equal(expandedToggle?.queryAll((el) => el.tagName === 'SVG').length, 0)
+    assert.equal(expandedToggle?.findByClass('sc-wr-toggle-label')?.textContent, 'Hide additional repos')
+    const additionalList = container.findByClass('sc-wr-additional-list')
+    assert.ok(additionalList)
+    const bodyEl = container.findByClass('sc-wr-body')!
+    assert.ok(
+      bodyEl.children.indexOf(additionalList) < bodyEl.children.indexOf(expandedToggle!),
+      'Hide additional repos button must appear BELOW the expanded additional repos list'
+    )
+
+    // Clean repo keeps persistent clickable +0 -0 while hiding zero ahead/behind and marking data-clean="true".
+    const zeroDiffContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      zeroDiffContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          primary: {
+            ...data.primary!,
+            branchPr: undefined,
+            ahead: 0,
+            behind: 0,
+            additions: 0,
+            deletions: 0,
+            changedFiles: 0,
+            diffBaselineLabel: 'uncommitted'
+          },
+          additional: []
+        }
+      },
+      helpers
+    )
+    assert.ok(zeroDiffContainer.findByClass('sc-wr-row-bottom'))
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-add')?.textContent, '+0')
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-del')?.textContent, '-0')
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-ahead'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-behind'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-repo')?.getAttribute('data-clean'), 'true')
+
+    // Partial non-zero (behind > 0 + statusline working-tree counters) shows red ↓18, working-tree tokens, and persistent +0 -0.
+    const behindOnlyContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      behindOnlyContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          primary: {
+            ...data.primary!,
+            branchPr: undefined,
+            ahead: 0,
+            behind: 18,
+            additions: 0,
+            deletions: 0,
+            changedFiles: 0,
+            diffBaselineLabel: 'uncommitted',
+            workingTree: {
+              staged: 1,
+              modified: 2,
+              added: 1,
+              deleted: 0,
+              renamed: 0,
+              copied: 0,
+              typeChanged: 0,
+              unmerged: 0,
+              untracked: 3,
+              stash: 1
+            }
+          },
+          additional: []
+        }
+      },
+      helpers
+    )
+    assert.ok(behindOnlyContainer.findByClass('sc-wr-row-bottom'))
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-ahead'), null)
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '18')
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-wt')?.textContent, '1S2M1A3?1*')
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-diff')?.textContent, '+0 -0')
 
     // Partial diff failure (ahead/behind succeeded, diff failed) surfaces error on row 2.
     const partialErrView = createWorkspaceReposView({ documentRef: doc })
@@ -1070,7 +1299,7 @@ describe('Block 2: workspace-repos collector & view', () => {
         data: {
           ...data,
           primary: {
-            ...data.primary,
+            ...data.primary!,
             additions: null,
             deletions: null,
             changedFiles: null,
@@ -1081,8 +1310,63 @@ describe('Block 2: workspace-repos collector & view', () => {
       },
       helpers
     )
-    assert.equal(partialContainer.findByClass('sc-wr-sync')?.textContent, '↑2 ↓1')
+    assert.equal(partialContainer.findByClass('sc-wr-ahead')?.findByClass('sc-wr-sync-num')?.textContent, '2')
+    assert.equal(partialContainer.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '1')
     assert.equal(partialContainer.findByClass('sc-wr-diff')?.textContent, 'git timeout')
+
+    // Quiet remote workspace note without retry button or error banner.
+    const remoteContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      remoteContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          workspaceId: 'ws-remote-1',
+          workspaceName: 'remote-app',
+          chatTitle: null,
+          sessionId: 'sess-remote-1',
+          agent: null,
+          totalCount: 0,
+          primary: null,
+          additional: [],
+          additionalExpanded: false,
+          isRemote: true,
+          remoteNote: 'Local repository inspection unavailable for remote workspace'
+        }
+      },
+      helpers
+    )
+    assert.equal(
+      remoteContainer.findByClass('sc-wr-remote-note')?.textContent,
+      'Local repository inspection unavailable for remote workspace'
+    )
+    assert.equal(remoteContainer.findByClass('sc-wr-identity')?.findByAttr('data-action', 'copy-chat')?.textContent, 'sess-remote-1')
+    assert.equal(remoteContainer.findByClass('sc-retry-btn'), null)
+    assert.equal(remoteContainer.findByClass('sc-block-degraded'), null)
+    assert.equal(remoteContainer.findAllByClass('sc-wr-repo').length, 0)
+
+    // Pure folder workspace renders identity rows and 0 repo entries without remote note.
+    const nullPrimaryContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      nullPrimaryContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          totalCount: 0,
+          primary: null,
+          additional: []
+        }
+      },
+      helpers
+    )
+    assert.ok(nullPrimaryContainer.findByClass('sc-wr-identity'))
+    assert.equal(nullPrimaryContainer.findByClass('sc-wr-remote-note'), null)
+    assert.equal(nullPrimaryContainer.findAllByClass('sc-wr-repo').length, 0)
 
     // Failed IPC toggle rolls back optimistic expansion so UI never sticks on Pending...
     const rollbackView = createWorkspaceReposView({
@@ -1095,7 +1379,29 @@ describe('Block 2: workspace-repos collector & view', () => {
     rollbackView.render(rollbackContainer as unknown as HTMLElement, snapshot, helpers)
     rollbackContainer.findByClass('sc-wr-toggle')?.click()
     await new Promise((resolve) => setTimeout(resolve, 20))
-    assert.equal(rollbackContainer.findByClass('sc-wr-toggle')?.textContent, '> Additional Repos (1)')
+    assert.equal(
+      rollbackContainer.findByClass('sc-wr-toggle')?.getAttribute('aria-expanded'),
+      'false'
+    )
+    assert.equal(
+      rollbackContainer.findByClass('sc-wr-toggle')?.queryAll((el) => el.tagName === 'SVG').length,
+      0
+    )
+    assert.equal(
+      rollbackContainer.findByClass('sc-wr-toggle')?.findByClass('sc-wr-toggle-label')?.textContent,
+      'Show 1 additional repo'
+    )
+  })
+
+  it('keeps browser-safe view.ts free of node:* imports and forbidden HTML sinks', () => {
+    const viewSource = readFileSync(
+      path.resolve(import.meta.dirname, '../../src/blocks/workspace-repos/view.ts'),
+      'utf8'
+    )
+    assert.ok(!viewSource.includes('node:'), 'view.ts must not import node:* modules')
+    assert.ok(!viewSource.includes('innerHTML'), 'view.ts must not use innerHTML')
+    assert.ok(!viewSource.includes('outerHTML'), 'view.ts must not use outerHTML')
+    assert.ok(!viewSource.includes('insertAdjacentHTML'), 'view.ts must not use insertAdjacentHTML')
   })
 
   it('registers branch targets only for non-default expanded repos, caches slug lookups, clears stale targets, and renders clickable [PR #N]', async () => {
@@ -1208,7 +1514,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.deepEqual(registeredLog.at(-1)?.targets, [
       { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/branch-pr' }
     ])
-    assert.equal(collapsed.data?.primary.branchPr?.number, 42)
+    assert.equal(collapsed.data?.primary?.branchPr?.number, 42)
     assert.equal(collapsed.data?.additional[0]?.branchPr, undefined)
 
     // 2. Expanded within discovery TTL: primary slug is cached, docs slug resolved once, default-branch main repo skipped.
@@ -1220,7 +1526,7 @@ describe('Block 2: workspace-repos collector & view', () => {
       { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/branch-pr' },
       { repoPath: '/tmp/acme-docs', owner: 'acme', repo: 'docs', headRefName: 'feat/docs-pr' }
     ])
-    assert.equal(expandedRes.data?.primary.branchPr?.number, 42)
+    assert.equal(expandedRes.data?.primary?.branchPr?.number, 42)
     assert.equal(expandedRes.data?.additional[0]?.branchPr?.number, 7)
     assert.equal(expandedRes.data?.additional[1]?.branchPr, undefined)
 
@@ -1251,8 +1557,8 @@ describe('Block 2: workspace-repos collector & view', () => {
     )
     const prButtons = container.findAllByClass('sc-wr-pr-btn')
     assert.equal(prButtons.length, 2)
-    assert.equal(prButtons[0]?.textContent, '[PR #42]')
-    assert.equal(prButtons[1]?.textContent, '[PR #7]')
+    assert.equal(prButtons[0]?.findByClass('sc-wr-pr-label')?.textContent, 'PR #42')
+    assert.equal(prButtons[1]?.findByClass('sc-wr-pr-label')?.textContent, 'PR #7')
     prButtons[0]?.click()
     prButtons[1]?.click()
     assert.deepEqual(openedUrls, [
@@ -1273,7 +1579,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     const mainCollapsed = await collector.collect(makeCollectContext(scope))
     assert.deepEqual(slugCalls, [])
     assert.deepEqual(registeredLog.at(-1), { workspaceId: 'ws-pr-link', targets: [] })
-    assert.equal(mainCollapsed.data?.primary.branchPr, undefined)
+    assert.equal(mainCollapsed.data?.primary?.branchPr, undefined)
     assert.equal(mainCollapsed.data?.additional[0]?.branchPr, undefined)
 
     collector.dispose?.()
@@ -1309,11 +1615,11 @@ describe('Block 2: workspace-repos collector & view', () => {
 
     const res = await collector.collect(makeCollectContext(scope))
     assert.equal(res.status, 'ready')
-    assert.equal(res.data?.primary.branchPr, undefined)
-    assert.equal(res.data?.primary.ahead, 3)
-    assert.equal(res.data?.primary.behind, 1)
-    assert.equal(res.data?.primary.additions, 24)
-    assert.equal(res.data?.primary.deletions, 6)
+    assert.equal(res.data?.primary?.branchPr, undefined)
+    assert.equal(res.data?.primary?.ahead, 3)
+    assert.equal(res.data?.primary?.behind, 1)
+    assert.equal(res.data?.primary?.additions, 24)
+    assert.equal(res.data?.primary?.deletions, 6)
 
     const container = new FakeElement('div')
     createWorkspaceReposView({ documentRef: makeFakeDocument() }).render(
@@ -1338,7 +1644,8 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(container.findByClass('sc-wr-pr-btn'), null)
     assert.equal(container.findByClass('sc-wr-name')?.textContent, 'acme-app')
     assert.equal(container.findByClass('sc-wr-branch')?.textContent, 'feat/offline')
-    assert.equal(container.findByClass('sc-wr-sync')?.textContent, '↑3 ↓1')
+    assert.equal(container.findByClass('sc-wr-ahead')?.findByClass('sc-wr-sync-num')?.textContent, '3')
+    assert.equal(container.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '1')
     assert.equal(container.findByClass('sc-wr-diff')?.textContent, '+24 -6')
   })
 })

@@ -91,6 +91,7 @@ export interface OrchestrationChildNode {
   readonly title: string
   readonly state: SideChatState | 'unknown'
   readonly isActive: boolean
+  readonly isFork?: boolean
   readonly seqRowid: number
 }
 
@@ -117,6 +118,7 @@ export interface OrchestrationLineageOptions {
   readonly maxDepth?: number
   readonly maxDescendantNestDepth?: number
   readonly maxVisitedNodes?: number
+  readonly walkFromRoot?: boolean
   readonly force?: boolean
   readonly cacheTag?: string
   readonly resolveTitle?: (sessionId: string) => string | null
@@ -729,11 +731,17 @@ function computeLineageFromOpenDb(
 
   // 2. Unified recursive downward child walk (BFS, active-first, strictly same-workspace)
   // traversing BOTH orchestration.db dispatches AND forkedFrom children at every confirmed node.
+  // When `walkFromRoot` is enabled, start BFS from the L1 root (`ancestors[0] ?? sessionId`)
+  // so deep pages (L2/L3/L4) still see the complete stable tree including siblings & cousins.
+  const walkFromRoot = options.walkFromRoot === true
+  const walkRootId = walkFromRoot && ancestors.length > 0 ? ancestors[0]!.sessionId : sessionId
   const childrenByParent = new Map<string, readonly OrchestrationChildNode[]>()
   {
-    const visited = new Set<string>([sessionId, ...allLineageSessionIds])
+    const visited = walkFromRoot
+      ? new Set<string>([walkRootId])
+      : new Set<string>([sessionId, ...allLineageSessionIds])
     const queue: Array<{ readonly parentId: string; readonly depth: number }> = [
-      { parentId: sessionId, depth: 0 }
+      { parentId: walkRootId, depth: 0 }
     ]
 
     while (queue.length > 0) {
@@ -763,7 +771,10 @@ function computeLineageFromOpenDb(
           continue
         }
         if (visited.has(childId)) {
-          if (ancestors.some((a) => a.sessionId === childId) || childId === sessionId) {
+          if (
+            (!walkFromRoot && (ancestors.some((a) => a.sessionId === childId) || childId === sessionId)) ||
+            childId === walkRootId
+          ) {
             truncated = true
             addReason(reasons, 'Orchestration lineage cycle detected')
           }
@@ -807,7 +818,10 @@ function computeLineageFromOpenDb(
             continue
           }
           if (visited.has(childId)) {
-            if (ancestors.some((a) => a.sessionId === childId) || childId === sessionId) {
+            if (
+              (!walkFromRoot && (ancestors.some((a) => a.sessionId === childId) || childId === sessionId)) ||
+              childId === walkRootId
+            ) {
               truncated = true
               addReason(reasons, 'Orchestration lineage cycle detected')
             }
@@ -828,6 +842,7 @@ function computeLineageFromOpenDb(
             title: clampTitle(forked.title),
             state: 'unknown',
             isActive: false,
+            isFork: true,
             seqRowid: 0
           })
 

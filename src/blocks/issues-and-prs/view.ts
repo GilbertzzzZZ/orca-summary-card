@@ -1,14 +1,17 @@
 /**
  * Native-DOM view for Block 3 (Issues & PRs).
  * Strictly uses `document.createElement`, `document.createElementNS`, and `textContent`
- * (no raw HTML injection).
+ * (no raw HTML injection, zero emoji).
  * Imports ONLY browser-safe modules (zero Node built-ins).
  *
  * Layout & UX guarantees:
  * - Preserves PanelShell banners by removing only `[data-issues-and-prs-root="true"]`.
  * - Fixed vertical order: Issues group on top, PRs group on bottom (omits empty groups).
- * - Single-row 3-column layout per item: left SVG icon + state badge, middle truncated
- *   title + pinned `#N`, right comment/unread or CI metadata (omitted when empty).
+ * - Single-row 4-column layout per item:
+ *   1. `.sc-ip-badge` (shared SVG status icon + compact label)
+ *   2. `.sc-ip-num` (fixed-width `#N`, placed strictly BEFORE `.sc-ip-title`)
+ *   3. `.sc-ip-title` (flexible single-line ellipsis title)
+ *   4. `.sc-ip-meta` (right-aligned SVG comment icon + count [+unread], and PR CI status)
  * - Always displays all open/draft/offline items; folds only closed/merged items behind
  *   a clean `Show N closed` / `Hide closed` toggle per scopeKey.
  * - Calls `helpers.openExternal(url)` synchronously inside the user `click` handler.
@@ -16,6 +19,7 @@
  */
 
 import type { BlockSnapshot, BlockView, BlockViewHelpers } from '../../core/block-contract.ts'
+import { createUiIcon, type UiIconName } from '../../panel/components/icons.ts'
 import {
   computeUnreadComments,
   ISSUES_READ_STATE_STORAGE_KEY,
@@ -37,8 +41,6 @@ export interface IssuesAndPrsViewOptions {
   readonly documentRef?: Document
   readonly onIssueRead?: (readKey: string, commentCount: number) => Promise<void> | void
 }
-
-const SVG_NS = 'http://www.w3.org/2000/svg'
 
 function isSafeExternalUrl(url: string | null): url is string {
   if (!url) {
@@ -71,43 +73,46 @@ function clearOwnRoot(container: HTMLElement): void {
   }
 }
 
-function formatPlatformTag(provider: string): string {
-  const lower = provider.trim().toLowerCase()
-  if (lower === 'github') {
-    return 'GH'
+function formatLocalDateTime(raw: string): string {
+  const ms = Date.parse(raw)
+  if (!Number.isFinite(ms)) {
+    return raw
   }
-  if (lower === 'gitlab') {
-    return 'GL'
-  }
-  if (!lower) {
-    return 'EXT'
-  }
-  return lower.toUpperCase().slice(0, 8)
+  const d = new Date(ms)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 function buildTooltip(item: {
   readonly title: string | null
   readonly label: string
-  readonly provider: string
   readonly createdAt: string | null
   readonly updatedAt: string | null
-  readonly assignees?: readonly string[]
 }): string {
   const lines: string[] = []
   const headline =
     item.title && item.title !== item.label ? `${item.title} (${item.label})` : item.label
   lines.push(headline)
-  lines.push(`Platform: ${formatPlatformTag(item.provider)}`)
   if (item.createdAt) {
-    lines.push(`Created: ${item.createdAt}`)
+    lines.push(`Created: ${formatLocalDateTime(item.createdAt)}`)
   }
   if (item.updatedAt) {
-    lines.push(`Updated: ${item.updatedAt}`)
-  }
-  if (item.assignees && item.assignees.length > 0) {
-    lines.push(`Assignees: ${item.assignees.join(', ')}`)
+    lines.push(`Updated: ${formatLocalDateTime(item.updatedAt)}`)
   }
   return lines.join('\n')
+}
+
+function resolveCiPresentation(ciStatus: 'OK' | 'FAIL' | 'PEND'): {
+  readonly icon: UiIconName
+  readonly label: string
+} {
+  if (ciStatus === 'OK') {
+    return { icon: 'check-circle', label: 'All checks passed' }
+  }
+  if (ciStatus === 'FAIL') {
+    return { icon: 'x-circle', label: 'Some checks failed' }
+  }
+  return { icon: 'clock', label: 'Checks running' }
 }
 
 function formatIssueBadge(issue: IssueItemViewModel): string {
@@ -136,216 +141,19 @@ function formatPrBadge(pr: PrItemViewModel): string {
   return 'PR'
 }
 
-function getFallbackSymbol(kind: ReferenceKind, state: IssueState | PrState | null): string {
-  if (kind === 'issue') {
-    if (state === 'OPEN') return '⊙'
-    if (state === 'CLOSED') return '✓'
-    return '•'
-  }
-  if (state === 'OPEN' || state === 'DRAFT') return '⎇'
-  if (state === 'MERGED') return '⑂'
-  if (state === 'CLOSED') return '✕'
-  return '•'
-}
-
-function setSvgAttrs(el: Element, attrs: Record<string, string>): void {
-  for (const [key, value] of Object.entries(attrs)) {
-    el.setAttribute(key, value)
-  }
-}
-
-function createStatusIcon(
-  doc: Document,
+function resolveStatusIconName(
   kind: ReferenceKind,
   state: IssueState | PrState | null
-): Element {
-  if (typeof doc.createElementNS !== 'function') {
-    const fallback = doc.createElement('span')
-    fallback.className = 'sc-ip-icon'
-    fallback.setAttribute('aria-hidden', 'true')
-    fallback.textContent = getFallbackSymbol(kind, state)
-    return fallback
-  }
-
-  const svg = doc.createElementNS(SVG_NS, 'svg')
-  setSvgAttrs(svg, {
-    class: 'sc-ip-icon',
-    width: '12',
-    height: '12',
-    viewBox: '0 0 16 16',
-    fill: 'none',
-    'aria-hidden': 'true'
-  })
-
+): UiIconName {
   if (kind === 'issue') {
-    if (state === 'OPEN') {
-      const circle = doc.createElementNS(SVG_NS, 'circle')
-      setSvgAttrs(circle, {
-        cx: '8',
-        cy: '8',
-        r: '6',
-        stroke: 'currentColor',
-        'stroke-width': '1.6'
-      })
-      const dot = doc.createElementNS(SVG_NS, 'circle')
-      setSvgAttrs(dot, { cx: '8', cy: '8', r: '2', fill: 'currentColor' })
-      svg.appendChild(circle)
-      svg.appendChild(dot)
-      return svg
-    }
-    if (state === 'CLOSED') {
-      const circle = doc.createElementNS(SVG_NS, 'circle')
-      setSvgAttrs(circle, {
-        cx: '8',
-        cy: '8',
-        r: '6',
-        stroke: 'currentColor',
-        'stroke-width': '1.6'
-      })
-      const check = doc.createElementNS(SVG_NS, 'path')
-      setSvgAttrs(check, {
-        d: 'M5.3 8.2L7.2 10.1L10.8 6.1',
-        stroke: 'currentColor',
-        'stroke-width': '1.6',
-        'stroke-linecap': 'round',
-        'stroke-linejoin': 'round'
-      })
-      svg.appendChild(circle)
-      svg.appendChild(check)
-      return svg
-    }
-    const unknownCircle = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(unknownCircle, {
-      cx: '8',
-      cy: '8',
-      r: '5.5',
-      stroke: 'currentColor',
-      'stroke-width': '1.5',
-      'stroke-dasharray': '2 2'
-    })
-    svg.appendChild(unknownCircle)
-    return svg
+    if (state === 'OPEN') return 'issue-open'
+    if (state === 'CLOSED') return 'issue-closed'
+    return 'issue-unknown'
   }
-
-  // PR icons
-  if (state === 'MERGED') {
-    const stem = doc.createElementNS(SVG_NS, 'path')
-    setSvgAttrs(stem, {
-      d: 'M4.8 5.4v5.2M4.8 5.4c0 2.5 2.4 4.1 4.9 4.1',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linecap': 'round'
-    })
-    const topDot = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(topDot, {
-      cx: '4.8',
-      cy: '3.6',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    const bottomDot = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(bottomDot, {
-      cx: '4.8',
-      cy: '12.4',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    const rightDot = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(rightDot, {
-      cx: '11.4',
-      cy: '9.5',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    svg.appendChild(stem)
-    svg.appendChild(topDot)
-    svg.appendChild(bottomDot)
-    svg.appendChild(rightDot)
-    return svg
-  }
-
-  if (state === 'CLOSED') {
-    const lines = doc.createElementNS(SVG_NS, 'path')
-    setSvgAttrs(lines, {
-      d: 'M4.8 6.4v4.2M11.4 6.2v4.4M3.3 2.3l3 3M6.3 2.3l-3 3',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linecap': 'round'
-    })
-    const leftDot = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(leftDot, {
-      cx: '4.8',
-      cy: '12.4',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    const rightDot = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(rightDot, {
-      cx: '11.4',
-      cy: '12.4',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    svg.appendChild(lines)
-    svg.appendChild(leftDot)
-    svg.appendChild(rightDot)
-    return svg
-  }
-
-  if (state === 'OPEN' || state === 'DRAFT') {
-    const lines = doc.createElementNS(SVG_NS, 'path')
-    setSvgAttrs(lines, {
-      d: 'M4.8 5.4v5.2M8.4 3.6h1.2a1.8 1.8 0 0 1 1.8 1.8v5.2',
-      stroke: 'currentColor',
-      'stroke-width': '1.6',
-      'stroke-linecap': 'round'
-    })
-    const topLeft = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(topLeft, {
-      cx: '4.8',
-      cy: '3.6',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    const bottomLeft = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(bottomLeft, {
-      cx: '4.8',
-      cy: '12.4',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    const bottomRight = doc.createElementNS(SVG_NS, 'circle')
-    setSvgAttrs(bottomRight, {
-      cx: '11.4',
-      cy: '12.4',
-      r: '1.7',
-      stroke: 'currentColor',
-      'stroke-width': '1.5'
-    })
-    svg.appendChild(lines)
-    svg.appendChild(topLeft)
-    svg.appendChild(bottomLeft)
-    svg.appendChild(bottomRight)
-    return svg
-  }
-
-  const unknownDot = doc.createElementNS(SVG_NS, 'circle')
-  setSvgAttrs(unknownDot, {
-    cx: '8',
-    cy: '8',
-    r: '4',
-    stroke: 'currentColor',
-    'stroke-width': '1.5'
-  })
-  svg.appendChild(unknownDot)
-  return svg
+  if (state === 'OPEN' || state === 'DRAFT') return 'pr-open'
+  if (state === 'MERGED') return 'pr-merged'
+  if (state === 'CLOSED') return 'pr-closed'
+  return 'pr-unknown'
 }
 
 function touchBoundedMap<V>(map: Map<string, V>, key: string, value: V, cap: number): void {
@@ -360,6 +168,17 @@ function touchBoundedMap<V>(map: Map<string, V>, key: string, value: V, cap: num
     }
     map.delete(oldest)
   }
+}
+
+function createCommentsBadge(doc: Document, commentCount: number): HTMLElement {
+  const commentEl = doc.createElement('span')
+  commentEl.className = 'sc-ip-comments'
+  commentEl.appendChild(createUiIcon(doc, 'comment', 11, 'sc-ip-comment-icon') as unknown as HTMLElement)
+  const countEl = doc.createElement('span')
+  countEl.className = 'sc-ip-comment-count'
+  countEl.textContent = String(commentCount)
+  commentEl.appendChild(countEl)
+  return commentEl
 }
 
 const MAX_EXPANDED_SCOPES = 50
@@ -447,7 +266,8 @@ export function createIssuesAndPrsView(
   ): void {
     const badge = doc.createElement('span')
     badge.className = `sc-ip-badge ${badgeClass}`
-    badge.appendChild(createStatusIcon(doc, kind, state))
+    const iconName = resolveStatusIconName(kind, state)
+    badge.appendChild(createUiIcon(doc, iconName, 12, 'sc-ip-icon') as unknown as HTMLElement)
     const textEl = doc.createElement('span')
     textEl.className = 'sc-ip-badge-text'
     textEl.textContent = labelText
@@ -455,28 +275,22 @@ export function createIssuesAndPrsView(
     parent.appendChild(badge)
   }
 
-  function appendMain(
+  function appendNumAndTitle(
     doc: Document,
     parent: HTMLElement,
     title: string | null,
     label: string
   ): void {
-    const main = doc.createElement('span')
-    main.className = 'sc-ip-main'
+    const numEl = doc.createElement('span')
+    numEl.className = 'sc-ip-num'
+    numEl.textContent = label
+    parent.appendChild(numEl)
 
+    const trimmedTitle = title?.trim() ? title : null
     const titleEl = doc.createElement('span')
     titleEl.className = 'sc-ip-title'
-    titleEl.textContent = title ?? label
-    main.appendChild(titleEl)
-
-    if (title && title !== label) {
-      const numEl = doc.createElement('span')
-      numEl.className = 'sc-ip-num'
-      numEl.textContent = label
-      main.appendChild(numEl)
-    }
-
-    parent.appendChild(main)
+    titleEl.textContent = trimmedTitle && trimmedTitle !== label ? trimmedTitle : ''
+    parent.appendChild(titleEl)
   }
 
   function renderIssueRow(
@@ -501,17 +315,13 @@ export function createIssuesAndPrsView(
       `sc-ip-issue-${stateSlug}`,
       formatIssueBadge(issue)
     )
-    appendMain(doc, item, issue.title, issue.label)
+    appendNumAndTitle(doc, item, issue.title, issue.label)
 
     // Right column: omit entirely when commentCount is null or 0.
     if (issue.commentCount !== null && issue.commentCount > 0) {
       const meta = doc.createElement('span')
       meta.className = 'sc-ip-meta'
-
-      const commentEl = doc.createElement('span')
-      commentEl.className = 'sc-ip-comments'
-      commentEl.textContent = String(issue.commentCount)
-      meta.appendChild(commentEl)
+      meta.appendChild(createCommentsBadge(doc, issue.commentCount))
 
       const unread = getEffectiveUnread(issue)
       if (unread > 0) {
@@ -569,18 +379,32 @@ export function createIssuesAndPrsView(
 
     const stateSlug = pr.state ? pr.state.toLowerCase() : 'offline'
     appendBadge(doc, item, 'pr', pr.state, `sc-ip-pr-${stateSlug}`, formatPrBadge(pr))
-    appendMain(doc, item, pr.title, pr.label)
+    appendNumAndTitle(doc, item, pr.title, pr.label)
 
-    // Right column: omit entirely when ciStatus is null.
-    if (pr.ciStatus) {
+    // Right column: show comment count and/or CI status; omit only when both are empty.
+    const hasComments = pr.commentCount !== null && pr.commentCount > 0
+    const hasCi = pr.ciStatus !== null && pr.ciStatus !== undefined
+    if (hasComments || hasCi) {
       const meta = doc.createElement('span')
       meta.className = 'sc-ip-meta'
 
-      const ciEl = doc.createElement('span')
-      ciEl.className = `sc-ip-ci sc-ip-ci-${pr.ciStatus.toLowerCase()}`
-      ciEl.setAttribute('data-ci', pr.ciStatus)
-      ciEl.textContent = `CI:${pr.ciStatus}`
-      meta.appendChild(ciEl)
+      if (hasComments) {
+        meta.appendChild(createCommentsBadge(doc, pr.commentCount!))
+      }
+
+      if (hasCi) {
+        const ciStatus = pr.ciStatus!
+        const ciInfo = resolveCiPresentation(ciStatus)
+        const ciEl = doc.createElement('span')
+        ciEl.className = `sc-ip-ci sc-ip-ci-${ciStatus.toLowerCase()}`
+        ciEl.setAttribute('data-ci', ciStatus)
+        ciEl.setAttribute('title', ciInfo.label)
+        ciEl.setAttribute('aria-label', ciInfo.label)
+        ciEl.appendChild(
+          createUiIcon(doc, ciInfo.icon, 12, 'sc-ip-ci-icon') as unknown as HTMLElement
+        )
+        meta.appendChild(ciEl)
+      }
 
       item.appendChild(meta)
     }
@@ -618,12 +442,35 @@ export function createIssuesAndPrsView(
       root.setAttribute('data-issue-count', String(data.issues.length))
       root.setAttribute('data-pr-count', String(data.prs.length))
 
+      let maxNumLen = 0
+      for (const issue of data.issues) {
+        if (issue.label.length > maxNumLen) {
+          maxNumLen = issue.label.length
+        }
+      }
+      for (const pr of data.prs) {
+        if (pr.label.length > maxNumLen) {
+          maxNumLen = pr.label.length
+        }
+      }
+      const numWidthCh = Math.min(8.5, Math.max(4.5, maxNumLen + 0.5))
+      const rootStyle = (root as { style?: { setProperty?: (k: string, v: string) => void } }).style
+      if (rootStyle && typeof rootStyle.setProperty === 'function') {
+        rootStyle.setProperty('--sc-ip-num-width', `${numWidthCh}ch`)
+      } else {
+        root.setAttribute('style', `--sc-ip-num-width:${numWidthCh}ch`)
+      }
+
       const scopeKey = snapshot.scopeKey
 
       const hasShellDegradedBanner = (() => {
         for (let i = 0; i < container.children.length; i += 1) {
           const child = container.children[i] as HTMLElement | undefined
-          if (child && typeof child.className === 'string' && child.className.includes('sc-block-degraded')) {
+          if (
+            child &&
+            typeof child.className === 'string' &&
+            child.className.includes('sc-block-degraded')
+          ) {
             return true
           }
         }
@@ -639,11 +486,22 @@ export function createIssuesAndPrsView(
         toolbar.className = 'sc-ip-toolbar'
 
         const refreshBtn = doc.createElement('button')
-        refreshBtn.className = 'sc-ip-refresh'
+        refreshBtn.className = 'sc-icon-btn sc-ip-refresh'
+        if (data.refreshing) {
+          refreshBtn.setAttribute('data-refreshing', 'true')
+        }
         refreshBtn.setAttribute('type', 'button')
         refreshBtn.setAttribute('data-action', 'refresh')
         refreshBtn.setAttribute('title', 'Refresh Issues & PRs')
-        refreshBtn.textContent = data.refreshing ? '…' : '↻'
+        refreshBtn.setAttribute('aria-label', 'Refresh Issues & PRs')
+        refreshBtn.appendChild(
+          createUiIcon(
+            doc,
+            'refresh',
+            12,
+            data.refreshing ? 'sc-ip-refresh-icon sc-spinning' : 'sc-ip-refresh-icon'
+          ) as unknown as HTMLElement
+        )
         refreshBtn.addEventListener('click', () => {
           if (refreshInFlight) {
             return
@@ -666,6 +524,22 @@ export function createIssuesAndPrsView(
           root.appendChild(offlineEl)
         }
 
+        // Prevent initial flash-and-shrink when GraphQL metadata has not resolved yet:
+        // unenriched items all have state=null and would temporarily render fully expanded.
+        const isInitialUnenrichedLoad =
+          data.refreshing &&
+          !data.offline &&
+          data.issues.every((item) => !item.githubEnriched && item.state === null) &&
+          data.prs.every((item) => !item.githubEnriched && item.state === null)
+        if (isInitialUnenrichedLoad) {
+          const loadingEl = doc.createElement('div')
+          loadingEl.className = 'sc-muted sc-ip-loading'
+          loadingEl.setAttribute('data-loading', 'true')
+          loadingEl.textContent = 'Loading Issues & PRs…'
+          root.appendChild(loadingEl)
+          return
+        }
+
         // Fixed vertical order: Issues group on top.
         if (data.issues.length > 0) {
           const issuesGroup = doc.createElement('div')
@@ -675,25 +549,32 @@ export function createIssuesAndPrsView(
           const openIssues = data.issues.filter(isOpenIssue)
           const closedIssues = data.issues.filter((issue) => !isOpenIssue(issue))
           const expanded = issuesExpandedByScope.get(scopeKey) ?? false
+          const fallbackToLatestClosed = openIssues.length === 0 && closedIssues.length > 0
+          const visibleIssues = fallbackToLatestClosed ? [closedIssues[0]!] : openIssues
+          const collapsibleIssues = fallbackToLatestClosed ? closedIssues.slice(1) : closedIssues
 
-          for (const issue of openIssues) {
+          for (const issue of visibleIssues) {
             issuesGroup.appendChild(renderIssueRow(doc, issue, helpers))
           }
           if (expanded) {
-            for (const issue of closedIssues) {
+            for (const issue of collapsibleIssues) {
               issuesGroup.appendChild(renderIssueRow(doc, issue, helpers))
             }
           }
 
-          if (closedIssues.length > 0) {
+          if (collapsibleIssues.length > 0) {
             const toggleBtn = doc.createElement('button')
-            toggleBtn.className = 'sc-ip-toggle'
+            toggleBtn.className = 'sc-inline-toggle sc-ip-toggle'
             toggleBtn.setAttribute('type', 'button')
             toggleBtn.setAttribute('data-action', 'toggle-issues')
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+            const count = collapsibleIssues.length
+            const noun = count === 1 ? 'issue' : 'issues'
             toggleBtn.textContent = expanded
               ? 'Hide closed issues'
-              : `Show ${closedIssues.length} closed ${closedIssues.length === 1 ? 'issue' : 'issues'}`
+              : fallbackToLatestClosed
+                ? `Show ${count} more closed ${noun}`
+                : `Show ${count} closed ${noun}`
             toggleBtn.addEventListener('click', () => {
               touchBoundedMap(issuesExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()
@@ -713,25 +594,32 @@ export function createIssuesAndPrsView(
           const openPrs = data.prs.filter(isOpenPr)
           const closedPrs = data.prs.filter((pr) => !isOpenPr(pr))
           const expanded = prsExpandedByScope.get(scopeKey) ?? false
+          const fallbackToLatestClosed = openPrs.length === 0 && closedPrs.length > 0
+          const visiblePrs = fallbackToLatestClosed ? [closedPrs[0]!] : openPrs
+          const collapsiblePrs = fallbackToLatestClosed ? closedPrs.slice(1) : closedPrs
 
-          for (const pr of openPrs) {
+          for (const pr of visiblePrs) {
             prsGroup.appendChild(renderPrRow(doc, pr, helpers))
           }
           if (expanded) {
-            for (const pr of closedPrs) {
+            for (const pr of collapsiblePrs) {
               prsGroup.appendChild(renderPrRow(doc, pr, helpers))
             }
           }
 
-          if (closedPrs.length > 0) {
+          if (collapsiblePrs.length > 0) {
             const toggleBtn = doc.createElement('button')
-            toggleBtn.className = 'sc-ip-toggle'
+            toggleBtn.className = 'sc-inline-toggle sc-ip-toggle'
             toggleBtn.setAttribute('type', 'button')
             toggleBtn.setAttribute('data-action', 'toggle-prs')
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+            const count = collapsiblePrs.length
+            const noun = count === 1 ? 'PR' : 'PRs'
             toggleBtn.textContent = expanded
               ? 'Hide closed PRs'
-              : `Show ${closedPrs.length} closed ${closedPrs.length === 1 ? 'PR' : 'PRs'}`
+              : fallbackToLatestClosed
+                ? `Show ${count} more closed ${noun}`
+                : `Show ${count} closed ${noun}`
             toggleBtn.addEventListener('click', () => {
               touchBoundedMap(prsExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()

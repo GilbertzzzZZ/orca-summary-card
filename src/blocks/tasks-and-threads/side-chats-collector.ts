@@ -1,10 +1,11 @@
 import type { ActiveScope } from '../../core/block-contract.ts'
-import type {
-  AgentListEntry,
-  AgentRawState,
-  SideChatItem,
-  SideChatsData,
-  SideChatState
+import {
+  isResumeSupportedAgent,
+  type AgentListEntry,
+  type AgentRawState,
+  type SideChatItem,
+  type SideChatsData,
+  type SideChatState
 } from './types.ts'
 
 /** Host `agents.list` returns at most 50 entries per workspace. */
@@ -80,15 +81,81 @@ function compareSideChatItems(a: SideChatItem, b: SideChatItem): number {
   return a.title.localeCompare(b.title)
 }
 
+export interface SideChatItemMetadata {
+  readonly isFork?: boolean
+  readonly forkedFromTitle?: string | null
+  readonly resumeSessionId?: string | null
+  readonly agent?: string | null
+  readonly title?: string | null
+}
+
 export interface CollectSideChatsOptions {
   readonly excludeSessionIds?: ReadonlySet<string>
   readonly rawAgents?: readonly AgentListEntry[]
+  readonly metadataBySessionId?: ReadonlyMap<string, SideChatItemMetadata>
+}
+
+export function isSelectorNotFoundError(err: unknown): boolean {
+  if (typeof err === 'string') {
+    return err.toLowerCase().includes('selector_not_found')
+  }
+  if (!err || typeof err !== 'object') {
+    return false
+  }
+  const code = (err as { code?: unknown }).code
+  if (typeof code === 'string' && code.toLowerCase() === 'selector_not_found') {
+    return true
+  }
+  const message = (err as { message?: unknown }).message
+  return typeof message === 'string' && message.toLowerCase().includes('selector_not_found')
+}
+
+function filterFallbackAgentsForWorkspace(
+  entries: readonly AgentListEntry[],
+  workspaceId: string
+): readonly AgentListEntry[] {
+  return entries.filter((entry) => {
+    const entryWs =
+      nonEmptyTrimmed((entry as { workspaceId?: string | null }).workspaceId) ??
+      nonEmptyTrimmed((entry as { workspaceListId?: string | null }).workspaceListId)
+    return entryWs === null || entryWs === workspaceId
+  })
+}
+
+/**
+ * Fetches workspace agents via `agents.list(workspaceId)`.
+ * On remote/unconfirmed hosts (any error) or unindexed workspaces (`selector_not_found`),
+ * falls back to parameterless `agents.list()`, returning `null` if that also fails so
+ * remote workspaces quietly hide instead of showing a red error box.
+ */
+export async function listWorkspaceAgentsWithFallback(
+  adapter: SideChatsHostAdapter,
+  scope: ActiveScope
+): Promise<readonly AgentListEntry[] | null> {
+  if (!scope.workspaceId) {
+    return null
+  }
+  const isRemoteScope = scope.isRemote || !scope.hostConfirmedLocal
+  try {
+    return await adapter.listAgents(scope.workspaceId)
+  } catch (err) {
+    if (!isRemoteScope && !isSelectorNotFoundError(err)) {
+      throw err
+    }
+    try {
+      const fallback = await adapter.listAgents()
+      return filterFallbackAgentsForWorkspace(fallback, scope.workspaceId)
+    } catch {
+      return null
+    }
+  }
 }
 
 /**
  * Collects other identifiable chats in the active workspace via `agents.list`.
- * When `excludeSessionIds` is provided (from Batch 5 Thread Tree lineage),
- * strictly excludes ancestor/current/descendant sessions so only sibling chats remain.
+ * When `excludeSessionIds` is provided (from orchestration lineage),
+ * strictly excludes ancestor/current/descendant dispatched sessions so sibling and
+ * forked chats remain.
  * Returns `null` when no workspace is active or no other chats remain after filtering.
  */
 export async function collectSideChats(
@@ -100,9 +167,13 @@ export async function collectSideChats(
     return null
   }
 
-  const rawAgents = options.rawAgents ?? (await adapter.listAgents(scope.workspaceId))
+  const rawAgents = options.rawAgents ?? (await listWorkspaceAgentsWithFallback(adapter, scope))
+  if (rawAgents === null) {
+    return null
+  }
   const activeSessionId = nonEmptyTrimmed(scope.sessionId)
   const excludeSessionIds = options.excludeSessionIds
+  const metadataBySessionId = options.metadataBySessionId
 
   const filtered: SideChatItem[] = []
   for (let i = 0; i < rawAgents.length; i += 1) {
@@ -127,20 +198,40 @@ export async function collectSideChats(
       continue
     }
 
+    const meta = entrySessionId !== null ? metadataBySessionId?.get(entrySessionId) : undefined
     const entryTerminalId = nonEmptyTrimmed(entry.terminalId)
     const stateStartedAt =
       typeof entry.stateStartedAt === 'number' && Number.isFinite(entry.stateStartedAt)
         ? entry.stateStartedAt
         : 0
+    const agent = nonEmptyTrimmed(entry.agent) ?? nonEmptyTrimmed(meta?.agent)
+    const resumeSessionId =
+      meta !== undefined && 'resumeSessionId' in meta
+        ? nonEmptyTrimmed(meta.resumeSessionId)
+        : entrySessionId
+    const canResume = Boolean(resumeSessionId && isResumeSupportedAgent(agent))
+    const resolvedTitle = nonEmptyTrimmed(entry.title)
+      ? clampTitle(nonEmptyTrimmed(entry.title)!)
+      : nonEmptyTrimmed(meta?.title)
+        ? clampTitle(nonEmptyTrimmed(meta!.title)!)
+        : resolveItemTitle(entry)
 
     filtered.push({
       id: entrySessionId ?? entryTerminalId ?? `chat-${i}`,
-      title: resolveItemTitle(entry),
-      agent: nonEmptyTrimmed(entry.agent),
+      title: resolvedTitle,
+      agent,
       state: normalizeSideChatState(entry.state),
       stateStartedAt,
       sessionId: entrySessionId,
-      terminalId: entryTerminalId
+      terminalId: entryTerminalId,
+      ...(meta?.isFork
+        ? {
+            isFork: true,
+            forkedFromTitle: nonEmptyTrimmed(meta.forkedFromTitle)
+          }
+        : {}),
+      resumeSessionId,
+      canResume
     })
   }
 

@@ -2,98 +2,90 @@
 status: active
 ---
 
-# 区块 4 设计：Tasks & Threads（当前任务、同工作区对话与家族树）
+# 区块 4 设计：Tasks & Threads（工作区线程树与当前任务）
 
 所属整体设计：[Summary Card 整体设计](../summary-card.md)
 
 ## 区块定位
 
-把当前 thread 正在推进的步骤、同工作区其他可识别对话以及纵向父子血缘集中呈现，并用水平分隔符清晰拆成两组，避免同工作区活动与纵向家族树混在一起。
+位于 `Workspace Repos` 区块正下方，用水平分隔符将 **全工作区统一线程树（`Thread Tree`）** 与 **当前任务步骤（`Current Task`）** 拆成上下两组；取消插件自造的 `Side chats` 概念，完全对齐 Orca 左侧导航栏的线程与 Fork 语义。
 
 ## 呈现内容与交互设计
 
 本区块由水平分隔符拆为上下两组；两组均无数据时整个区块自动隐藏，仅一组有数据时不显示分隔符。
 
-### 上组：当前任务与同工作区对话（`TASKS & SIDE CHATS`）
+### 上组：全工作区线程树（`Thread Tree`）
 
-- **`Current Task`**：
-  - 只显示当前有效对话段（当前 `epoch` 且晚于 `/clear` 边界 `context_boundary`）正在进行的那一组任务步骤，不显示历史或已删除计划；无任务时自动隐藏。
-  - 默认收起为两行：头行 `Current Task` + 完成数 `已完成/总数` + 展开箭头 `>`，副行显示当前正在执行的步骤（全部完成时显示 `All done`）。
-  - 点击头行原地展开或收起全部步骤清单（标明完成、进行中、待办与跳过状态）。
-- **`Side chats`**：
-  - 批次 2 先诚实展示「同工作区其他可识别对话」（按可靠会话身份排除当前会话，最多显示前 5 条，其余折叠）；批次 5 获得父子关系数据后再补齐严格平级过滤。
-  - 每行显示状态圆点、截断标题与状态词（`Working` / `Waiting` / `Done`），无其他对话时自动隐藏。
+- **始终从 L1 根节点完整渲染**：无论当前停在 L1、L2、L3 还是 L4 的哪一个页面，树结构均向上追溯至 L1 根节点再向下完整展开（含全部同树兄弟与堂兄弟分支），切页时仅移动当前页的整行高亮与左侧 `2px` 主色竖条，不再丢失树结构。
+- **统一收纳 Fork 与独立根对话（无 `Side chats`）**：
+  - Orca 原生 `/btw` 与 `/side` 底层统一走 Fork 建会话流程（带 `forkedFrom` 来源）；所有同工作区 Fork 对话统一带 `Fork` 标签直接挂在来源父线程之下。
+  - 同工作区内彼此独立的根对话直接并列展示为 L1 根节点，按打开状态与 `journal_chat_state.last_activity_at`（`last active`）倒序排列。
+- **严格限定当前工作区内（不混入工作区层级）**：仅展示当前工作区内线程之间的派发（`orchestration.db`）、分叉（`forkedFrom`）与会话内子代理关系；跨工作区边界即停止向上或向下延伸。
+- **单一职责的视觉语言（方案 A）与原生状态直通**：
+  - **左侧彩色圆点表示状态（全部节点统一，含当前页）**：工作蓝点带轻微外环（`Working`）、等待琥珀点（`Waiting`）、完成绿点（`Done`）、未知灰点，悬停圆点显示状态名称；不再用难看的箭头图标替代当前页圆点，也不在右侧堆砌冗余的 `(Now)`、`Done`、`Working` 文字。
+  - **整行高亮 + 左侧 `2px` 竖条表示当前页**：当前聚焦页用整行柔和圆角底色、`2px` 左侧主色竖条与加粗标题明确标识，右侧仅保留悬停显现的恢复操作图标，大幅释放标题可读宽度。
+  - **全宽内部分割线与垂直居中**：`Thread Tree` 与 `Current Task` 之间采用全宽淡化内部分割线（两端无缝贯通，无 12 px 断裂），`Current Task` 收起态在上下两条横线之间严格垂直居中（上下留白均为 10 px）。
+  - 状态词严格直通 Orca 原生 `agents.list`，不做人造 `Waiting` 覆写。
+  - **像素居中树线**：竖向主干按半线宽精准居中于父节点 14 px 标记槽正下方并向上收紧间距，横向分支臂无拐角叠色、垂直居中衔接 28 px 固定单行高度（可点击长标题强制单行省略防撑高换行）。
+  - **点击跳转与行尾功能按钮**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转；行尾图标按钮与 Orca 原生命名一致，分别为 `Resume in New Terminal`（调用 `agent.resume` 在当前工作区新终端恢复）与 `Resume in New Worktree`（前置检查运行状态后调用 `workspace.create` + `agent.resume` 在新 worktree 终端中恢复）。
+  - **子项折叠与排序规则**：以页面是否仍打开（`agent_session_tabs` 索引、活动终端 `terminalId` 或 `isCurrent` 当前页）决定默认显隐；仍打开的线程及其祖先路径默认展开，已关闭且无打开后代的节点归入底部 `Show N closed` / `Hide closed` 折叠区；同级按 `last_activity_at` 倒序排列。
+- 既无多根对话、无父子关系也无会话内子代理时，上组自动隐藏。
+- **远程工作区安静降级**：`agents.list({ workspaceId })` 在未命中本机索引的远程配对工作区上返回 `selector_not_found` 时，回退无参 `agents.list()` 或安静隐藏，绝不渲染红色错误框与无效 `Retry` 按钮。
 
-### 下组：线程家族树（`THREAD TREE`）
+### 下组：当前任务（`Current Task`）
 
-- 与上组之间使用水平分隔符隔开，将 `Parent`（祖先链）与多级 `Subthreads` 合为一棵连续树。
-- **严格限定当前工作区内（不混入工作区层级）**：
-  - 仅展示当前工作区内线程之间的纵向关系（`orchestration.db` 中同 `worktree_id` 的 `worker-start` 派发父子线程、`agent-session-domain.db` 中同工作区的 `forkedFrom` 分叉线程、以及当前会话内的子代理）。
-  - 跨工作区的父子派发或工作区树层级一律不混入 `Thread Tree`，遇到跨工作区边界即停止向上或向下延伸。
-- **已确认规则（方案 A + 活跃优先折叠）**：
-  - 当前 thread 以实心圆点 `●` 与 `(Now)` 高亮定位。
-  - 向下从当前 thread 出发递归展示同工作区派发子线程（多轮 follow-up 按 `assignee_orca_session_id` 去重）、分叉子线程与会话内子代理，附状态圆点与状态词。
-  - **子项折叠规则**：进行中或等待中（含后代仍活跃）的子线程/子代理默认展开置顶；已完成（`done` 且无活跃后代）的历史子线程默认折叠在底部紧凑按钮中（如 `Show N completed` / `Hide completed`），防止派发过大量历史子线程的主线程撑爆侧栏。
-  - 向上祖先展示：当前处于第 1 层时直接作为树根；处于第 2–3 层时完整展示 `Root → Parent → Current`；处于第 4 层及以上时保留根祖先与直接父级，中间层折叠为 `... (N ancestors, click to expand)`，点击可展开完整祖先链。
-- 既无同工作区父级也无子线程/子代理时，下组整组自动隐藏。
+- 只显示当前有效对话段（当前 `epoch` 且晚于 `/clear` 边界 `context_boundary`）正在进行的那一组任务步骤，不显示历史或已删除计划；无任务时自动隐藏。
+- **默认收起与状态语义色**：默认收起步骤清单；存在进行中步骤时下方仅预览当前进行中的那一条（黄色图标），全部完成时在头行右侧内联显示绿色 `All done`；展开后完整展示清单并按状态区分配色（进行中黄色、待办/等待橙色、完成绿色、失败红色、跳过灰色）；不放跳转 Orca 原生 `view.tasks` 的按钮。
+- **步骤状态与折叠箭头对齐**：各步骤状态标记统一使用内置 SVG 图标，标题右侧折叠箭头使用 `inline-flex` 居中容器避免基线偏低。
 
 ## 数据来源评估（原则 1）
 
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
-| 同工作区 `Side chats` 列表与状态 | 仅呈现 · 直接调用 | Host API `agents.list` + 事件 `agent.status.changed` | 官方推送，最多返回 50 条；配合 `agent_session_records_adopted_native` 索引映射原生会话 ID 并严格排除当前与同工作区家族树成员 |
-| `Current Task` 步骤摘要（对标 Orca 原生 `Tasks` 栏） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `agent-session-domain.db`（`journal_chat_state` + `journal_items`） | **已核实未暴露**：官方 Host API 无此字段，`orca agent read --json` 裁掉了工具参数；须统一约束 `epoch`、`hidden=0`、`root=1`、`sequence > context_boundary` 读取 `tool-call`（`todowrite`/`update_plan`/`update_steps`）与 `status` 计划帧（Codex `notification:turn/plan/updated`、Antigravity `plan`/`plan_update`/`plan_removed`），按 `(sequence, sequence_index, ordinal)` 顺序回放并处理失败调用、清除与截断帧 |
-| `Thread Tree` 祖先链与子孙关系（已确认范围） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `orchestration.db`（`dispatch_contexts` + `worker_dispatches` + `tasks`）与 `agent-session-domain.db`（`agent_session_records`、`journal_item_subagent_names`、`journal_items`） | 仅限当前工作区内（按 `worktree_id` / `location.workspaceId` 严格过滤），融合同工作区 `worker-start` 派发父子线程、`forkedFrom` 分叉线程与会话内子代理；每个会话内子代理按 `subagent_id` 读取对应独立块状态，无法确认时显示 `unknown` |
+| 同工作区活跃对话与原生状态 | 仅呈现 · 直接调用 | Host API `agents.list` + 事件 `agent.status.changed` | 官方推送，最多返回 50 条；状态词严格直通原生，不做人造覆写，并经 `adopted_native_id` 映射回 Orca 会话 ID 叠加入 `Thread Tree` |
+| `Current Task` 步骤摘要 | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `agent-session-domain.db`（`journal_chat_state` + `journal_items`） | 官方 Host API 未暴露；统一约束 `epoch`、`hidden=0`、`root=1`、`sequence > context_boundary` 读取 `tool-call`（`todowrite`/`update_plan`/`update_steps`）与 `status` 计划帧（Codex `notification:turn/plan/updated`、Antigravity `plan`/`plan_update`/`plan_removed`），按 `(sequence, sequence_index, ordinal)` 顺序回放并处理失败调用、清除与截断帧 |
+| `Thread Tree` 全工作区线程树 | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `orchestration.db`（`dispatch_contexts` + `worker_dispatches` + `tasks` + `question_threads`）与 `agent-session-domain.db`（`agent_session_records`、`agent_session_tabs`、`journal_chat_state.last_activity_at`、`journal_item_subagent_names`、`journal_items`） | 仅限当前工作区内（按 `worktree_id` / `location.workspaceId` 严格过滤），始终锚定 L1 根节点，统一融合 `worker-start` 派发父子线程、带 `Fork` 标签的 `forkedFrom` 分叉对话、会话内子代理与同工作区独立根对话；按 `agent_session_tabs` 判定打开/关闭页签并按 `last_activity_at` 倒序排列；解析原生 `resumeSessionId` 供恢复按钮使用 |
 
 ## 性能与维护损耗评估（原则 2）
 
 - **严禁全表扫描与精确索引约定**：
   - `Current Task` 两步索引查：（1）主键查 `journal_chat_state` 取 `epoch` 与 `context_boundary`；（2）两类查询统一约束 `(session_id, epoch, hidden=0, root=1, sequence > context_boundary)` 分别读取 `tool-call` 与 `status` 计划帧，按 `(sequence, sequence_index, ordinal)` 排序回放并施加单次读取行数（≤ 200 行）与字节（≤ 512 KiB）预算，超限标示摘要不完整；以 `EXPLAIN QUERY PLAN` 实测确认走索引（验收上限 < 10 ms）。
   - `Thread Tree` 编排派发查询只读本机 `orchestration.db`（独立 `.db` + `-wal` 双指纹缓存与 `readOnly: true`），通过 `PRAGMA index_list` 验证原生索引 `idx_dispatch_assignee_orca_session_id` 与 `idx_dispatch_creator_orca_session_id` 存在后以 `INDEXED BY` 定向查询，单次受有界行数/字节预算限制，缺库或结构变化时零报错静默跳过。
-  - `Thread Tree` 分叉祖先链按 `session_id` 主键逐级向上查（O(深度)，每步约 0.02 ms）；**禁止在切换 thread 时全表扫描 `agent_session_records`**，分叉子孙采用有上限的后台低频增量索引缓存，超上限时诚实提示截断。
+  - `Thread Tree` 节点的 `Fork` 标记与原生 `resumeSessionId` 均仅按 `adopted_native_id` 索引或 `session_id` 主键定向查询（零全表扫描），超上限时安全省略标记。
   - 会话内子代理按 `(session_id, epoch, ...)` 走 `journal_item_subagent_names` 与 `journal_items_producer_parent` 索引，按子代理标识独立解析各子代理块状态，无法区分时显示 `unknown`；同样受单次行/字节同步读取预算约束。
   - WAL 指纹统一由 `sqlite-readonly.ts` 同时校验 `.db` + `.db-wal`，并随 `ui.presence` 面板关闭自动休眠。
 - **诚实口径与降级预案**：
-  - `Current Task` 第一版定位为「基于本机 Orca 会话库的尽力同步任务摘要」，不虚称在任意未来版本 100% 永不偏差；若 Orca 升级改动表结构或运行时无 `node:sqlite`，仅降级/隐藏对应子模块，绝不影响 `Side chats` 与其他 6 个区块。
+  - `Current Task` 定位为「基于本机 Orca 会话库的尽力同步任务摘要」，不虚称在任意未来版本 100% 永不偏差；若 Orca 升级改动表结构或运行时无 `node:sqlite`，仅降级/隐藏对应子模块，绝不影响 `Thread Tree` 与其他 6 个区块。
 
 ## 独立故障隔离边界（原则 3）
 
-- 区块 4 内部拆为三个互不阻塞的子采集器：`side-chats`（官方 API）、`current-task`（DB 索引查询）、`thread-tree`（DB 主键与有界缓存查询）。
+- 区块 4 内部拆为互不阻塞的子采集器：`agents.list` 实时状态、`current-task`（DB 索引查询）、`thread-tree`（DB 主键与有界缓存查询）。
 - 任一子采集器报错、超体积或表结构不兼容，仅隐藏或降级该子部分，并设循环引用深度保护（上限 16 层）防损坏数据死循环。
-- 远程工作区无法读取远端 `agent-session-domain.db` 时，自动仅保留官方接口可达的 `Side chats`，不报误导性错误。
+- 远程工作区无法读取远端 `agent-session-domain.db` 或 `agents.list({ workspaceId })` 返回 `selector_not_found` 时，先尝试无参 `agents.list()`，仍为空时安静隐藏，绝不报红错。
 
 ## 状态示意
 
 ```text
-# 第 3 层常规态（上组 + 分隔符 + 下组）
+# 常规态（上组 L1 根统一线程树方案 A + 全宽淡化内部分割线 + 下组默认收起 Current Task）
 +--------------------------------------------------+
-| TASKS & SIDE CHATS                               |
-| Current Task                               2/4 > |
-| > Align quota bar and repo row layout            |
-| Side chats                                       |
-|   (o) docs-sync                            Done  |
-|   (*) research-orca-api                 Working  |
-| - - - - - - - - - - - - - - - - - - - - - - - -  |
-| THREAD TREE (L3)                                 |
-| ┌ Team Leader - Plugins                          |
-| │ └─ Worker - Summary Card                       |
-| │    └─ ● feat: summary card layout plan  (Now)  |
-| │       ├─ (*) check-quota-schema       Working  |
-| │       │  └─ (o) verify-bucket-fields     Done  |
-| │       └─ (!) check-git-diff           Waiting  |
+| Tasks & Threads                                  |
+| Thread Tree (L1)                                 |
+| |● Team Leader - Plugins                         |
+| ├── ● Worker - Summary Card               ▷  ⊞   |
+| │   ├── ● check-quota-schema              ▷  ⊞   |
+| │   └── ● docs-sync [Fork]                ▷  ⊞   |
+| └── Show 12 closed                               |
+| ------------------------------------------------ |
+| Current Task 4/4 >                      All done |
 +--------------------------------------------------+
 
-# 第 5 层祖先折叠态
+# 有进行中步骤时的 Current Task 折叠预览态
 +--------------------------------------------------+
-| THREAD TREE (L5)                                 |
-| ┌ Team Leader - Plugins                          |
-| │ └─ ... (2 ancestors, click to expand)          |
-| │    └─ Worker - Quota Research                  |
-| │       └─ ● verify-bucket-fields         (Now)  |
-| │          └─ (*) parse-cli-json        Working  |
+| Current Task 2/4 >                               |
+|   <play>  Refine thread tree lines               |
 +--------------------------------------------------+
 ```
 
 ## 待确认项
 
-- 无（点击 `Side chats` 或 `Thread Tree` 节点第一版已确认保持纯只读，不申请额外 `workspace:write` 权限）。
+- 无（已取消自造 `Side chats` 与 `Current Task` 的原生 `view.tasks` 按钮，采用方案 A 单一职责视觉语言与全宽无缝内部分割线，见 [UI 呈现与整体交互设计](../ui-and-interaction.md)）。

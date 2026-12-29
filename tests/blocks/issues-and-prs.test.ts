@@ -362,7 +362,7 @@ describe('issues-and-prs collector', () => {
     const remote = await collector.collect(
       makeCollectContext(makeScope({ isRemote: true, hostConfirmedLocal: false }))
     )
-    assert.equal(remote.status, 'degraded')
+    assert.equal(remote.status, 'hidden')
     assert.equal(remote.data, null)
     assert.equal(cliCalls, 0)
 
@@ -630,6 +630,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T05:00:00Z',
       headRefName: 'feat/merged',
       ciStatus: 'OK',
+      commentCount: 4,
       fetchedAt: 100
     })
     items.set(makeGitHubItemKey('acme', 'app', 'pr', 11), {
@@ -644,6 +645,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T23:00:00Z',
       headRefName: 'feat/fail',
       ciStatus: 'FAIL',
+      commentCount: 7,
       fetchedAt: 100
     })
     items.set(makeGitHubItemKey('acme', 'app', 'pr', 12), {
@@ -658,6 +660,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T02:00:00Z',
       headRefName: 'feat/open',
       ciStatus: 'PEND',
+      commentCount: 0,
       fetchedAt: 100
     })
     items.set(makeGitHubItemKey('acme', 'app', 'pr', 13), {
@@ -672,6 +675,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T06:00:00Z',
       headRefName: 'feat/closed',
       ciStatus: 'OK',
+      commentCount: null,
       fetchedAt: 100
     })
 
@@ -714,6 +718,10 @@ describe('issues-and-prs collector', () => {
     assert.deepEqual(
       res.data?.prs.map((p) => p.number),
       [12, 11, 14, 10, 13]
+    )
+    assert.deepEqual(
+      res.data?.prs.map((p) => p.commentCount),
+      [0, 7, null, 4, null]
     )
   })
 
@@ -881,11 +889,12 @@ describe('issues-and-prs collector', () => {
     assert.equal(res.data?.issues[0]?.githubEnriched, false)
     assert.equal(res.data?.prs.length, 1)
     assert.equal(res.data?.prs[0]?.url, 'https://github.com/acme/app/pull/12')
+    assert.equal(res.data?.prs[0]?.commentCount, null)
   })
 })
 
 describe('issues-and-prs view', () => {
-  it('keeps all open items expanded by default, folds only closed/merged, renders single-row 3-column layout with SVG icons, escapes XSS, and preserves PanelShell banners', () => {
+  it('keeps all open items expanded by default, folds only closed/merged, orders #N before title, renders shared SVG icons & PR comments+CI, escapes XSS, and preserves PanelShell banners', () => {
     const doc = makeFakeDocumentWithNs()
     const container = new FakeElement('div')
     const banner = new FakeElement('div')
@@ -1000,6 +1009,7 @@ describe('issues-and-prs view', () => {
           title: 'Draft summary card PR',
           state: 'DRAFT',
           ciStatus: 'FAIL',
+          commentCount: 3,
           url: 'https://github.com/acme/app/pull/21',
           createdAt: '2026-12-28T09:00:00Z',
           updatedAt: '2026-12-28T11:00:00Z',
@@ -1014,6 +1024,7 @@ describe('issues-and-prs view', () => {
           title: 'Second open PR',
           state: 'OPEN',
           ciStatus: null,
+          commentCount: null,
           url: 'https://github.com/acme/app/pull/23',
           createdAt: '2026-12-27T09:00:00Z',
           updatedAt: '2026-12-28T10:30:00Z',
@@ -1028,6 +1039,7 @@ describe('issues-and-prs view', () => {
           title: 'No URL PR',
           state: 'MERGED',
           ciStatus: 'OK',
+          commentCount: 1,
           url: null,
           createdAt: '2026-12-25T08:00:00Z',
           updatedAt: '2026-12-28T08:00:00Z',
@@ -1068,37 +1080,70 @@ describe('issues-and-prs view', () => {
     assert.equal(root.findByAttr('data-action', 'toggle-issues')?.textContent, 'Show 1 closed issue')
     assert.equal(root.findByAttr('data-action', 'toggle-prs')?.textContent, 'Show 1 closed PR')
 
-    // Single-row 3-column layout: left SVG icon + badge text, middle title + pinned #N, right meta.
+    // Single-row 4-column DOM order: badge -> #N -> title -> meta.
     const issue1 = root.findByAttr('data-issue-id', 'i-1')
     assert.ok(issue1)
+    assert.deepEqual(
+      issue1.children.map((child) => child.className.split(/\s+/)[0]),
+      ['sc-ip-badge', 'sc-ip-num', 'sc-ip-title', 'sc-ip-meta']
+    )
     assert.equal(issue1.findByClass('sc-ip-badge')?.findByClass('sc-ip-badge-text')?.textContent, 'Open')
     const svgIcon = issue1.findByClass('sc-ip-badge')?.children[0]
     assert.equal(svgIcon?.tagName, 'SVG')
+    assert.equal(svgIcon?.getAttribute('data-icon'), 'issue-open')
     assert.equal(svgIcon?.getAttribute('width'), '12')
-    assert.equal(issue1.findByClass('sc-ip-main')?.findByClass('sc-ip-title')?.textContent, '<img src=x onerror=alert(1)>')
-    assert.equal(issue1.findByClass('sc-ip-main')?.findByClass('sc-ip-num')?.textContent, '#11')
-    assert.equal(issue1.findByClass('sc-ip-meta')?.findByClass('sc-ip-comments')?.textContent, '8')
+    assert.equal(issue1.findByClass('sc-ip-num')?.textContent, '#11')
+    assert.equal(issue1.findByClass('sc-ip-title')?.textContent, '<img src=x onerror=alert(1)>')
+    const issue1Comments = issue1.findByClass('sc-ip-meta')?.findByClass('sc-ip-comments')
+    assert.equal(issue1Comments?.children[0]?.tagName, 'SVG')
+    assert.equal(issue1Comments?.children[0]?.getAttribute('data-icon'), 'comment')
+    assert.equal(issue1Comments?.findByClass('sc-ip-comment-count')?.textContent, '8')
     assert.equal(issue1.findByClass('sc-ip-meta')?.findByClass('sc-ip-unread')?.textContent, '+2*')
+    const fmtLocal = (iso: string): string => {
+      const d = new Date(Date.parse(iso))
+      const pad = (n: number): string => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+    }
     assert.equal(
       issue1.getAttribute('title'),
-      '<img src=x onerror=alert(1)> (#11)\nPlatform: GH\nCreated: 2026-12-27T08:00:00Z\nUpdated: 2026-12-28T10:00:00Z\nAssignees: alice-vance'
+      `<img src=x onerror=alert(1)> (#11)\nCreated: ${fmtLocal('2026-12-27T08:00:00Z')}\nUpdated: ${fmtLocal('2026-12-28T10:00:00Z')}`
     )
 
-    // Offline issue without title omits duplicate #N and right meta.
+    // Offline issue without title keeps #15 in .sc-ip-num without duplicating #15 #15.
     const offlineIssue = root.findByAttr('data-issue-id', 'i-offline')
-    assert.equal(offlineIssue?.findByClass('sc-ip-title')?.textContent, '#15')
-    assert.equal(offlineIssue?.findByClass('sc-ip-num'), null)
+    assert.equal(offlineIssue?.findByClass('sc-ip-num')?.textContent, '#15')
+    assert.equal(offlineIssue?.findByClass('sc-ip-title')?.textContent, '')
     assert.equal(offlineIssue?.findByClass('sc-ip-meta'), null)
 
-    // PR without ciStatus omits right meta column entirely.
+    // PR with neither comments nor ciStatus omits right meta column entirely.
     const openPr2 = root.findByAttr('data-pr-id', 'p-open-2')
     assert.equal(openPr2?.findByClass('sc-ip-meta'), null)
     assert.equal(openPr2?.findByClass('sc-ip-num')?.textContent, '#23')
+    assert.deepEqual(
+      openPr2?.children.map((child) => child.className.split(/\s+/)[0]),
+      ['sc-ip-badge', 'sc-ip-num', 'sc-ip-title']
+    )
 
-    // PR with ciStatus renders right meta with data-ci attribute.
+    // PR with both commentCount and ciStatus renders SVG comment icon + count alongside CI label.
     const draftPr = root.findByAttr('data-pr-id', 'p-1')
-    assert.equal(draftPr?.findByClass('sc-ip-ci')?.textContent, 'CI:FAIL')
-    assert.equal(draftPr?.findByClass('sc-ip-ci')?.getAttribute('data-ci'), 'FAIL')
+    assert.deepEqual(
+      draftPr?.children.map((child) => child.className.split(/\s+/)[0]),
+      ['sc-ip-badge', 'sc-ip-num', 'sc-ip-title', 'sc-ip-meta']
+    )
+    const draftPrComments = draftPr?.findByClass('sc-ip-meta')?.findByClass('sc-ip-comments')
+    assert.equal(draftPrComments?.children[0]?.tagName, 'SVG')
+    assert.equal(draftPrComments?.children[0]?.getAttribute('data-icon'), 'comment')
+    assert.equal(draftPrComments?.findByClass('sc-ip-comment-count')?.textContent, '3')
+    const draftPrCi = draftPr?.findByClass('sc-ip-ci')
+    assert.equal(draftPrCi?.getAttribute('data-ci'), 'FAIL')
+    assert.equal(draftPrCi?.getAttribute('title'), 'Some checks failed')
+    assert.equal(draftPrCi?.children[0]?.getAttribute('data-icon'), 'x-circle')
+
+    // Refresh button renders shared Lucide refresh SVG icon and aria-label.
+    const refreshBtn = root.findByAttr('data-action', 'refresh')
+    assert.equal(refreshBtn?.getAttribute('aria-label'), 'Refresh Issues & PRs')
+    assert.equal(refreshBtn?.children[0]?.tagName, 'SVG')
+    assert.equal(refreshBtn?.children[0]?.getAttribute('data-icon'), 'refresh')
 
     // Expand closed issues: button says `Hide closed issues` (no ^ or v).
     root.findByAttr('data-action', 'toggle-issues')?.click()
@@ -1108,14 +1153,56 @@ describe('issues-and-prs view', () => {
     assert.equal(issue2?.findByClass('sc-ip-meta'), null)
     assert.equal(issue2?.findByClass('sc-ip-comments'), null)
 
-    // Expand closed PRs: missing URL PR is non-clickable disabled div.
+    // Expand closed PRs: missing URL PR is non-clickable disabled div and renders both comment count & CI.
     root.findByAttr('data-action', 'toggle-prs')?.click()
     assert.equal(root.findAllByClass('sc-ip-pr').length, 3)
     assert.equal(root.findByAttr('data-action', 'toggle-prs')?.textContent, 'Hide closed PRs')
     const pr2 = root.findByAttr('data-pr-id', 'p-2')
     assert.equal(pr2?.tagName, 'DIV')
     assert.equal(pr2?.getAttribute('aria-disabled'), 'true')
-    assert.equal(pr2?.findByClass('sc-ip-ci')?.textContent, 'CI:OK')
+    assert.equal(pr2?.findByClass('sc-ip-comment-count')?.textContent, '1')
+    const pr2Ci = pr2?.findByClass('sc-ip-ci')
+    assert.equal(pr2Ci?.getAttribute('data-ci'), 'OK')
+    assert.equal(pr2Ci?.getAttribute('title'), 'All checks passed')
+    assert.equal(pr2Ci?.children[0]?.getAttribute('data-icon'), 'check-circle')
+
+    // Refreshing state spins only the refresh SVG icon (not the button border box).
+    const refreshingContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      refreshingContainer as unknown as HTMLElement,
+      { ...snapshot, data: { ...data, refreshing: true } },
+      helpers
+    )
+    const spinningBtn = refreshingContainer.findByAttr('data-action', 'refresh')
+    assert.equal(spinningBtn?.getAttribute('data-refreshing'), 'true')
+    assert.ok(!spinningBtn?.className.split(/\s+/).includes('sc-spinning'))
+    assert.ok(spinningBtn?.children[0]?.getAttribute('class')?.split(/\s+/).includes('sc-ip-refresh-icon'))
+    assert.ok(spinningBtn?.children[0]?.getAttribute('class')?.split(/\s+/).includes('sc-spinning'))
+
+    // PR with commentCount only (ciStatus null) still renders .sc-ip-meta.
+    const commentOnlyPrContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      commentOnlyPrContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          issues: [],
+          prs: [
+            {
+              ...data.prs[0]!,
+              ciStatus: null,
+              commentCount: 5
+            }
+          ]
+        }
+      },
+      helpers
+    )
+    assert.equal(commentOnlyPrContainer.findByClass('sc-ip-comment-count')?.textContent, '5')
+    assert.equal(commentOnlyPrContainer.findByClass('sc-ip-ci'), null)
 
     // Re-render preserves PanelShell banner and omits old root.
     view.render(container as unknown as HTMLElement, snapshot, helpers)
@@ -1185,6 +1272,7 @@ describe('issues-and-prs view', () => {
               title: 'Open PR',
               state: 'OPEN',
               ciStatus: null,
+              commentCount: null,
               url: 'https://github.com/acme/app/pull/3',
               createdAt: null,
               updatedAt: null,
@@ -1199,6 +1287,7 @@ describe('issues-and-prs view', () => {
               title: 'Merged PR',
               state: 'MERGED',
               ciStatus: null,
+              commentCount: null,
               url: 'https://github.com/acme/app/pull/4',
               createdAt: null,
               updatedAt: null,
@@ -1218,10 +1307,11 @@ describe('issues-and-prs view', () => {
 
     container.findByAttr('data-action', 'toggle-issues')?.click()
     container.findByAttr('data-action', 'toggle-prs')?.click()
-    assert.equal(container.findByAttr('data-issue-id', 'i-open')?.findByClass('sc-ip-icon')?.textContent, '⊙')
-    assert.equal(container.findByAttr('data-issue-id', 'i-closed')?.findByClass('sc-ip-icon')?.textContent, '✓')
-    assert.equal(container.findByAttr('data-pr-id', 'p-open')?.findByClass('sc-ip-icon')?.textContent, '⎇')
-    assert.equal(container.findByAttr('data-pr-id', 'p-merged')?.findByClass('sc-ip-icon')?.textContent, '⑂')
+    assert.equal(container.findByAttr('data-issue-id', 'i-open')?.findByClass('sc-ip-icon')?.textContent, 'o')
+    assert.equal(container.findByAttr('data-issue-id', 'i-closed')?.findByClass('sc-ip-icon')?.textContent, 'v')
+    assert.equal(container.findByAttr('data-pr-id', 'p-open')?.findByClass('sc-ip-icon')?.textContent, 'p')
+    assert.equal(container.findByAttr('data-pr-id', 'p-merged')?.findByClass('sc-ip-icon')?.textContent, 'm')
+    assert.equal(container.findByAttr('data-action', 'refresh')?.findByClass('sc-ip-refresh-icon')?.textContent, 'R')
   })
 
   it('calls openExternal synchronously and clears +K* ONLY when opened === true', async () => {
@@ -1304,7 +1394,7 @@ describe('issues-and-prs view', () => {
     await flushMicrotasks()
     assert.deepEqual(storage.get(ISSUES_READ_STATE_STORAGE_KEY), { 'acme/app#11': 8 })
     assert.deepEqual(readCallbacks, [{ key: 'acme/app#11', count: 8 }])
-    assert.equal(container.findByClass('sc-ip-comments')?.textContent, '8')
+    assert.equal(container.findByClass('sc-ip-comment-count')?.textContent, '8')
     assert.equal(container.findByClass('sc-ip-unread'), null)
   })
 
@@ -1347,6 +1437,7 @@ describe('issues-and-prs view', () => {
               title: null,
               state: null,
               ciStatus: null,
+              commentCount: null,
               url: 'https://github.com/acme/app/pull/12',
               createdAt: null,
               updatedAt: null,
@@ -1363,7 +1454,7 @@ describe('issues-and-prs view', () => {
     assert.ok(container.findByAttr('data-group', 'prs'))
     assert.equal(container.findByAttr('data-offline-badge', 'true')?.textContent, 'GitHub offline')
     assert.equal(container.findByClass('sc-ip-badge-text')?.textContent, 'PR')
-    assert.equal(container.findByClass('sc-ip-icon')?.textContent, '•')
+    assert.equal(container.findByClass('sc-ip-icon')?.textContent, '.')
     container.findByClass('sc-ip-pr')?.click()
     assert.deepEqual(openedUrls, ['https://github.com/acme/app/pull/12'])
   })
@@ -1500,6 +1591,7 @@ describe('issues-and-prs view', () => {
                 title: 'Old closed failing PR',
                 state: 'CLOSED',
                 ciStatus: 'FAIL',
+                commentCount: 2,
                 url: 'https://github.com/acme/app/pull/80',
                 createdAt: '2026-12-28T12:00:00Z',
                 updatedAt: '2026-12-28T12:00:00Z',
@@ -1517,6 +1609,7 @@ describe('issues-and-prs view', () => {
                 title: 'Active open PR',
                 state: 'OPEN',
                 ciStatus: 'OK',
+                commentCount: 6,
                 url: 'https://github.com/acme/app/pull/81',
                 createdAt: '2026-12-26T11:00:00Z',
                 updatedAt: '2026-12-28T11:00:00Z',
@@ -1565,8 +1658,255 @@ describe('issues-and-prs view', () => {
     )
     const refreshBtn = container.findByAttr('data-action', 'refresh')
     assert.ok(refreshBtn)
+    assert.ok(refreshBtn.className.split(/\s+/).includes('sc-icon-btn'))
     refreshBtn.click()
     await Promise.resolve()
     assert.deepEqual(refreshed, ['issues-and-prs'])
+  })
+
+  it('shows latest 1 closed item when a group has zero open items and applies unified control classes', () => {
+    const doc = makeFakeDocumentWithNs()
+    const helpers: BlockViewHelpers = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    }
+
+    const mkIssue = (id: string, num: number) => ({
+      id,
+      readKey: `acme/app#${num}`,
+      number: num,
+      label: `#${num}`,
+      provider: 'github',
+      title: `Closed issue ${num}`,
+      state: 'CLOSED' as const,
+      url: `https://github.com/acme/app/issues/${num}`,
+      assignees: [] as const,
+      commentCount: 0,
+      unreadCount: 0,
+      createdAt: null,
+      updatedAt: null,
+      inCurrentThread: false,
+      githubEnriched: true
+    })
+
+    const mkPr = (id: string, num: number, state: 'CLOSED' | 'MERGED') => ({
+      id,
+      number: num,
+      label: `#${num}`,
+      provider: 'github',
+      title: `${state} PR ${num}`,
+      state,
+      ciStatus: null,
+      commentCount: null,
+      url: `https://github.com/acme/app/pull/${num}`,
+      createdAt: null,
+      updatedAt: null,
+      inCurrentThread: false,
+      githubEnriched: true
+    })
+
+    // Multiple closed issues & multiple closed/merged PRs with zero open items.
+    const multiContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      multiContainer as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-zero::multi',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          issues: [mkIssue('i-3', 3), mkIssue('i-2', 2), mkIssue('i-1', 1)],
+          prs: [mkPr('p-2', 20, 'MERGED'), mkPr('p-1', 10, 'CLOSED')]
+        }
+      },
+      helpers
+    )
+
+    const refreshBtn = multiContainer.findByAttr('data-action', 'refresh')
+    assert.ok(refreshBtn?.className.split(/\s+/).includes('sc-icon-btn'))
+
+    assert.equal(multiContainer.findAllByClass('sc-ip-issue').length, 1)
+    assert.equal(multiContainer.findAllByClass('sc-ip-issue')[0]?.getAttribute('data-issue-id'), 'i-3')
+    const issueToggle = multiContainer.findByAttr('data-action', 'toggle-issues')
+    assert.ok(issueToggle?.className.split(/\s+/).includes('sc-inline-toggle'))
+    assert.equal(issueToggle?.textContent, 'Show 2 more closed issues')
+
+    assert.equal(multiContainer.findAllByClass('sc-ip-pr').length, 1)
+    assert.equal(multiContainer.findAllByClass('sc-ip-pr')[0]?.getAttribute('data-pr-id'), 'p-2')
+    const prToggle = multiContainer.findByAttr('data-action', 'toggle-prs')
+    assert.ok(prToggle?.className.split(/\s+/).includes('sc-inline-toggle'))
+    assert.equal(prToggle?.textContent, 'Show 1 more closed PR')
+
+    // Expanding shows the remaining items and updates labels to Hide closed ...
+    issueToggle?.click()
+    assert.equal(multiContainer.findAllByClass('sc-ip-issue').length, 3)
+    assert.equal(multiContainer.findByAttr('data-action', 'toggle-issues')?.textContent, 'Hide closed issues')
+    prToggle?.click()
+    assert.equal(multiContainer.findAllByClass('sc-ip-pr').length, 2)
+    assert.equal(multiContainer.findByAttr('data-action', 'toggle-prs')?.textContent, 'Hide closed PRs')
+
+    // Only 1 closed issue and 1 merged PR: show both directly with NO toggle buttons.
+    const singleContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      singleContainer as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-zero::single',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          issues: [mkIssue('i-only', 99)],
+          prs: [mkPr('p-only', 88, 'MERGED')]
+        }
+      },
+      helpers
+    )
+
+    assert.equal(singleContainer.findAllByClass('sc-ip-issue').length, 1)
+    assert.equal(singleContainer.findByAttr('data-action', 'toggle-issues'), null)
+    assert.equal(singleContainer.findAllByClass('sc-ip-pr').length, 1)
+    assert.equal(singleContainer.findByAttr('data-action', 'toggle-prs'), null)
+
+    // Initial unenriched refreshing snapshot renders a single loading line instead of flashing all closed items open.
+    const loadingContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      loadingContainer as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-zero::loading',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          offline: false,
+          offlineReason: null,
+          refreshing: true,
+          issues: [
+            { ...mkIssue('i-u1', 1), state: null, githubEnriched: false },
+            { ...mkIssue('i-u2', 2), state: null, githubEnriched: false }
+          ],
+          prs: [
+            { ...mkPr('p-u1', 3, 'MERGED'), state: null, githubEnriched: false }
+          ]
+        }
+      },
+      helpers
+    )
+    assert.equal(loadingContainer.findByClass('sc-ip-loading')?.textContent, 'Loading Issues & PRs…')
+    assert.equal(loadingContainer.findAllByClass('sc-ip-issue').length, 0)
+    assert.equal(loadingContainer.findAllByClass('sc-ip-pr').length, 0)
+  })
+
+  it('merges workspace repo branch PRs (including additional repos) into Issues & PRs without duplicates', async () => {
+    const scope = makeScope()
+    const collector = createIssuesAndPrsCollector({
+      readReferences: async () => [
+        {
+          id: 'gh:acme/plugin#pr:6',
+          canonicalKey: 'gh:acme/plugin#pr:6',
+          kind: 'pr',
+          provider: 'github',
+          number: 6,
+          label: '#6',
+          title: 'Old PR 6',
+          url: 'https://github.com/acme/plugin/pull/6',
+          githubRef: { owner: 'acme', repo: 'plugin', kind: 'pr', number: 6 },
+          inCurrentThread: false
+        }
+      ],
+      getBranchPrReferences: (workspaceId) =>
+        workspaceId === scope.workspaceId
+          ? [
+              {
+                id: 'gh:acme/plugin#pr:12',
+                canonicalKey: 'gh:acme/plugin#pr:12',
+                kind: 'pr',
+                provider: 'github',
+                number: 12,
+                label: '#12',
+                title: 'feat: Summary Card V2',
+                url: 'https://github.com/acme/plugin/pull/12',
+                githubRef: { owner: 'acme', repo: 'plugin', kind: 'pr', number: 12 },
+                inCurrentThread: true
+              },
+              {
+                id: 'gh:acme/plugin#pr:6',
+                canonicalKey: 'gh:acme/plugin#pr:6',
+                kind: 'pr',
+                provider: 'github',
+                number: 6,
+                label: '#6',
+                title: 'Duplicate PR 6',
+                url: 'https://github.com/acme/plugin/pull/6',
+                githubRef: { owner: 'acme', repo: 'plugin', kind: 'pr', number: 6 },
+                inCurrentThread: true
+              }
+            ]
+          : [],
+      githubCache: {
+        async readBatch(req) {
+          const items = new Map<string, GitHubItemMetadata>()
+          for (const ref of req.refs) {
+            if (ref.number === 12) {
+              items.set('acme/plugin#pr:12', {
+                kind: 'pr',
+                owner: 'acme',
+                repo: 'plugin',
+                number: 12,
+                title: 'feat: Summary Card V2',
+                state: 'OPEN',
+                url: 'https://github.com/acme/plugin/pull/12',
+                createdAt: '2026-12-29T05:00:00Z',
+                updatedAt: '2026-12-29T05:10:00Z',
+                headRefName: 'feat/v2',
+                ciStatus: 'OK',
+                commentCount: 2,
+                fetchedAt: 1000
+              })
+            } else if (ref.number === 6) {
+              items.set('acme/plugin#pr:6', {
+                kind: 'pr',
+                owner: 'acme',
+                repo: 'plugin',
+                number: 6,
+                title: 'Old PR 6',
+                state: 'MERGED',
+                url: 'https://github.com/acme/plugin/pull/6',
+                createdAt: '2026-12-20T05:00:00Z',
+                updatedAt: '2026-12-20T05:10:00Z',
+                headRefName: 'old-branch',
+                ciStatus: null,
+                commentCount: 0,
+                fetchedAt: 1000
+              })
+            }
+          }
+          return { items, offline: false, offlineReason: null, refreshing: false, lastFetchedAt: 1000 }
+        }
+      }
+    })
+
+    const res = await collector.collect(makeCollectContext(makeScope()))
+    assert.equal(res.status, 'ready')
+    assert.deepEqual(
+      res.data?.prs.map((p) => ({ number: p.number, state: p.state, title: p.title })),
+      [
+        { number: 12, state: 'OPEN', title: 'feat: Summary Card V2' },
+        { number: 6, state: 'MERGED', title: 'Old PR 6' }
+      ]
+    )
   })
 })

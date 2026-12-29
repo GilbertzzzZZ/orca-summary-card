@@ -13,19 +13,21 @@ status: active
 ## 呈现内容与交互设计
 
 - **空态隐藏**：当前作用域下既无关联 Issue 也无关联 PR 时，整个区块自动隐藏；仅有一类时只显示有数据的那一类，且仅在同时存在 Issue 组与 PR 组时才渲染组间分隔线。
-- **单行三段式条目布局（Issue 与 PR 统一）**：
-  - **左段（状态图标 + 语义色标签）**：每个条目最左侧展示带内置 SVG 图标与高对比语义配色的紧凑状态标签（Issue：`Open` 绿、`Closed` 灰/紫；PR：`Open` 绿、`Draft` 灰、`Merged` 紫、`Closed` 红；离线无元信息时回退为 `Issue` / `PR`），兼容深浅双主题。
-  - **中段（截断标题 + 固定尾部编号 `#N`）**：标题超长时省略截断，紧跟其后固定保留 `#N` 编号（`flex-shrink: 0`），确保标题再长也不会将编号挤出可视区域。
-  - **右段（关键附加信息）**：右对齐展示精简信号，Issue 为评论数与未读增量（0 评论隐藏；有未读时高亮 `+K*`），PR 为检查汇总状态图标/标签（`CI:OK` / `CI:FAIL` / `CI:PEND`）。
+- **单行结构（Issue 与 PR 统一，2026-12-29 调整）**：
+  - **最左（定宽圆角矩形加粗状态标签）**：展示带内置 SVG 图标与高对比语义配色的定宽（`4.5rem`、高 `20px`、圆角 `4px`、加粗字重 `700`）状态标签（Issue：`Open` 绿、`Closed` 灰/紫；PR：`Open` 绿、`Draft` 灰、`Merged` 紫、`Closed` 红；离线无元信息时回退为 `Issue` / `PR`），与 `Workspace Repos` 的 `PR #N` 标签高度、圆角和字重保持完全一致，保证多行 `#N` 与标题左边缘垂直对齐；Issues 与 PRs 两组之间使用全宽淡化内部分割线衔接。
+  - **紧随其后（标题前固定宽度编号 `#N`）**：编号固定放在标题 **前面**，使用等宽字体与固定宽度列（`flex-shrink: 0`），使多行标题左边缘垂直对齐且编号永远不会被长标题挤走。
+  - **中间（弹性标题）**：标题占满中间弹性空间，超长时单行省略截断，悬停显示完整标题。
+  - **最右（矢量评论图标 + 数量 + 参考 T3 Code 的语义化 CI 图标）**：右对齐使用轻量线性 SVG 评论图标加评论数量（有未读增量时高亮 `+K*`）；PR 行在评论数旁按 GitHub `statusCheckRollup` 渲染语义化矢量 CI 图标（通过绿圈对勾 `check-circle`、失败红圈叉 `x-circle`、运行中琥珀时钟 `clock`，悬停提示状态；仓库未配置 CI 检查时自动静默不显示）。
 - **排序与折叠策略（Issue 与 PR 统一）**：
   - **创建时间倒序**：默认按 `createdAt` 降序排列（最新创建的在最上面；缺少 `createdAt` 时回退 `updatedAt` 降序，再回退编号降序）。
-  - **未关闭常驻展开、已关闭默认折叠**：所有未关闭项（Issue 的 `OPEN` 及离线未知态；PR 的 `OPEN` / `DRAFT` 及离线未知态）默认全部展开显示；已完成或关闭项（Issue 的 `CLOSED`；PR 的 `MERGED` / `CLOSED`）默认收起在每组底部的紧凑折叠按钮中（如 `Show N closed` / `Hide closed`，不使用怪异字符 `v`/`^`），点击原地展开或收起。
-- **顶部操作对齐**：手动刷新按钮 `↻` 与区块标题 `ISSUES & PRS` 齐平右对齐，不额外占用空白工具行。
+  - **未关闭常驻展开、全关闭至少展示最新 1 条、折叠按钮右对齐**：所有未关闭项（Issue 的 `OPEN` 及离线未知态；PR 的 `OPEN` / `DRAFT` 及离线未知态）默认全部展开显示；当某一组（Issue 或 PR）不存在任何未关闭项时，默认展示该组最新创建的 1 条已关闭/已合并项，其余项收起在每组底部右对齐的纯文字折叠按钮中（如 `Show N more closed issues` / `Show N closed issues` / `Hide closed issues`，不使用箭头字符），点击原地展开或收起。
+- **工作区仓库分支 PR 自动汇入**：除 `orca reference list` 登记的事项外，自动并入 `Workspace Repos` 通过共享 `github-cache.ts` 查得的各仓库活跃分支 PR（含多仓工作区的附加仓库，如附加仓上的开放 PR），按 `owner/repo#pr:number` 去重且零新增独立网络请求。
+- **顶部操作对齐**：手动刷新按钮 `↻` 与区块标题 `Issues & PRs` 齐平右对齐，不额外占用空白工具行。
 - **交互设计**：
   - 外部链接点击一律在 Panel 的用户 `click` 事件同步链路内直接调用 `window.orca.shell.openExternal(url)`（绝不经 Worker 转发，满足 Orca transient user activation 与 surface 权限限制）。
   - 点击 Issue 时，仅在 `shell.openExternal` 返回 `{ opened: true }` 后才更新该 Issue 的已读评论数基线（用户取消弹窗时不误清未读提醒）。
   - 点击 PR 交互优先对齐 Orca 原生行为；在插件接口未开放内置 PR / Checks 视图前通过 `shell.openExternal` 打开对应网页；若某条关联记录缺失 `url`，保留只读编号且禁用点击。
-  - 悬停条目显示完整标题、创建/更新时间、负责人与检查项摘要；提供单区块手动刷新按钮以便刚推代码后主动更新。
+  - 悬停条目仅展示完整标题及本地 24 小时制 `YYYY-MM-DD HH:MM` 的创建与更新时间（去掉冗余平台标识、秒数与 UTC 尾标）；提供单区块手动刷新按钮以便刚推代码后主动更新。
 
 ## 数据来源评估（原则 1）
 
@@ -40,7 +42,7 @@ status: active
 - **实测耗时**：`orca reference list --worktree` 约 30–60 ms；单次批量 GitHub GraphQL 约 1.0–1.2 秒。
 - **防卡顿、防限流与路径兼容**：
   - **合并批查**：把同一工作区内的多条 GitHub Issue 与 PR 合并为单次 GraphQL 查询，压缩网络往返次数。
-  - **长 TTL 缓存 + 后台刷新**：缓存有效期 90–180 秒，切换 thread 时秒出缓存快照并按需后台刷新，绝不阻塞卡片渲染。
+  - **长 TTL 缓存 + 持久化预热 + 事件即时刷新**：缓存有效期 120 秒，启动时从插件私有 `storage` 预热已知分支 PR 实现零空白首屏；当 `Workspace Repos` 注册新同仓非默认分支（冷启动竞态、展开附加仓或切分支）或检测到分支推送活动时，即时触发单次合批后台刷新并保持单飞行去重，绝不阻塞卡片渲染。
   - **macOS `PATH` 兼容**：GUI 启动的桌面端进程 `PATH` 常缺 Homebrew 路径，`orca-cli.ts` 在 `gh` 报 `ENOENT` 时回退探测 `/opt/homebrew/bin` 与 `/usr/local/bin`。
   - **缺字段容错**：关联记录的 `origins` 或 `sessionId` 缺失时自动归入工作区折叠组；远程工作区第一版不跨机透传 `--environment`，直接按本机可达记录或降级处理。
 - **优雅降级**：无网络、未登录 `gh` 或触发限流时，仍直接展示 Orca 原生返回的链接与编号，保证可点击；非 GitHub 平台链接（如 GitLab / Linear / Jira）直接展示原生链接，不引入额外平台 SDK。
@@ -53,25 +55,25 @@ status: active
 ## 状态示意
 
 ```text
-# 常规态（未关闭项常驻展开、已关闭项默认底部折叠）
+# 常规态（圆角加粗标签、编号前置定宽、右侧矢量评论与 CI 图标、右对齐折叠按钮、全宽组间分隔线）
 +--------------------------------------------------+
-| ISSUES & PRS                                   ↻ |
-| [⊙ Open]   refine summary card layout  #11  8+2* |
-| [⊙ Open]   compact quota single row     #7       |
-|   Show 2 closed                                  |
+| Issues & PRs                                 <↻> |
+| [<i-open> Open]   #11  refine layout  <msg> 8+2* |
+| [<i-open> Open]   #7   compact quota  <msg> 2    |
+|                             Show 2 closed issues |
 | ------------------------------------------------ |
-| [⎇ Open]   docs: draft v1 summary plan #12  FAIL |
-|   Show 3 closed                                  |
+| [<p-open> Open]   #12  draft v2 plan <msg> 3 <x> |
+|                                Show 3 closed PRs |
 +--------------------------------------------------+
 
 # GitHub 离线降级态（仅用 Orca 原生关联数据）
 +--------------------------------------------------+
-| ISSUES & PRS                    [GitHub offline] |
-| [Issue]    #11                                   |
-| [PR]       #12                                   |
+| Issues & PRs                      [GitHub offline] |
+| [Issue]   #11                                    |
+| [PR]      #12                                    |
 +--------------------------------------------------+
 ```
 
 ## 待确认项
 
-- 无（已确认按 `createdAt` 倒序、未关闭项默认展开、已关闭/已合并项默认折叠、单行三段式含状态图标配色与固定尾部 `#N`）。
+- 无（远程工作区已确认修错去噪并保持安静降级，不渲染警告框与无效 `Retry` 按钮；PR 右侧已确认同时展示评论数与 CI 状态）。

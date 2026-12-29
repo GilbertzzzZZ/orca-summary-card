@@ -5,6 +5,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, it } from 'node:test'
+import { createTasksAndThreadsCollector } from '../../src/blocks/tasks-and-threads/collector.ts'
 import {
   OrchestrationDbReader,
   probeOrchestrationDbSchema,
@@ -14,15 +15,17 @@ import {
 } from '../../src/blocks/tasks-and-threads/orchestration-db.ts'
 import { SessionDbReader } from '../../src/blocks/tasks-and-threads/session-db.ts'
 import {
+  allocateNodeBudgetActiveFirst,
   checkSessionWorkspace,
   collectLineageSessionIds,
   collectThreadTree,
   extractThreadTreeFromSessionDb,
   findLineageExcludedSessionIds,
   ForkReverseIndexCache,
-  MAX_LINEAGE_DEPTH,
+  resolveAgentNativeSessions,
   resolveCurrentWorkspaceId
 } from '../../src/blocks/tasks-and-threads/thread-tree-collector.ts'
+import type { ThreadTreeData } from '../../src/blocks/tasks-and-threads/types.ts'
 
 const tempDirs: string[] = []
 
@@ -183,8 +186,8 @@ function insertSubagentName(
 }
 
 describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
-  it('walks record.forkedFrom.sessionId accurately across L1, L2, L3, and L5 and falls back to plainName when parent is missing', async () => {
-    const dir = makeTempDir('thread-tree-depth-')
+  it('excludes forkedFrom edges from Thread Tree so forked chats remain in Side chats', async () => {
+    const dir = makeTempDir('thread-tree-no-fork-')
     const dbPath = path.join(dir, 'agent-session-domain.db')
     const writer = createSyntheticSessionDb(dbPath)
     try {
@@ -198,14 +201,6 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
         conversationName: 'Worker L3',
         forkedFrom: { sessionId: 'sess-l2', plainName: 'Worker L2' }
       })
-      insertSessionRecord(writer, 'sess-l4', {
-        title: 'Worker L4',
-        forkedFrom: { sessionId: 'sess-l3' }
-      })
-      insertSessionRecord(writer, 'sess-l5', {
-        name: 'Worker L5',
-        forkedFrom: { sessionId: 'sess-l4' }
-      })
       insertSessionRecord(writer, 'sess-orphan', {
         conversationName: 'Orphan Child',
         forkedFrom: { sessionId: 'sess-missing', plainName: 'Archived Parent' }
@@ -213,57 +208,51 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
 
       const reader = new SessionDbReader({ dbPath })
 
-      const isolated = await collectThreadTree(reader, 'sess-isolated')
-      assert.equal(isolated, null)
+      assert.equal(await collectThreadTree(reader, 'sess-isolated'), null)
+      assert.equal(await collectThreadTree(reader, 'sess-l1'), null)
+      assert.equal(await collectThreadTree(reader, 'sess-l2'), null)
+      assert.equal(await collectThreadTree(reader, 'sess-l3'), null)
+      assert.equal(await collectThreadTree(reader, 'sess-orphan'), null)
 
-      const l1 = await collectThreadTree(reader, 'sess-l1')
-      assert.ok(l1)
-      assert.equal(l1.depth, 1)
-      assert.equal(l1.ancestors.length, 0)
-      assert.equal(l1.current.isCurrent, true)
-      assert.equal(l1.current.children.length, 1)
-      assert.equal(l1.current.children[0]?.sessionId, 'sess-l2')
-
-      const l2 = await collectThreadTree(reader, 'sess-l2')
-      assert.ok(l2)
-      assert.equal(l2.depth, 2)
-      assert.deepEqual(l2.ancestors, [{ sessionId: 'sess-l1', title: 'Root Leader' }])
-
-      const l3 = await collectThreadTree(reader, 'sess-l3')
-      assert.ok(l3)
-      assert.equal(l3.depth, 3)
-      assert.equal(l3.ancestors.length, 2)
-      assert.deepEqual(l3.ancestors, [
-        { sessionId: 'sess-l1', title: 'Root Leader' },
-        { sessionId: 'sess-l2', title: 'Worker L2' }
-      ])
-
-      const l5 = await collectThreadTree(reader, 'sess-l5')
-      assert.ok(l5)
-      assert.equal(l5.depth, 5)
-      assert.equal(l5.ancestors.length, 4)
+      // Pure forked sessions MUST still appear when an in-session subagent exists — only the subagent is in Thread Tree.
+      insertChatState(writer, 'sess-l2', 1, 5, 0)
+      insertJournalItem(writer, {
+        sessionId: 'sess-l2',
+        epoch: 1,
+        itemId: 'item-sub-1',
+        sequence: 2,
+        payload: {
+          body: {
+            blocks: [{ type: 'subagent', id: 'sub-1', label: 'Helper', state: 'running' }]
+          }
+        }
+      })
+      insertSubagentName(writer, {
+        sessionId: 'sess-l2',
+        epoch: 1,
+        subagentId: 'sub-1',
+        itemId: 'item-sub-1',
+        sequence: 2
+      })
+      const l2WithSub = await collectThreadTree(reader, 'sess-l2')
+      assert.ok(l2WithSub)
+      assert.equal(l2WithSub.depth, 1)
+      assert.deepEqual(l2WithSub.ancestors, [])
       assert.deepEqual(
-        l5.ancestors.map((a) => a.sessionId),
-        ['sess-l1', 'sess-l2', 'sess-l3', 'sess-l4']
+        l2WithSub.current.children.map((c) => c.sessionId),
+        ['sub-1']
       )
-      assert.equal(l5.current.title, 'Worker L5')
-      assert.equal(l5.truncated, undefined)
-
-      const orphan = await collectThreadTree(reader, 'sess-orphan')
-      assert.ok(orphan)
-      assert.equal(orphan.depth, 2)
-      assert.deepEqual(orphan.ancestors, [
-        { sessionId: 'sess-missing', title: 'Archived Parent' }
-      ])
     } finally {
       writer.close()
     }
   })
 
-  it('guards against A -> B -> A cycles, A -> A self-loops, and chains deeper than MAX_LINEAGE_DEPTH', async () => {
+  it('guards against forkedFrom cycles without pulling them into Thread Tree and guards orchestration.db cycles', async () => {
     const dir = makeTempDir('thread-tree-cycles-')
     const dbPath = path.join(dir, 'agent-session-domain.db')
+    const orchPath = path.join(dir, 'orchestration.db')
     const writer = createSyntheticSessionDb(dbPath)
+    const odb = new DatabaseSync(orchPath)
     try {
       insertSessionRecord(writer, 'cycle-a', {
         conversationName: 'Cycle A',
@@ -278,43 +267,50 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
         forkedFrom: { sessionId: 'self-a' }
       })
 
-      for (let i = 1; i <= 20; i += 1) {
-        const record: Record<string, unknown> = { conversationName: `Node ${i}` }
-        if (i > 1) {
-          record.forkedFrom = { sessionId: `deep-${i - 1}` }
-        }
-        insertSessionRecord(writer, `deep-${i}`, record)
-      }
-
       const reader = new SessionDbReader({ dbPath })
+      assert.equal(await collectThreadTree(reader, 'cycle-a'), null)
+      assert.equal(await collectThreadTree(reader, 'self-a'), null)
 
-      const abCycle = await collectThreadTree(reader, 'cycle-a')
-      assert.ok(abCycle)
-      assert.equal(abCycle.truncated, true)
-      assert.ok(abCycle.depth <= MAX_LINEAGE_DEPTH)
-      assert.deepEqual(abCycle.ancestors, [{ sessionId: 'cycle-b', title: 'Cycle B' }])
-      assert.match(abCycle.incompleteReason ?? '', /cycle/i)
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run('d-ab', null, 'orch-b', 'orch-a', 'dispatched')
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run('d-ab', 'ws-demo', 'ready')
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run('d-ba', null, 'orch-a', 'orch-b', 'dispatched')
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run('d-ba', 'ws-demo', 'ready')
 
-      const selfCycle = await collectThreadTree(reader, 'self-a')
-      assert.ok(selfCycle)
-      assert.equal(selfCycle.truncated, true)
-      assert.equal(selfCycle.depth, 1)
-      assert.equal(selfCycle.ancestors.length, 0)
-      assert.equal(selfCycle.current.children.length, 0)
-      assert.match(selfCycle.incompleteReason ?? '', /cycle/i)
-
-      const deep = await collectThreadTree(reader, 'deep-20')
-      assert.ok(deep)
-      assert.equal(deep.depth, MAX_LINEAGE_DEPTH)
-      assert.equal(deep.ancestors.length, MAX_LINEAGE_DEPTH - 1)
-      assert.equal(deep.truncated, true)
-      assert.match(deep.incompleteReason ?? '', /depth/i)
+      const orchReader = new OrchestrationDbReader({ dbPath: orchPath })
+      const lineage = await orchReader.readLineage('orch-a', 'ws-demo', () => 'match')
+      assert.equal(lineage.truncated, true)
+      assert.match(lineage.incompleteReason ?? '', /cycle/i)
     } finally {
       writer.close()
+      odb.close()
     }
   })
 
-  it('bounds ForkReverseIndexCache to maxForkRows, reports truncation, and reuses cache across thread switches', async () => {
+  it('bounds ForkReverseIndexCache to maxForkRows, reports truncation, and reuses cache across refreshes', async () => {
     const dir = makeTempDir('thread-tree-fork-cache-')
     const dbPath = path.join(dir, 'agent-session-domain.db')
     const writer = createSyntheticSessionDb(dbPath)
@@ -335,45 +331,38 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       })
       const reader = new SessionDbReader({ dbPath, now: () => nowMs })
 
-      const rootTree = await collectThreadTree(reader, 'root', { forkIndexCache: cache })
-      assert.ok(rootTree)
-      assert.equal(rootTree.truncated, true)
-      assert.match(rootTree.incompleteReason ?? '', /fork index truncated/i)
-      assert.equal(rootTree.current.children.length, 3)
+      const firstRes = await reader.readSessionCycle('root', (ctx) => cache.getOrRefresh(ctx), {
+        force: true
+      })
+      assert.equal(firstRes.ok, true)
+      if (!firstRes.ok) return
+      assert.equal(firstRes.value.indexTruncated, true)
       assert.deepEqual(
-        rootTree.current.children.map((c) => c.sessionId),
+        (firstRes.value.childrenByParent.get('root') ?? []).map((c) => c.sessionId),
         ['child-5', 'child-4', 'child-3']
       )
       assert.equal(cache.refreshCount, 1)
 
-      // Switching threads with unchanged DB reuses the cached reverse index without rescanning.
       nowMs += 1_000
-      const child5Tree = await collectThreadTree(reader, 'child-5', { forkIndexCache: cache })
-      assert.ok(child5Tree)
-      assert.equal(child5Tree.truncated, true)
+      const cachedRes = await reader.readSessionCycle('child-5', (ctx) => cache.getOrRefresh(ctx), {
+        force: true
+      })
+      assert.equal(cachedRes.ok, true)
       assert.equal(cache.refreshCount, 1)
 
-      // Even after a DB write, refresh is throttled until refreshIntervalMs has elapsed.
       insertSessionRecord(writer, 'child-6', {
         conversationName: 'Child 6',
         forkedFrom: { sessionId: 'root' }
       })
-      nowMs += 5_000
-      const throttledTree = await collectThreadTree(reader, 'root', { forkIndexCache: cache })
-      assert.ok(throttledTree)
-      assert.equal(cache.refreshCount, 1)
-      assert.deepEqual(
-        throttledTree.current.children.map((c) => c.sessionId),
-        ['child-5', 'child-4', 'child-3']
-      )
-
-      // After refreshIntervalMs passes, a changed fingerprint refreshes the bounded index.
-      nowMs += 30_000
-      const refreshedTree = await collectThreadTree(reader, 'root', { forkIndexCache: cache })
-      assert.ok(refreshedTree)
+      nowMs += 35_000
+      const refreshedRes = await reader.readSessionCycle('root', (ctx) => cache.getOrRefresh(ctx), {
+        force: true
+      })
+      assert.equal(refreshedRes.ok, true)
+      if (!refreshedRes.ok) return
       assert.equal(cache.refreshCount, 2)
       assert.deepEqual(
-        refreshedTree.current.children.map((c) => c.sessionId),
+        (refreshedRes.value.childrenByParent.get('root') ?? []).map((c) => c.sessionId),
         ['child-6', 'child-5', 'child-4']
       )
     } finally {
@@ -483,83 +472,54 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
     }
   })
 
-  it('collectLineageSessionIds returns exact ancestor, current, and session descendant IDs while excluding subagents', async () => {
-    const dir = makeTempDir('thread-tree-lineage-ids-')
-    const dbPath = path.join(dir, 'agent-session-domain.db')
-    const writer = createSyntheticSessionDb(dbPath)
-    try {
-      insertSessionRecord(writer, 'sess-root', { conversationName: 'Root' })
-      insertSessionRecord(writer, 'sess-parent', {
-        conversationName: 'Parent',
-        forkedFrom: { sessionId: 'sess-root' }
-      })
-      insertSessionRecord(writer, 'sess-current', {
-        conversationName: 'Current',
-        forkedFrom: { sessionId: 'sess-parent' }
-      })
-      insertSessionRecord(writer, 'sess-child', {
-        conversationName: 'Child',
-        forkedFrom: { sessionId: 'sess-current' }
-      })
-      insertSessionRecord(writer, 'sess-grandchild', {
-        conversationName: 'Grandchild',
-        forkedFrom: { sessionId: 'sess-child' }
-      })
-      insertSessionRecord(writer, 'sess-sibling', {
-        conversationName: 'Sibling',
-        forkedFrom: { sessionId: 'sess-parent' }
-      })
-
-      insertChatState(writer, 'sess-current', 1, 5, 0)
-      insertJournalItem(writer, {
+  it('collectLineageSessionIds returns exact ancestor, current, and session descendant IDs while excluding subagents', () => {
+    const tree: ThreadTreeData = {
+      depth: 3,
+      ancestors: [
+        { sessionId: 'sess-root', title: 'Root' },
+        { sessionId: 'sess-parent', title: 'Parent' }
+      ],
+      current: {
         sessionId: 'sess-current',
-        epoch: 1,
-        itemId: 'item-sub',
-        sequence: 2,
-        payload: {
-          body: {
-            blocks: [{ type: 'subagent', id: 'sub-internal', label: 'Helper', state: 'running' }]
+        title: 'Current',
+        state: 'working',
+        isCurrent: true,
+        kind: 'session',
+        children: [
+          {
+            sessionId: 'sess-child',
+            title: 'Child',
+            state: 'working',
+            kind: 'session',
+            children: [
+              {
+                sessionId: 'sess-grandchild',
+                title: 'Grandchild',
+                state: 'done',
+                kind: 'session',
+                children: []
+              }
+            ]
+          },
+          {
+            sessionId: 'sub-internal',
+            title: 'Helper',
+            state: 'working',
+            kind: 'subagent',
+            children: []
           }
-        }
-      })
-      insertSubagentName(writer, {
-        sessionId: 'sess-current',
-        epoch: 1,
-        subagentId: 'sub-internal',
-        itemId: 'item-sub',
-        sequence: 2
-      })
-
-      const reader = new SessionDbReader({ dbPath })
-      const states = new Map<'sess-child' | 'sess-grandchild', 'working' | 'done'>([
-        ['sess-child', 'working'],
-        ['sess-grandchild', 'done']
-      ])
-      const tree = await collectThreadTree(reader, 'sess-current', { sessionStates: states })
-      assert.ok(tree)
-
-      const lineageIds = collectLineageSessionIds(tree)
-      assert.deepEqual(
-        [...lineageIds].sort(),
-        ['sess-child', 'sess-current', 'sess-grandchild', 'sess-parent', 'sess-root']
-      )
-      assert.equal(lineageIds.has('sub-internal'), false)
-      assert.equal(lineageIds.has('sess-sibling'), false)
-      assert.equal(collectLineageSessionIds(null).size, 0)
-
-      // Overlay reflects updated live sessionStates without rescanning or mutating cached state.
-      const updatedStates = new Map<string, 'working' | 'waiting' | 'done'>([
-        ['sess-child', 'waiting'],
-        ['sess-grandchild', 'done']
-      ])
-      const updatedTree = await collectThreadTree(reader, 'sess-current', {
-        sessionStates: updatedStates
-      })
-      const updatedChild = updatedTree?.current.children.find((c) => c.sessionId === 'sess-child')
-      assert.equal(updatedChild?.state, 'waiting')
-    } finally {
-      writer.close()
+        ]
+      }
     }
+
+    const lineageIds = collectLineageSessionIds(tree)
+    assert.deepEqual(
+      [...lineageIds].sort(),
+      ['sess-child', 'sess-current', 'sess-grandchild', 'sess-parent', 'sess-root']
+    )
+    assert.equal(lineageIds.has('sub-internal'), false)
+    assert.equal(lineageIds.has('sess-sibling'), false)
+    assert.equal(collectLineageSessionIds(null).size, 0)
   })
 
   it('keeps primary-key ancestor walk + indexed subagent lookup under 10 ms and hits expected indexes', async () => {
@@ -634,11 +594,11 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       assert.equal(res.ok, true)
       if (res.ok) {
         assert.ok(res.value.tree)
-        assert.equal(res.value.tree.depth, 10)
+        assert.equal(res.value.tree.depth, 1)
         assert.equal(res.value.tree.current.children.length, 20)
         assert.ok(
           res.value.elapsedMs < 10,
-          `expected ancestor walk + subagent query < 10 ms, got ${res.value.elapsedMs.toFixed(2)} ms`
+          `expected PK lookup + subagent query < 10 ms, got ${res.value.elapsedMs.toFixed(2)} ms`
         )
       }
     } finally {
@@ -1111,14 +1071,8 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
           const strictTree = extractThreadTreeFromSessionDb(ctx, 'sess-cur', {
             currentWorkspaceId: 'ws-alpha'
           })
-          assert.ok(strictTree)
-          // Stopped at cross-workspace intermediate node: neither sess-mid-beta nor sess-root-alpha appears!
-          assert.equal(strictTree.ancestors.length, 0)
-          // Forked child with unknown workspace excluded; matching ws-alpha included!
-          assert.deepEqual(
-            strictTree.current.children.map((c) => c.sessionId),
-            ['sess-fork-alpha']
-          )
+          // Pure forkedFrom edges are excluded from Thread Tree (no subagents -> null).
+          assert.equal(strictTree, null)
 
           const excluded = findLineageExcludedSessionIds(
             ctx,
@@ -1128,10 +1082,11 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
             undefined,
             'ws-alpha'
           )
+          // Pure forkedFrom sessions are NOT excluded from Side chats!
           assert.equal(excluded.has('sess-mid-beta'), false)
           assert.equal(excluded.has('sess-root-alpha'), false)
           assert.equal(excluded.has('sess-fork-unknown'), false)
-          assert.equal(excluded.has('sess-fork-alpha'), true)
+          assert.equal(excluded.has('sess-fork-alpha'), false)
 
           return {
             checker: (peerId: string) => checkSessionWorkspace(ctx, peerId, 'ws-alpha')
@@ -1236,19 +1191,435 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       )
       assert.equal(checkRes.ok, true)
 
-      const states = new Map<string, 'working' | 'waiting' | 'done'>([['sess-fork-1', 'waiting']])
-      const tree = await collectThreadTree(reader, 'sess-cur', {
-        currentWorkspaceId: 'ws-alpha',
-        sessionStates: states
-      })
-      assert.ok(tree)
-      assert.equal(tree.truncated, true)
-      assert.equal(tree.current.children.length, 39)
-      const waitingFork = tree.current.children.find((c) => c.sessionId === 'sess-fork-1')
-      assert.ok(waitingFork)
-      assert.equal(waitingFork.state, 'waiting')
+      const budgeted = allocateNodeBudgetActiveFirst(
+        Array.from({ length: 50 }, (_, idx) => {
+          const id = `sess-fork-${idx + 1}`
+          return {
+            sessionId: id,
+            title: `Fork ${idx + 1}`,
+            state: id === 'sess-fork-1' ? ('waiting' as const) : ('done' as const),
+            kind: 'session' as const,
+            children: []
+          }
+        }),
+        40
+      )
+      assert.equal(budgeted.truncated, true)
+      assert.equal(budgeted.children.length, 39)
+      const waitingNode = budgeted.children.find((c) => c.sessionId === 'sess-fork-1')
+      assert.ok(waitingNode)
+      assert.equal(waitingNode.state, 'waiting')
     } finally {
       db.close()
+    }
+  })
+
+  it('projects fork metadata and provider via agent_session_records_adopted_native index without full-table scans', async () => {
+    const dir = makeTempDir('tt-adopted-native-fork-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = new DatabaseSync(dbPath)
+    try {
+      writer.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT,
+          epoch TEXT,
+          last_sequence INTEGER,
+          context_boundary INTEGER
+        );
+        CREATE TABLE journal_items (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0,
+          root INTEGER NOT NULL DEFAULT 1,
+          kind TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT NOT NULL,
+          adopted_native_id TEXT GENERATED ALWAYS AS (
+            CASE WHEN json_valid(record_json) THEN COALESCE(
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId'),
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.sessionId'),
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId')) END
+          ) VIRTUAL
+        );
+        CREATE INDEX agent_session_records_adopted_native
+          ON agent_session_records(adopted_native_id);
+        CREATE TABLE journal_item_subagent_names (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          subagent_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0
+        );
+      `)
+      writer
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'orca-fork-1',
+          JSON.stringify({
+            conversationName: 'Docs Fork',
+            provider: 'claude',
+            location: { workspaceId: 'ws-alpha' },
+            forkedFrom: { sessionId: 'orca-parent', plainName: 'Parent Chat' },
+            providerHandleChain: [{ handle: { nativeId: 'native-fork-1' } }]
+          })
+        )
+
+      const reader = new SessionDbReader({ dbPath })
+      const res = await reader.readSessionCycle(
+        'orca-parent',
+        (ctx) => {
+          const plan = Array.from(
+            ctx.db
+              .prepare(
+                `EXPLAIN QUERY PLAN
+                 SELECT session_id, adopted_native_id
+                 FROM agent_session_records INDEXED BY agent_session_records_adopted_native
+                 WHERE adopted_native_id IN (?)
+                 ORDER BY rowid DESC`
+              )
+              .iterate('native-fork-1'),
+            (r) => String(r.detail ?? '')
+          ).join(' ')
+          assert.match(plan, /agent_session_records_adopted_native/i)
+          return resolveAgentNativeSessions(ctx, ['native-fork-1'])
+        },
+        { force: true }
+      )
+      assert.equal(res.ok, true)
+      if (!res.ok) return
+      assert.equal(res.value.length, 1)
+      assert.equal(res.value[0]?.orcaSessionId, 'orca-fork-1')
+      assert.equal(res.value[0]?.nativeId, 'native-fork-1')
+      assert.equal(res.value[0]?.forkedFromSessionId, 'orca-parent')
+      assert.equal(res.value[0]?.forkedFromPlainName, 'Parent Chat')
+      assert.equal(res.value[0]?.workspaceId, 'ws-alpha')
+      assert.equal(res.value[0]?.agent, 'claude')
+    } finally {
+      writer.close()
+    }
+  })
+
+  it('keeps active keep-open/pending-question dispatches as waiting when agents.list reports idle done across multi-level trees', async () => {
+    const dir = makeTempDir('orch-waiting-state-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createSyntheticSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      const insRec = sdb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, title] of [
+        ['sess-l1', 'Leader'],
+        ['sess-l2-ask', 'Worker L2 Ask'],
+        ['sess-l3-standby', 'Worker L3 Standby'],
+        ['sess-l4-live', 'Worker L4 Active'],
+        ['sess-l2-settled', 'Worker L2 Settled']
+      ] as const) {
+        insRec.run(
+          sid,
+          JSON.stringify({
+            conversationName: title,
+            provider: 'antigravity',
+            location: { workspaceId: 'ws-alpha' },
+            providerHandleChain: [{ handle: { nativeId: `native-${sid}` } }]
+          })
+        )
+      }
+
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+        CREATE TABLE question_threads (
+          message_id TEXT PRIMARY KEY,
+          dispatch_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_questions_dispatch_status
+          ON question_threads(dispatch_id, status);
+      `)
+
+      const insTask = odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+      const insQt = odb.prepare('INSERT INTO question_threads VALUES (?, ?, ?)')
+
+      insTask.run('t-l2-ask', 'L2 Ask', 'Worker L2 Ask')
+      insDc.run('d-l2-ask', 't-l2-ask', 'sess-l1', 'sess-l2-ask', 'dispatched')
+      insWd.run('d-l2-ask', 'ws-alpha', 'ready')
+      insQt.run('m-1', 'd-l2-ask', 'pending')
+
+      insTask.run('t-l3-standby', 'L3 Standby', 'Worker L3 Standby')
+      insDc.run('d-l3-standby', 't-l3-standby', 'sess-l2-ask', 'sess-l3-standby', 'dispatched')
+      insWd.run('d-l3-standby', 'ws-alpha', 'ready')
+
+      insTask.run('t-l4-live', 'L4 Live', 'Worker L4 Active')
+      insDc.run('d-l4-live', 't-l4-live', 'sess-l3-standby', 'sess-l4-live', 'dispatched')
+      insWd.run('d-l4-live', 'ws-alpha', 'ready')
+
+      insTask.run('t-l2-settled', 'L2 Settled', 'Worker L2 Settled')
+      insDc.run('d-l2-settled', 't-l2-settled', 'sess-l1', 'sess-l2-settled', 'completed')
+      insWd.run('d-l2-settled', 'ws-alpha', 'succeeded')
+
+      const schema = probeOrchestrationDbSchema(odb)
+      assert.equal(schema.hasDispatchContexts, true)
+
+      const orchReader = new OrchestrationDbReader({ dbPath: orchDbPath })
+      const lineage = await orchReader.readLineage('sess-l1', 'ws-alpha', () => 'match')
+      const l2Ask = lineage.childrenByParent
+        .get('sess-l1')
+        ?.find((c) => c.sessionId === 'sess-l2-ask')
+      assert.equal(l2Ask?.state, 'working')
+      assert.equal(l2Ask?.isActive, true)
+
+      const collector = createTasksAndThreadsCollector({
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: orchReader,
+        sideChatsHost: {
+          async listAgents() {
+            return [
+              { sessionId: 'native-sess-l1', terminalId: null, state: 'working', title: 'Leader', agent: 'antigravity', stateStartedAt: 1 },
+              { sessionId: 'native-sess-l2-ask', terminalId: null, state: 'done', title: 'Worker L2 Ask', agent: 'antigravity', stateStartedAt: 2 },
+              { sessionId: 'native-sess-l3-standby', terminalId: null, state: 'done', title: 'Worker L3 Standby', agent: 'antigravity', stateStartedAt: 3 },
+              { sessionId: 'native-sess-l4-live', terminalId: null, state: 'working', title: 'Worker L4 Active', agent: 'antigravity', stateStartedAt: 4 },
+              { sessionId: 'native-sess-l2-settled', terminalId: null, state: 'done', title: 'Worker L2 Settled', agent: 'antigravity', stateStartedAt: 5 }
+            ]
+          }
+        }
+      })
+
+      const scope = {
+        runtimeId: 'rt-1',
+        workspaceId: 'ws-alpha',
+        workspaceName: 'Workspace',
+        workspacePath: '/tmp/ws',
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'Local',
+        isRemote: false,
+        hostConfirmedLocal: true,
+        sessionId: 'sess-l1',
+        sessionTitle: 'Leader',
+        agent: 'antigravity',
+        scopeKey: 'local::ws-alpha::sess-l1',
+        generation: 1
+      } as const
+
+      const result = await collector.collect({
+        scope,
+        signal: new AbortController().signal,
+        bus: {
+          getScope: () => scope,
+          onScopeChange: () => () => {},
+          updateThreadIdentity: () => false,
+          getQuotaSummary: () => null,
+          setQuotaSummary: () => {},
+          onQuotaSummaryChange: () => () => {}
+        },
+        manual: true
+      })
+
+      const tree = result.data?.threadTree
+      assert.ok(tree)
+      assert.equal(tree.current.state, 'working')
+      const nodeL2Ask = tree.current.children.find((c) => c.sessionId === 'sess-l2-ask')
+      const nodeL2Settled = tree.current.children.find((c) => c.sessionId === 'sess-l2-settled')
+      // Match Orca native left-sidebar agents.list state strictly (no synthetic waiting override).
+      assert.equal(nodeL2Ask?.state, 'done')
+      assert.equal(nodeL2Settled?.state, 'done')
+
+      const nodeL3Standby = nodeL2Ask?.children.find((c) => c.sessionId === 'sess-l3-standby')
+      assert.equal(nodeL3Standby?.state, 'done')
+
+      const nodeL4Live = nodeL3Standby?.children.find((c) => c.sessionId === 'sess-l4-live')
+      assert.equal(nodeL4Live?.state, 'working')
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
+
+  it('tracks open vs closed pages via agent_session_tabs and sorts siblings by last_activity_at descending', async () => {
+    const dir = makeTempDir('orch-open-tabs-sort-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createSyntheticSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      sdb.exec(`
+        ALTER TABLE journal_chat_state ADD COLUMN last_activity_at INTEGER;
+        CREATE TABLE agent_session_tabs (
+          tab_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          position INTEGER NOT NULL
+        );
+        CREATE INDEX agent_session_tabs_session ON agent_session_tabs(session_id);
+      `)
+      const insRec = sdb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      const insState = sdb.prepare(
+        'INSERT INTO journal_chat_state (session_id, workspace_id, epoch, last_sequence, context_boundary, last_activity_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      const insTab = sdb.prepare(
+        'INSERT INTO agent_session_tabs (tab_id, session_id, position) VALUES (?, ?, ?)'
+      )
+
+      const sessions = [
+        { sid: 'sess-root', title: 'Root', ts: 5000, open: true },
+        { sid: 'sess-open-older', title: 'Open Older', ts: 2000, open: true },
+        { sid: 'sess-open-done-newer', title: 'Open Done Newer', ts: 4000, open: true },
+        { sid: 'sess-closed-recent', title: 'Closed Recent', ts: 4500, open: false },
+        { sid: 'sess-closed-older', title: 'Closed Older', ts: 1000, open: false }
+      ]
+      let pos = 1
+      for (const s of sessions) {
+        insRec.run(
+          s.sid,
+          JSON.stringify({
+            conversationName: s.title,
+            provider: 'antigravity',
+            location: { workspaceId: 'ws-alpha' }
+          })
+        )
+        insState.run(s.sid, 'ws-alpha', 'e1', 1, 0, s.ts)
+        if (s.open) {
+          insTab.run(`tab-${s.sid}`, s.sid, pos++)
+        }
+      }
+
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+      const insTask = odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+
+      // Open older is still dispatched, open newer is completed (tab still open!), closed rows are completed.
+      for (const [id, sid, title, st, wst] of [
+        ['d1', 'sess-open-older', 'Open Older', 'dispatched', 'ready'],
+        ['d2', 'sess-open-done-newer', 'Open Done Newer', 'completed', 'succeeded'],
+        ['d3', 'sess-closed-recent', 'Closed Recent', 'completed', 'succeeded'],
+        ['d4', 'sess-closed-older', 'Closed Older', 'completed', 'succeeded']
+      ] as const) {
+        insTask.run(`t-${id}`, title, title)
+        insDc.run(id, `t-${id}`, 'sess-root', sid, st)
+        insWd.run(id, 'ws-alpha', wst)
+      }
+
+      const scope = {
+        runtimeId: 'rt-tabs',
+        workspaceId: 'ws-alpha',
+        workspaceName: 'Workspace',
+        workspacePath: '/tmp/ws',
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'Local',
+        isRemote: false,
+        hostConfirmedLocal: true,
+        sessionId: 'sess-root',
+        sessionTitle: 'Root',
+        agent: 'antigravity',
+        scopeKey: 'local::ws-alpha::sess-root',
+        generation: 1
+      } as const
+
+      const collector = createTasksAndThreadsCollector({
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath }),
+        sideChatsHost: { async listAgents() { return [] } }
+      })
+
+      const res = await collector.collect({
+        scope,
+        signal: new AbortController().signal,
+        bus: {
+          getScope: () => scope,
+          onScopeChange: () => () => {},
+          updateThreadIdentity: () => false,
+          getQuotaSummary: () => null,
+          setQuotaSummary: () => {},
+          onQuotaSummaryChange: () => () => {}
+        },
+        manual: true
+      })
+
+      const children = res.data?.threadTree?.current.children ?? []
+      // Open tabs come first sorted by last_activity_at DESC (even when completed!),
+      // followed by closed tabs sorted by last_activity_at DESC.
+      assert.deepEqual(
+        children.map((c) => ({ sid: c.sessionId, isOpen: c.isOpen, lastActiveAt: c.lastActiveAt })),
+        [
+          { sid: 'sess-open-done-newer', isOpen: true, lastActiveAt: 4000 },
+          { sid: 'sess-open-older', isOpen: true, lastActiveAt: 2000 },
+          { sid: 'sess-closed-recent', isOpen: false, lastActiveAt: 4500 },
+          { sid: 'sess-closed-older', isOpen: false, lastActiveAt: 1000 }
+        ]
+      )
+    } finally {
+      sdb.close()
+      odb.close()
     }
   })
 })

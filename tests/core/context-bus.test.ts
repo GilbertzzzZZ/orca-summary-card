@@ -32,7 +32,7 @@ describe('ContextBus', () => {
     assert.equal(scope.isRemote, true)
     assert.equal(scope.workspacePath, null)
     assert.equal(scope.hostId, null)
-    assert.equal(scope.hostLabel, 'unknown')
+    assert.equal(scope.hostLabel, 'remote')
 
     // Unconfirmed/remote scope must reject local thread identity injection.
     const updated = bus.updateThreadIdentity(scope.workspaceId!, scope.generation, {
@@ -278,6 +278,52 @@ describe('ContextBus', () => {
     // Switching back to removed ws-a treats it as unindexed (not resurrected from stale list).
     onChanged!({ workspaceId: 'ws-a', displayName: 'A', branch: 'main' })
     assert.equal(bus.getScope().hostConfirmedLocal, false)
+    bus.dispose()
+  })
+
+  it('uses localHostname and resolves remote runtime environment names safely with syncToken race guard', async () => {
+    const envDeferred = createDeferred<string | null>()
+    let onChanged: ((ctx: WorkspaceContextInput | null) => void) | null = null
+
+    const bus = new ContextBus({
+      localHostname: 'dev-mac.local',
+      resolveRemoteEnvironmentName: async (envId) => {
+        if (envId === 'env-123') {
+          return envDeferred.promise
+        }
+        return null
+      }
+    })
+
+    await bus.start({
+      async readContext() {
+        return { workspaceId: 'ws-local', displayName: 'local', branch: 'main' }
+      },
+      async listWorkspaces() {
+        return [
+          { id: 'ws-local', name: 'local', path: '/tmp/local', branch: 'main', hostId: 'local' },
+          { id: 'ws-remote', name: 'remote', path: '/srv/remote', branch: 'main', hostId: 'runtime:env-123' }
+        ]
+      },
+      onWorkspaceChanged(listener) {
+        onChanged = listener
+        return () => undefined
+      },
+      onWorkspaceRemoved: () => () => undefined
+    })
+
+    assert.equal(bus.getScope().hostLabel, 'dev-mac')
+
+    onChanged!({ workspaceId: 'ws-remote', displayName: 'remote', branch: 'main' })
+    assert.equal(bus.getScope().hostLabel, 'remote (env-123)')
+
+    envDeferred.resolve('Remote Build Box')
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(bus.getScope().hostLabel, 'Remote Build Box')
+
+    // Switching back to local never lets a stale remote lookup clobber hostLabel.
+    onChanged!({ workspaceId: 'ws-local', displayName: 'local', branch: 'main' })
+    assert.equal(bus.getScope().hostLabel, 'dev-mac')
     bus.dispose()
   })
 })

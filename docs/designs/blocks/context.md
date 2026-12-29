@@ -2,66 +2,74 @@
 status: active
 ---
 
-# 区块 1 设计：Context（环境与跟随身份）
+# 区块 1 设计：Context（对话上下文窗口与 Token 指标）
 
 所属整体设计：[Summary Card 整体设计](../summary-card.md)
 
 ## 区块定位
 
-位于卡片最顶部，告诉用户当前卡片正在展示哪台宿主机、哪个工作区以及哪一条 thread。为严格遵守模块化隔离原则，**权威工作区、宿主机与代次上下文由底座 `src/core/context-bus.ts` 维护**，本区块仅作为展示消费者，不充当其他区块的运行前置。
+位于右侧栏 **`AI Provider` 区块正上方**，展示当前跟随 thread 的上下文窗口占用、Token 构成与模型/速率状态，帮助用户及时察觉上下文压力并决定是否执行 `/compact` 或新开对话。
+
+- **职责调整（已确定）**：原顶部 `CONTEXT` 区块承载的 `Host` 与 `Workspace` 身份信息与上下文窗口无关，已分别迁入 [区块 6：Host](machine.md) 与 [区块 2：Workspace Repos](workspace-repos.md)；底座 `src/core/context-bus.ts` 继续在后台负责全局工作区、宿主机与活跃 thread 跟随，不依赖本区块存活。
 
 ## 呈现内容与交互设计
 
-- **宿主机行（`[Host]`）**：展示当前工作区所在宿主机标识；可解析主机名时显示名称，否则诚实展示 `local`、`remote` 或 `unknown`，不伪造主机名。
-- **工作区行（`[Workspace]`）**：展示当前聚焦工作区的显示名称，过长时单行截断，悬停气泡显示完整名称。
-- **对话身份行（`[Chat]` / `[Scope]`）**：
-  - 本机聚焦到具体对话标签时，显示 `[Chat] <thread 标题>`，悬停显示完整标题与所属 Agent 类型。
-  - 处于远程配对工作区且无法可靠识别单 thread 时，显式显示 `[Scope] Workspace view (remote)`，绝不拿过期记录冒充当前 thread。
-  - 聚焦在终端、文件编辑器或无工作区时，显示简短状态提示（如 `No active chat`），不伪造标题。
-- **交互**：本区块保持只读；点击标题行允许复制当前 thread 标题或会话标识（可选轻量交互，不触发写操作）。
+### 已确定（2026-12-29 全部确认）
+
+- **展示位置**：从卡片最顶部移动至 `AI Provider` 区块上方；原 `Host` 迁入 `Host` 区块，原 `Workspace` 与 `Chat` 迁入 `Workspace Repos` 区块。
+- **核心主题与数据来源（纯 Orca DB 优先）**：仅只读本机 `agent-session-domain.db` 的 `journal_items` 与 `agent_session_records`，零外部 transcript 扫描与格式维护成本。
+  - **收起态**：仅保留紧凑两行——头部显示模型与推理档位以及 `已用 / 总窗口 (百分比)`（例如 `145.6k / 700k (21%)`）加展开箭头 `>`，下方为带自动压缩阈值竖线（`autoCompactAtTokens`）的进度条，不额外堆砌冗余摘要行。
+  - **诚实展示非零字段**：经核查本机 `agent-session-domain.db`，Antigravity 与 Codex 均不向 Orca 写入 `outputTokens` / `cacheReadInputTokens` / `cacheCreationInputTokens` 拆分数据（恒为 0 或缺失）。因此 `Output`、`Cache read`、`Cache write` **仅在真实数值 > 0 时才渲染**；无拆分数据时展开后展示 `Used`、`Free space` 与 `Last turn` 耗时（优先取 `body.durationMs`，缺失时用 `body.completedAt - body.startedAt` 补算）。
+  - **点击展开明细**：Claude 直接按 Orca 原生 `categories` 展开完整分类占比（`Free space`、`Messages`、`Autocompact buffer`、`Skills`、`System tools`、`Memory files`、`Custom agents`、`MCP instructions`、`System prompt` 及 `deferred` 延迟加载项）；Codex 与 Antigravity 仅展示非零的真实字段（如 `Used`、`Free space`、`Last turn` 及非零的 `Input` / `Output` / `Cache`）。
+- **无活跃对话降级**：聚焦在终端、文件编辑器、无活跃对话或远程工作区（无法读取远端会话上下文库）时自动隐藏或显示单行安静提示，不拿过期会话数据冒充当前对话。
 
 ## 数据来源评估（原则 1）
 
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
-| 当前工作区名、ID 与分支 | 仅呈现 · 直接调用 | 底座订阅 `workspace.readContext` + `workspace.changed` | 官方推送，零轮询 |
-| 宿主机标识与本机/远程判定 | 仅呈现 · 直接调用 | 底座读取 `workspace.list` 的 `hostId`（可为空，空时按本机/未知降级） | 官方 Host API，不依赖额外 CLI |
-| 当前选中 thread 标题与会话 ID | 功能 + 呈现 · 补充开发 | 底座共享 `sqlite-readonly.ts` 只读本机 `profile-state.db` | 官方接口暂未暴露，通过动态 `node:sqlite` 补齐 |
+| 当前活跃 thread 的 `sessionId`、模型与推理档位 | 仅呈现 · 补充开发 | 底座 `context-bus.ts` + `agent_session_records`（`options`） | 沿用现有 `profile-state.db` 与 `agent-session-domain.db` 只读链路 |
+| 上下文窗口占用、压缩阈值与分类占比 | 功能 + 呈现 · 补充开发 | 本机 `agent-session-domain.db` 的 `journal_items`（走 `INDEXED BY journal_items_kind` 读取最新 `kind = 'turn'` 的 `body.contextUsage` 与 `body.durationMs`） | 本机实测已确认：Claude 含完整 `usedTokens`、`windowTokens`、`autoCompactAtTokens` 与 `categories`（含 `free_space` 与 `deferred` 项）；Codex 的 `turn` 行 `context_window = 0` 但 `body.contextUsage.used` 仍完整携带 `usedTokens`、`windowTokens`、`percentage` 与 `body.durationMs`；Antigravity 含 `usage`（`inputTokens`、`cacheReadInputTokens`、`cacheCreationInputTokens`、`outputTokens`）与 `window.tokens` |
 
 ## 性能与维护损耗评估（原则 2）
 
-- **实测耗时**：`workspace.changed` 为事件驱动（< 1 ms）；只读 `profile-state.db` 单次查询约 1–2 ms。
-- **防漏检与休眠机制**：
-  - `profile-state.db` 处于 SQLite WAL 模式，文件指纹必须同时拼接主库与 WAL（`.db` + `.db-wal` 的 `mtime:size`），并在切换工作区、切换 Profile 或到达兜底复查周期时强制重读，避免仅看主库漏检更新。
-  - 路径解析严格遵循 `ORCA_USER_DATA_PATH` 与 `orca-profile-index.json` 的 `activeProfileId`。
-  - 轮询（1.5–2 秒轻检测）完全由底座的 `ui.presence` 面板存活探针控制，面板关闭中断信号后立即休眠。
-- **维护风险与应对**：`profile-state.db` 属 Orca 私有表结构，且不同运行时可能缺少 `node:sqlite`；读取逻辑通过动态探测加载，结构不匹配或驱动不可用时立刻软降级为「整工作区视图」，不拖垮插件启动。
+- **索引与预算约束**：验证 `journal_items_kind` 存在后，显式执行 `INDEXED BY journal_items_kind WHERE session_id = ? AND epoch = ? AND hidden = 0 AND kind = 'turn' AND sequence > ? ORDER BY ordinal DESC LIMIT 20`（不加 `context_window = 1` 过滤，避免漏掉 Codex 有效记录与触发临时 B-Tree 排序），施加字节预算并跳过 `used.kind === 'unknown'`，单次读取 < 5 ms，严禁全表扫描。
+- **双指纹与休眠**：复用底座 `sqlite-readonly.ts` 的 `.db` + `.db-wal` 双指纹缓存，并严格绑定 `ui.presence` 面板存活探针，面板隐藏后立即停更。
+- **表结构兼容**：`agent-session-domain.db` 属 Orca 私有结构，字段缺失或运行时无 `node:sqlite` 时软降级隐藏本区块，绝不阻塞插件启动或其他区块。
 
 ## 独立故障隔离边界（原则 3）
 
-- Context 视图或本机 DB 跟随器抛错、超时或熔断，只在本区块内展示降级提示；底座 `context-bus.ts` 仍照常向区块 2–7 广播官方工作区上下文，其余 6 个区块不受影响。
-- 若未聚焦任何工作区（`workspace.readContext` 返回 `null`），本区块显示空态提示，依赖工作区的区块自动隐藏，区块 5（本机额度）、区块 6（本机资源）与区块 7（底栏）仍照常显示。
+- 本区块异常、超时、超体积或解析失败仅在本区块内降级或自动隐藏；底座 `context-bus.ts` 仍照常向其余 6 个区块广播工作区与会话上下文。
 
 ## 状态示意
 
 ```text
-# 本机常规态
+# 收起态（两行紧凑布局）
 +--------------------------------------------------+
-| CONTEXT                                          |
-| [Host] dev-mac                                   |
-| [Workspace] orca-summary-card                    |
-| [Chat] feat: summary card layout plan            |
+| Context                                          |
+| Opus 5.6 · High             145.6k / 700k (21%)> |
+| [===|------------------------------------------] |
 +--------------------------------------------------+
 
-# 远程工作区降级态
+# 展开态（Claude 含原生 categories，示意）
 +--------------------------------------------------+
-| CONTEXT                                          |
-| [Host] remote-box                                |
-| [Workspace] orca-summary-card                    |
-| [Scope] Workspace view (remote)                  |
+| Context                                          |
+| Opus 5.6 · High             145.6k / 700k (21%)▾ |
+| [===|------------------------------------------] |
+| Free space                                74.5%  |
+| Messages                                  11.7%  |
+| Autocompact buffer                         4.7%  |
+| Skills                                     3.9%  |
+| System tools                               1.5%  |
+| Memory files                               1.4%  |
+| Custom agents                              1.1%  |
+| MCP instructions                           0.7%  |
+| System prompt                              0.4%  |
+| - - - - - - - - - - - - - - - - - - - - - - - -  |
+| MCP tools (deferred)                     266.5k  |
+| System tools (deferred)                   25.1k  |
 +--------------------------------------------------+
 ```
 
 ## 待确认项
 
-- 无（远程工作区第一版已确认按整工作区视图降级）。
+- 无（已移除冗余的 `/compact` 复制按钮，仅保留窗口占用、阈值标记与真实非零明细展开）。

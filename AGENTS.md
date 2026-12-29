@@ -36,35 +36,38 @@ orca-summary-card/
 │   ├── ADR/                                   # 重大决策记录
 │   ├── designs/                               # 长期设计文档（不带日期，不链接 Plan）
 │   │   ├── summary-card.md                    # 整体设计（Total Design）
+│   │   ├── ui-and-interaction.md              # 跨区块 UI 呈现、防抖动刷新与全卡交互矩阵
 │   │   └── blocks/                            # 7 份区块独立设计文档
-│   │       ├── context.md                     # 区块 1：环境与跟随身份
-│   │       ├── workspace-repos.md             # 区块 2：工作区与多仓库状态
+│   │       ├── context.md                     # 区块 1：对话上下文窗口与 Token 指标
+│   │       ├── workspace-repos.md             # 区块 2：工作区身份与多仓库状态
 │   │       ├── issues-and-prs.md              # 区块 3：关联 Issue 与 PR
-│   │       ├── tasks-and-threads.md           # 区块 4：当前任务、同工作区对话与家族树
-│   │       ├── quota.md                       # 区块 5：Provider 额度与重置
-│   │       ├── machine.md                     # 区块 6：宿主机忙闲与资源指标
+│   │       ├── tasks-and-threads.md           # 区块 4：工作区线程树与当前任务
+│   │       ├── quota.md                       # 区块 5：AI Provider 额度与重置
+│   │       ├── machine.md                     # 区块 6：Host 宿主机信息、资源与趋势图
 │   │       └── status-bar.md                  # 区块 7：底部状态栏
 │   ├── guides/                                # 开发、测试与发布操作手册
-│   ├── plans/                                 # 一次性实施计划（总纲 + 5 份分批 Plan）
+│   ├── plans/                                 # 一次性实施计划（已完成归档在 _archive/）
 │   └── references/                            # 外部事实与调研依据
-├── src/                                       # 模块化源码目录（原生 .ts，由 PR 1–5 分批创建）
+├── src/                                       # 模块化源码目录（原生 .ts，零构建运行）
 │   ├── core/                                  # 底座层
 │   │   ├── block-contract.ts                  # 7 区块枚举、快照壳（含 scope/generation）与共享只读接口
 │   │   ├── context-bus.ts                     # 权威工作区/宿主/代次上下文与跨区块只读总线
 │   │   ├── fault-isolator.ts                  # 超时、按作用域防重入、退避熔断、体积上限与重试
-│   │   ├── scheduler.ts                       # 分频调度、ui.presence 存活休眠与空闲退避
-│   │   ├── ipc.ts                             # Worker ↔ Panel 契约（getAll 内存读 + 分区块推送）
+│   │   ├── scheduler.ts                       # 双频调度、ui.presence 存活休眠与空闲退避
+│   │   ├── ipc.ts                             # Worker ↔ Panel 契约（getAll 内存读 + 分区块推送 + 交互动作）
 │   │   ├── orca-cli.ts                        # 安全只读子进程池（并发上限、PATH 探测、禁 Git 写锁/联网）
 │   │   ├── sqlite-readonly.ts                 # 动态 node:sqlite、db+wal 双指纹与活跃 Profile 路径解析
-│   │   └── github-cache.ts                    # 共享批量 GraphQL 异步缓存与离线退避
+│   │   └── github-cache.ts                    # 共享批量 GraphQL 异步缓存、分支 PR 持久化与离线退避
 │   ├── blocks/                                # 7 块独立积木
-│   │   ├── context/                           # 区块 1：环境与本机跟随展示消费者
+│   │   ├── context/                           # 区块 1：对话上下文窗口与本机跟随
 │   │   │   ├── types.ts
 │   │   │   ├── profile-state-reader.ts
+│   │   │   ├── context-usage-reader.ts
 │   │   │   ├── collector.ts
 │   │   │   └── view.ts
 │   │   ├── workspace-repos/                   # 区块 2：多仓库与本地 Git 状态
 │   │   │   ├── types.ts
+│   │   │   ├── expanded-state.ts
 │   │   │   ├── repo-discovery.ts
 │   │   │   ├── git-inspector.ts
 │   │   │   ├── collector.ts
@@ -75,7 +78,7 @@ orca-summary-card/
 │   │   │   ├── read-state.ts
 │   │   │   ├── collector.ts
 │   │   │   └── view.ts
-│   │   ├── tasks-and-threads/                 # 区块 4：当前任务、同工作区对话与家族树
+│   │   ├── tasks-and-threads/                 # 区块 4：工作区线程树与当前任务
 │   │   │   ├── types.ts
 │   │   │   ├── side-chats-collector.ts
 │   │   │   ├── session-db.ts
@@ -84,13 +87,14 @@ orca-summary-card/
 │   │   │   ├── thread-tree-collector.ts
 │   │   │   ├── collector.ts
 │   │   │   └── view.ts
-│   │   ├── quota/                             # 区块 5：本机活跃账户 Provider 额度
+│   │   ├── quota/                             # 区块 5：AI Provider 额度与重置
 │   │   │   ├── types.ts
 │   │   │   ├── rate-limits-parser.ts
 │   │   │   ├── collector.ts
 │   │   │   └── view.ts
-│   │   ├── machine/                           # 区块 6：本机 CPU / 内存 / 磁盘指标
+│   │   ├── machine/                           # 区块 6：Host 宿主机资源与 3 级历史趋势
 │   │   │   ├── types.ts
+│   │   │   ├── history-store.ts
 │   │   │   ├── local-vitals.ts
 │   │   │   ├── collector.ts
 │   │   │   └── view.ts
@@ -99,11 +103,14 @@ orca-summary-card/
 │   │       └── collector.ts
 │   ├── worker/                                # 单后台进程入口（export default function activate）
 │   │   └── index.ts
-│   └── panel/                                 # 薄面板入口、样式、独立错误边界与共用横条
+│   └── panel/                                 # 薄面板入口、样式、原生图标库、错误边界、横条与趋势图
 │       ├── index.ts
 │       ├── styles.css
 │       └── components/
-│           └── meter-bar.ts
+│           ├── icons.ts
+│           ├── provider-icon-data.ts
+│           ├── meter-bar.ts
+│           └── trend-chart.ts
 └── tests/                                     # 按 core / panel / blocks 分层的单元测试与故障注入测试
     ├── core/
     │   ├── context-bus.test.ts
@@ -114,7 +121,9 @@ orca-summary-card/
     │   ├── ipc-integration.test.ts
     │   └── github-cache.test.ts
     ├── panel/
-    │   └── error-boundary.test.ts
+    │   ├── error-boundary.test.ts
+    │   ├── icons-and-shell.test.ts
+    │   └── trend-chart.test.ts
     └── blocks/
         ├── context.test.ts
         ├── side-chats.test.ts
@@ -122,6 +131,7 @@ orca-summary-card/
         ├── status-bar.test.ts
         ├── workspace-repos.test.ts
         ├── machine.test.ts
+        ├── machine-history.test.ts
         ├── issues-and-prs.test.ts
         ├── session-db.test.ts
         ├── current-task.test.ts

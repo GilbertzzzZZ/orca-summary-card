@@ -66,11 +66,12 @@ describe('Core: GitHubCache', () => {
     assert.ok(built.args.includes('r0b0=feat/card'))
     assert.equal(built.query.includes('feat/card'), false)
     assert.equal(built.query.includes('other-repo'), false)
-    // Both issue and pullRequest queries request createdAt in the same batch call.
+    // Both issue and pullRequest queries request createdAt and comments { totalCount } in the same batch call.
     const issueQueryPart = built.query.slice(built.query.indexOf('issue(number: 11)'))
     const prQueryPart = built.query.slice(built.query.indexOf('pullRequest(number: 12)'))
     assert.ok(issueQueryPart.includes('createdAt'))
     assert.ok(prQueryPart.includes('createdAt'))
+    assert.ok(prQueryPart.includes('comments { totalCount }'))
   })
 
   it('enforces TTL hits, single-flight dedup, branch PR lookup, partial GraphQL error tolerance, and offline backoff', async () => {
@@ -122,6 +123,7 @@ describe('Core: GitHubCache', () => {
                   createdAt: '2026-12-27T09:30:00Z',
                   updatedAt: '2026-12-28T11:00:00Z',
                   headRefName: 'feat/issues',
+                  comments: { totalCount: 5 },
                   commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] }
                 },
                 // Simulate a 404 PR returning null alongside partial GraphQL errors.
@@ -204,14 +206,15 @@ describe('Core: GitHubCache', () => {
     assert.equal(prMeta?.kind, 'pr')
     assert.equal(prMeta?.createdAt, '2026-12-27T09:30:00Z')
     assert.equal(prMeta?.kind === 'pr' ? prMeta.ciStatus : null, 'FAIL')
+    assert.equal(prMeta?.kind === 'pr' ? prMeta.commentCount : null, 5)
     // Branch PR lookup works synchronously from shared cache while fresh.
     const branchPr = cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1')
     assert.equal(branchPr?.number, 12)
     assert.equal(branchPr?.state, 'OPEN')
 
-    // After TTL expires, expired branch PR returns null instead of stale badge.
+    // Stale-while-revalidate: after TTL passes, cached branch PR stays visible without flickering off until refreshed or offline.
     nowMs += 130_000
-    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1'), null)
+    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1')?.number, 12)
 
     // Failing gh call enters offline backoff while preserving cached items, and offline suppresses branch PR lookup.
     failNext = true
@@ -339,6 +342,7 @@ describe('Core: GitHubCache', () => {
     assert.equal(pr12?.title, 'Still valid PR')
     assert.equal(pr12?.createdAt, null)
     assert.equal(pr12?.kind === 'pr' ? pr12.ciStatus : null, 'OK')
+    assert.equal(pr12?.kind === 'pr' ? pr12.commentCount : undefined, null)
 
     // Subsequent poll within TTL uses negative cache for 404 issue #11 without re-running gh.
     nowMs += 10_000
@@ -472,6 +476,142 @@ describe('Core: GitHubCache', () => {
     })
     assert.equal(thirdRes.offline, false)
     assert.equal(thirdRes.items.get(makeGitHubItemKey('acme', 'app', 'pr', 12))?.title, 'Valid PR alongside 401/429 404s')
+    cache.dispose()
+  })
+
+  it('resolves cold-start race, branch push activity, and persisted branch PR hydration without extra steady-state calls', async () => {
+    let nowMs = 200_000
+    let ghCalls = 0
+    const updatedScopes: string[] = []
+    let persistedSnapshots: unknown[] = []
+    let returnPrForBranch = false
+
+    const cache = new GitHubCache({
+      now: () => nowMs,
+      ttlMs: 120_000,
+      onCacheUpdated: (scopeKey) => updatedScopes.push(scopeKey),
+      onBranchPrsChanged: (entries) => {
+        persistedSnapshots.push(entries)
+      },
+      runCommand: async (_cmd, args) => {
+        ghCalls += 1
+        const hasBranchQuery = (args ?? []).some((a) => a.includes('feat/v2'))
+        return {
+          stdout: JSON.stringify({
+            data: {
+              r0: {
+                i0: {
+                  number: 10,
+                  title: 'Existing issue',
+                  state: 'CLOSED',
+                  url: 'https://github.com/acme/app/issues/10',
+                  createdAt: '2026-12-27T08:00:00Z',
+                  updatedAt: '2026-12-28T10:00:00Z',
+                  comments: { totalCount: 1 },
+                  assignees: { nodes: [] }
+                },
+                ...(hasBranchQuery
+                  ? {
+                      b0: {
+                        nodes: returnPrForBranch
+                          ? [
+                              {
+                                number: 12,
+                                title: 'V2 upgrade PR',
+                                url: 'https://github.com/acme/app/pull/12',
+                                state: 'OPEN',
+                                isDraft: false,
+                                headRefName: 'feat/v2',
+                                createdAt: '2026-12-29T01:00:00Z',
+                                updatedAt: '2026-12-29T02:00:00Z',
+                                comments: { totalCount: 2 },
+                                commits: {
+                                  nodes: [{ commit: { statusCheckRollup: { state: 'SUCCESS' } } }]
+                                }
+                              }
+                            ]
+                          : []
+                      }
+                    }
+                  : {})
+              }
+            }
+          }),
+          stderr: '',
+          exitCode: 0,
+          durationMs: 15,
+          commandUsed: 'gh'
+        }
+      }
+    })
+
+    const refs = [{ owner: 'acme', repo: 'app', kind: 'issue' as const, number: 10 }]
+
+    // 1. Cold-start race: Issues & PRs calls readBatch BEFORE Workspace Repos registers branch targets!
+    await cache.readBatch({
+      scopeKey: 'local::ws-race::s1',
+      workspaceId: 'ws-race',
+      refs,
+      manual: true
+    })
+    assert.equal(ghCalls, 1)
+    updatedScopes.length = 0
+
+    // 2. Workspace Repos now registers co-located branch target `acme/app :: feat/v2` + unrelated `acme/other :: feat/x`.
+    // Must invalidate lastFetchedAt and immediately fire onCacheUpdated once!
+    cache.registerBranchTargets('ws-race', [
+      { repoPath: '/tmp/app', owner: 'acme', repo: 'app', headRefName: 'feat/v2' },
+      { repoPath: '/tmp/other', owner: 'acme', repo: 'other', headRefName: 'feat/x' }
+    ])
+    assert.deepEqual(updatedScopes, ['ws:ws-race'])
+
+    // Follow-up readBatch immediately runs GraphQL with `b0` (still returning no PR yet -> negative cached & live-verified).
+    await cache.readBatch({
+      scopeKey: 'local::ws-race::s1',
+      workspaceId: 'ws-race',
+      refs
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(ghCalls, 2)
+    assert.equal(cache.lookupBranchPr('/tmp/app', 'feat/v2', 'ws-race'), null)
+
+    // Re-registering the same branch targets must NOT trigger any extra refresh (zero loop!).
+    updatedScopes.length = 0
+    cache.registerBranchTargets('ws-race', [
+      { repoPath: '/tmp/app', owner: 'acme', repo: 'app', headRefName: 'feat/v2' },
+      { repoPath: '/tmp/other', owner: 'acme', repo: 'other', headRefName: 'feat/x' }
+    ])
+    assert.deepEqual(updatedScopes, [])
+    assert.equal(ghCalls, 2)
+
+    // 3. User pushes branch and creates PR #12 -> notifyBranchActivity invalidates negative cache & refreshes immediately!
+    returnPrForBranch = true
+    cache.notifyBranchActivity('ws-race', 'acme', 'app', 'feat/v2')
+    assert.deepEqual(updatedScopes, ['ws:ws-race'])
+    await cache.readBatch({
+      scopeKey: 'local::ws-race::s1',
+      workspaceId: 'ws-race',
+      refs
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(ghCalls, 3)
+    assert.equal(cache.lookupBranchPr('/tmp/app', 'feat/v2', 'ws-race')?.number, 12)
+    assert.equal(cache.listWorkspaceBranchPrs('ws-race')[0]?.title, 'V2 upgrade PR')
+    assert.equal(persistedSnapshots.length, 1)
+
+    // 4. Restart / reload hydration: fresh cache shows PR #12 immediately at t=0ms AND still live-verifies once.
+    const restarted = new GitHubCache({
+      now: () => nowMs + 5_000,
+      ttlMs: 120_000
+    })
+    restarted.hydrateBranchPrs(persistedSnapshots[0])
+    restarted.registerBranchTargets('ws-race', [
+      { repoPath: '/tmp/app', owner: 'acme', repo: 'app', headRefName: 'feat/v2' }
+    ])
+    assert.equal(restarted.lookupBranchPr('/tmp/app', 'feat/v2', 'ws-race')?.number, 12)
+    assert.equal(restarted.listWorkspaceBranchPrs('ws-race')[0]?.title, 'V2 upgrade PR')
+
+    restarted.dispose()
     cache.dispose()
   })
 })
