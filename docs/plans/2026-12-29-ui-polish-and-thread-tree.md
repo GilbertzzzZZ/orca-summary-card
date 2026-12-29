@@ -19,7 +19,7 @@ Issues: #7, #8, #9, #10
 
 - **进程数**：单 Orca Worker 进程 + 独立 HTML Panel 沙箱。
 - **用户数**：单机本地桌面用户，仅读取本机 Orca 现成状态，不跨机同步。
-- **调用频率**：`Tasks & Threads` 轮询 2.5 s（WAL 指纹未变时 0 ms 缓存命中）；`Issues & PRs` 缓存 120 s；`Quota` 缓存 90 s；面板关闭后随 `ui.presence` 休眠。
+- **调用频率**：`Tasks & Threads` 轮询 2.5 s（WAL 指纹未变时 0 ms 缓存命中）；`Issues & PRs` 缓存 120 s；`Quota` 缓存 105 s；面板关闭后随 `ui.presence` 休眠。
 - **失败代价**：单区块异常仅在区块内降级，不得影响其他 6 个区块；绝不执行 SQLite 写锁或全表扫描；面板侧零 `node:*` 传递导入；公开仓库零私有信息。
 
 ## Technical Contracts
@@ -73,7 +73,7 @@ Issues: #7, #8, #9, #10
     - 向下查子线程（活跃优先 + 有界预算）：
       1. **先查活跃派发**（保证长时运行中的活跃子线程绝不被大量历史完成记录挤掉）：若存在 `idx_dispatch_active_creator_orca_session`，以 `INDEXED BY idx_dispatch_active_creator_orca_session WHERE creator_orca_session_id = ? AND status IN ('pending', 'dispatched')` 最多读取 50 条。
       2. **再查近期历史派发**：以 `INDEXED BY idx_dispatch_creator_orca_session_id WHERE creator_orca_session_id = ? ORDER BY dc.rowid DESC LIMIT 100` 补充近期记录；超上限时标记 `truncated: true`。
-      3. **严格工作区双核验**：每条向下派发须满足 `wd.worktree_id === currentWorkspaceId`，且若 `agent_session_records` 中存在该子会话的工作区记录也必须等于 `currentWorkspaceId`（冲突或缺失 `wd.worktree_id` 一律拒绝）。
+      3. **严格工作区全源核验**：每条向下派发须满足 `wd.worktree_id === currentWorkspaceId`，且同时核查子会话在 `agent_session_records.location.workspaceId` 与 `journal_chat_state.workspace_id` 中的全部已知工作区来源——至少有一个来源可核验（含 `wd.worktree_id`），且**所有已知来源均须等于 `currentWorkspaceId`**；任一来源冲突或缺失 `wd.worktree_id` 一律拒绝（并补充“记录缺 `location` 但 `journal_chat_state.workspace_id` 为 B”的反例单测）。
       4. **按子线程去重**：按 `assignee_orca_session_id` 合并多轮 `follow_up_of_dispatch_id`，活跃状态优先，其次保留最新 `rowid` 的标题与状态；状态映射：`starting`/`ready` 或 `status in ('pending','dispatched')` → `'working'`，其余终态 → `'done'`（随后再由实时 `agents.list` 覆盖 `waiting`/`blocked`）。
 - **双库读取顺序与联合缓存失效（`src/blocks/tasks-and-threads/collector.ts`）**：
   - 每次采集固定顺序：（1）并发读 `agents.list`；（2）仅在 `canReadLocalSessionDb` 时，先对 `orchestrationDbReader.getFingerprint()` 取 `.db` + `-wal` 指纹 `orchFp`（纯 `statSync`，< 0.1 ms）；（3）将 `orchFp` 拼入 `SessionDbReader.readSessionCycle` 的 `cacheTag`（`combined:${candidateSig}:${orchFp}`），确保仅 `orchestration.db-wal` 变化而 `agent-session-domain.db` 未变时立即失效重算，零 30 秒旧缓存滞留；（4）在 `readSessionCycle` 内先解析会话库与同工作区 `currentWorkspaceId`，再在同一周期外或内调用 `orchestrationDbReader` 读取并按 `sessionId` 合并树与排除名单。
@@ -116,5 +116,5 @@ Issues: #7, #8, #9, #10
 - 按逻辑单元本地提交，执行第 1 级只读代码外审（Codex `gpt-6.3-astra` / high，上限 2 轮），修复确认问题后归档本计划文档至 `docs/plans/_archive/`。
 - 实机视觉与主题验收：
   - 在本机 Orca 桌面端 `orca plugin dev reload` 实机重载并 `orca plugin shot` 复拍验证 6 大区块（单行对齐 Quota、`Issues & PRs` 展开 open + 折叠 closed + 图标配色 + 标题齐平刷新按钮、`Thread Tree` 展示同工作区派发子线程且折叠已完成项）。
-  - 额外核验仅 PR 分组的工作区无顶部多余空行与上边框，并核验深色与浅色主题 CSS 变量配色对比度（深浅主题实机或单测样式核对）。
+  - 额外核验仅 PR 分组的工作区无顶部多余空行与上边框，并核验 `Quota`、`Issues & PRs`、`Thread Tree` 在深色与浅色主题下的配色对比度与视觉效果。
   - 最后推送分支并正式提审 PR（`Closes #7`、`Closes #8`、`Closes #9`、`Closes #10`）。
