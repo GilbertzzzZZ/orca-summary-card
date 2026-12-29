@@ -12,20 +12,20 @@ status: active
 
 ## 呈现内容与交互设计
 
-- **空态隐藏**：当前作用域下既无关联 Issue 也无关联 PR 时，整个区块自动隐藏；仅有一类时只显示有数据的那一类。
-- **关联 Issue（上半部分）**：
-  - 第一行：开关状态图标（Open / Closed）+ 截断标题。
-  - 第二行：编号 `#N`、来源平台图标（如 GitHub）、负责人缩写（无负责人时省略）以及评论状态（0 评论隐藏评论图标；有未读新评论时高亮 `+K*`）。
-  - 折叠策略：默认露出 1 条（有未读新评论或开启态优先），其余收进 `v Show N more`，点击原地展开或收起。
-- **关联 PR（下半部分）**：
-  - 第一行：合并状态图标（Open / Draft / Merged / Closed）+ 截断标题。
-  - 第二行：编号 `#N` + 检查汇总状态（`CI:OK` / `CI:FAIL` / `CI:PEND`）。
-  - 折叠策略：默认露出 1 条（检查失败或未合并优先），其余收进 `v Show N more`。
+- **空态隐藏**：当前作用域下既无关联 Issue 也无关联 PR 时，整个区块自动隐藏；仅有一类时只显示有数据的那一类，且仅在同时存在 Issue 组与 PR 组时才渲染组间分隔线。
+- **单行三段式条目布局（Issue 与 PR 统一）**：
+  - **左段（状态图标 + 语义色标签）**：每个条目最左侧展示带内置 SVG 图标与高对比语义配色的紧凑状态标签（Issue：`Open` 绿、`Closed` 灰/紫；PR：`Open` 绿、`Draft` 灰、`Merged` 紫、`Closed` 红；离线无元信息时回退为 `Issue` / `PR`），兼容深浅双主题。
+  - **中段（截断标题 + 固定尾部编号 `#N`）**：标题超长时省略截断，紧跟其后固定保留 `#N` 编号（`flex-shrink: 0`），确保标题再长也不会将编号挤出可视区域。
+  - **右段（关键附加信息）**：右对齐展示精简信号，Issue 为评论数与未读增量（0 评论隐藏；有未读时高亮 `+K*`），PR 为检查汇总状态图标/标签（`CI:OK` / `CI:FAIL` / `CI:PEND`）。
+- **排序与折叠策略（Issue 与 PR 统一）**：
+  - **创建时间倒序**：默认按 `createdAt` 降序排列（最新创建的在最上面；缺少 `createdAt` 时回退 `updatedAt` 降序，再回退编号降序）。
+  - **未关闭常驻展开、已关闭默认折叠**：所有未关闭项（Issue 的 `OPEN` 及离线未知态；PR 的 `OPEN` / `DRAFT` 及离线未知态）默认全部展开显示；已完成或关闭项（Issue 的 `CLOSED`；PR 的 `MERGED` / `CLOSED`）默认收起在每组底部的紧凑折叠按钮中（如 `Show N closed` / `Hide closed`，不使用怪异字符 `v`/`^`），点击原地展开或收起。
+- **顶部操作对齐**：手动刷新按钮 `↻` 与区块标题 `ISSUES & PRS` 齐平右对齐，不额外占用空白工具行。
 - **交互设计**：
   - 外部链接点击一律在 Panel 的用户 `click` 事件同步链路内直接调用 `window.orca.shell.openExternal(url)`（绝不经 Worker 转发，满足 Orca transient user activation 与 surface 权限限制）。
   - 点击 Issue 时，仅在 `shell.openExternal` 返回 `{ opened: true }` 后才更新该 Issue 的已读评论数基线（用户取消弹窗时不误清未读提醒）。
   - 点击 PR 交互优先对齐 Orca 原生行为；在插件接口未开放内置 PR / Checks 视图前通过 `shell.openExternal` 打开对应网页；若某条关联记录缺失 `url`，保留只读编号且禁用点击。
-  - 悬停条目显示完整标题、最后更新时间与检查项摘要；提供单区块手动刷新按钮以便刚推代码后主动更新。
+  - 悬停条目显示完整标题、创建/更新时间、负责人与检查项摘要；提供单区块手动刷新按钮以便刚推代码后主动更新。
 
 ## 数据来源评估（原则 1）
 
@@ -53,26 +53,25 @@ status: active
 ## 状态示意
 
 ```text
-# 常规态与告警态对照
+# 常规态（未关闭项常驻展开、已关闭项默认底部折叠）
 +--------------------------------------------------+
-| ISSUES & PRS                                     |
-| [Issue:Open] refine summary card layout          |
-|              #11  [GH] [AV]  [Msg 8 +2*]         |
-|   v Show 1 more                                  |
-|                                                  |
-| [PR:Open] docs: draft v1 summary card plan       |
-|           #12  [CI:FAIL]                         |
-|   v Show 2 more                                  |
+| ISSUES & PRS                                   ↻ |
+| [⊙ Open]   refine summary card layout  #11  8+2* |
+| [⊙ Open]   compact quota single row     #7       |
+|   Show 2 closed                                  |
+| ------------------------------------------------ |
+| [⎇ Open]   docs: draft v1 summary plan #12  FAIL |
+|   Show 3 closed                                  |
 +--------------------------------------------------+
 
 # GitHub 离线降级态（仅用 Orca 原生关联数据）
 +--------------------------------------------------+
 | ISSUES & PRS                    [GitHub offline] |
-| [Issue] #11  (open in browser)                   |
-| [PR]    #12  (open in browser)                   |
+| [Issue]    #11                                   |
+| [PR]       #12                                   |
 +--------------------------------------------------+
 ```
 
 ## 待确认项
 
-- 无（已确认按当前 thread 优先、同工作区其余折叠展示，包含仅提及 PR 且未合并置顶，Issue 同时展示总评论数与未读新评论提醒）。
+- 无（已确认按 `createdAt` 倒序、未关闭项默认展开、已关闭/已合并项默认折叠、单行三段式含状态图标配色与固定尾部 `#N`）。

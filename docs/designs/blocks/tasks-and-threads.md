@@ -27,25 +27,30 @@ status: active
 ### 下组：线程家族树（`THREAD TREE`）
 
 - 与上组之间使用水平分隔符隔开，将 `Parent`（祖先链）与多级 `Subthreads` 合为一棵连续树。
-- **已确认规则（方案 A）**：
+- **严格限定当前工作区内（不混入工作区层级）**：
+  - 仅展示当前工作区内线程之间的纵向关系（`orchestration.db` 中同 `worktree_id` 的 `worker-start` 派发父子线程、`agent-session-domain.db` 中同工作区的 `forkedFrom` 分叉线程、以及当前会话内的子代理）。
+  - 跨工作区的父子派发或工作区树层级一律不混入 `Thread Tree`，遇到跨工作区边界即停止向上或向下延伸。
+- **已确认规则（方案 A + 活跃优先折叠）**：
   - 当前 thread 以实心圆点 `●` 与 `(Now)` 高亮定位。
-  - 向下从当前 thread 出发递归展示分叉子线程与会话内子代理，附状态圆点与状态词。
+  - 向下从当前 thread 出发递归展示同工作区派发子线程（多轮 follow-up 按 `assignee_orca_session_id` 去重）、分叉子线程与会话内子代理，附状态圆点与状态词。
+  - **子项折叠规则**：进行中或等待中（含后代仍活跃）的子线程/子代理默认展开置顶；已完成（`done` 且无活跃后代）的历史子线程默认折叠在底部紧凑按钮中（如 `Show N completed` / `Hide completed`），防止派发过大量历史子线程的主线程撑爆侧栏。
   - 向上祖先展示：当前处于第 1 层时直接作为树根；处于第 2–3 层时完整展示 `Root → Parent → Current`；处于第 4 层及以上时保留根祖先与直接父级，中间层折叠为 `... (N ancestors, click to expand)`，点击可展开完整祖先链。
-- 既无父级也无子线程时，下组整组自动隐藏。
+- 既无同工作区父级也无子线程/子代理时，下组整组自动隐藏。
 
 ## 数据来源评估（原则 1）
 
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
-| 同工作区 `Side chats` 列表与状态 | 仅呈现 · 直接调用 | Host API `agents.list` + 事件 `agent.status.changed` | 官方推送，最多返回 50 条且不含父子关系，批次 2 先按同工作区其他对话展示 |
+| 同工作区 `Side chats` 列表与状态 | 仅呈现 · 直接调用 | Host API `agents.list` + 事件 `agent.status.changed` | 官方推送，最多返回 50 条；配合 `agent_session_records_adopted_native` 索引映射原生会话 ID 并严格排除当前与同工作区家族树成员 |
 | `Current Task` 步骤摘要（对标 Orca 原生 `Tasks` 栏） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `agent-session-domain.db`（`journal_chat_state` + `journal_items`） | **已核实未暴露**：官方 Host API 无此字段，`orca agent read --json` 裁掉了工具参数；须统一约束 `epoch`、`hidden=0`、`root=1`、`sequence > context_boundary` 读取 `tool-call`（`todowrite`/`update_plan`/`update_steps`）与 `status` 计划帧（Codex `notification:turn/plan/updated`、Antigravity `plan`/`plan_update`/`plan_removed`），按 `(sequence, sequence_index, ordinal)` 顺序回放并处理失败调用、清除与截断帧 |
-| `Thread Tree` 祖先链与子孙关系（已确认范围） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `agent_session_records`、`journal_item_subagent_names` 与 `journal_items` | 第一版仅覆盖 `forkedFrom`（`record.forkedFrom?.sessionId`）与会话内子代理；每个会话内子代理须按 `subagent_id` 读取对应独立块状态（不直接以行级 `live_work` 推断整组状态），无法确认时显示 `unknown` |
+| `Thread Tree` 祖先链与子孙关系（已确认范围） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `orchestration.db`（`dispatch_contexts` + `worker_dispatches` + `tasks`）与 `agent-session-domain.db`（`agent_session_records`、`journal_item_subagent_names`、`journal_items`） | 仅限当前工作区内（按 `worktree_id` / `location.workspaceId` 严格过滤），融合同工作区 `worker-start` 派发父子线程、`forkedFrom` 分叉线程与会话内子代理；每个会话内子代理按 `subagent_id` 读取对应独立块状态，无法确认时显示 `unknown` |
 
 ## 性能与维护损耗评估（原则 2）
 
 - **严禁全表扫描与精确索引约定**：
   - `Current Task` 两步索引查：（1）主键查 `journal_chat_state` 取 `epoch` 与 `context_boundary`；（2）两类查询统一约束 `(session_id, epoch, hidden=0, root=1, sequence > context_boundary)` 分别读取 `tool-call` 与 `status` 计划帧，按 `(sequence, sequence_index, ordinal)` 排序回放并施加单次读取行数（≤ 200 行）与字节（≤ 512 KiB）预算，超限标示摘要不完整；以 `EXPLAIN QUERY PLAN` 实测确认走索引（验收上限 < 10 ms）。
-  - `Thread Tree` 祖先链按 `session_id` 主键逐级向上查（O(深度)，每步约 0.02 ms）；**禁止在切换 thread 时全表扫描 `agent_session_records`**，分叉子孙采用有上限的后台低频增量索引缓存，超上限时诚实提示截断。
+  - `Thread Tree` 编排派发查询只读本机 `orchestration.db`（独立 `.db` + `-wal` 双指纹缓存与 `readOnly: true`），通过 `PRAGMA index_list` 验证原生索引 `idx_dispatch_assignee_orca_session_id` 与 `idx_dispatch_creator_orca_session_id` 存在后以 `INDEXED BY` 定向查询，单次受有界行数/字节预算限制，缺库或结构变化时零报错静默跳过。
+  - `Thread Tree` 分叉祖先链按 `session_id` 主键逐级向上查（O(深度)，每步约 0.02 ms）；**禁止在切换 thread 时全表扫描 `agent_session_records`**，分叉子孙采用有上限的后台低频增量索引缓存，超上限时诚实提示截断。
   - 会话内子代理按 `(session_id, epoch, ...)` 走 `journal_item_subagent_names` 与 `journal_items_producer_parent` 索引，按子代理标识独立解析各子代理块状态，无法区分时显示 `unknown`；同样受单次行/字节同步读取预算约束。
   - WAL 指纹统一由 `sqlite-readonly.ts` 同时校验 `.db` + `.db-wal`，并随 `ui.presence` 面板关闭自动休眠。
 - **诚实口径与降级预案**：

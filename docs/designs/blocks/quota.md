@@ -14,10 +14,11 @@ status: active
 
 - **账号归属诚实口径**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，第一版明确展示「本机当前活跃账户的 Provider 额度」，卡片头部标明 `[Provider · 套餐]` 与当前活跃账户简称（仅当未来可可靠关联会话账户时才标明归属当前 thread，避免同 Provider 多账户误导）。
 - **头部行**：左侧显示 `[Provider · 套餐]` 与当前活跃账户标识，右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`），切换状态持久化至插件 `storage`。
-- **统一横条样式（百分比窗口型 Provider）**：
-  - 每条窗口（如 5h 短周期、7d 周额度或 Antigravity 多模型分组桶）复用 `src/panel/components/meter-bar.ts` 与 `CPU`、`Memory`、`Disk` 保持一致风格。
+- **统一单行紧凑横条样式（百分比窗口型 Provider）**：
+  - 每条窗口（如 5h 短周期、7d 周额度或 Antigravity 多模型分组桶）以单行三列（固定标签列 + 弹性进度条列 + 固定数值列）复用 `src/panel/components/meter-bar.ts`，与 `CPU`、`Memory`、`Disk` 保持一致的左右对齐风格。
+  - 对过长的模型分组名做可读缩写（例如 `Gemini Models · Five Hour` → `Gemini 5h`、`Gemini Models · Weekly` → `Gemini 7d`、`Claude and GPT models · Five Hour` → `Claude/GPT 5h`、`Claude and GPT models · Weekly` → `Claude/GPT 7d`），确保单行内不被挤压且完整原名保留在悬停 tooltip 与 `aria-label` 中。
   - 横条填充长度表示用量占比，按所选模式显示「还剩多少」或「已用多少」。
-  - 横条上的竖线 `|` 表示当前周期的时间倒计时刻度，行尾展示百分比与周期重置倒计时（如 `78% · 3d 18h`）；悬停显示精确重置时刻与数据更新时间。
+  - 横条上的竖线 `|` 表示当前周期的时间倒计时刻度，行尾右对齐展示百分比与周期重置倒计时（如 `78% · 3d 18h`）；悬停显示完整分组名、精确重置时刻与数据更新时间。
 - **手动重置券只读提示**：当当前 Provider 返回可用重置券（如 `Codex` 的 `rateLimitResetCredits.availableCount > 0` 或 `Antigravity` 预留只读提示）时，在额度区底部追加一行只读提示；无券时隐藏，不放写入按钮。
 - **无单 thread 回退与降级**：
   - 当聚焦终端/文件编辑器或处于本机整工作区视图而无单一 `agent` 时，优先回退展示当前工作区 `agents.list` 中最近活跃的 Provider；若工作区无对话，则展示本机已有数据的活跃 Provider 紧凑汇总。
