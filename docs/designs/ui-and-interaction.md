@@ -20,7 +20,7 @@ status: active
 - **已实测平台事实**：Orca 在加载插件 HTML 面板时会自动把宿主设计令牌注入 `:root`（前缀 `--orca-*`），包含 `--orca-font-sans`（Interface font）、`--orca-font-mono`、`--orca-card` 与 `--orca-border`，但不会向 HTML 沙箱转发应用内自定义字号设置；Orca 原生侧栏（如 Workers 与 Agent Session History）直接铺在与顶部图标栏同色的 `--orca-card` 平面底色上，使用通栏细横线分区，正文约 `14px`、副文字约 `12px`、区块标题约 `13px` 正常大小写。
 - **已确定规则**：
   - **画布与分区**：页面底色改为 `var(--orca-card)` 与 Orca 原生侧栏顶栏无缝融合；取消 6 个区块外层圆角边框盒子与四周外留白，改为通栏平铺布局，相邻可见区块之间使用 `1px solid var(--orca-border)` 水平分隔线。
-  - **字体与原生字号**：正文字体一律使用 `var(--orca-font-sans, system-ui, sans-serif)`，数字与等宽字段一律使用 `var(--orca-font-mono, ui-monospace, monospace)`；字号拉齐 Orca 原生侧栏，正文与列表项基准 `0.875rem`（14px），次要元信息与等宽辅值 `0.75rem`（12px），状态徽章与微标 `0.6875rem`（11px）；区块标题取消全大写与字距，改为正常大小写 `0.8125rem`（13px）半粗体。
+  - **字体与 4 档原生字号阶梯**：正文字体一律使用 `var(--orca-font-sans, system-ui, sans-serif)`，数字与等宽字段一律使用 `var(--orca-font-mono, ui-monospace, monospace)`；`html` 保持默认 16px 根基准防止 `rem` 双重缩放，建立 4 档清晰层级：L1 区块标题 `14px`（`0.875rem` 半粗体正常大小写）、L2 主内容行 `13px`（`0.8125rem`）、L3 辅助信息与交互控件 `12px`（`0.75rem`）、L4 徽章与趋势图刻度/浮标 `11px`（`0.6875rem`）。
   - **同类交互控件统一样式兜底**：
     - **纯文字折叠/展开按钮族**（`Additional Repos (N)`、`Show N closed ...`、`Hide closed ...`、`Show N more`、`Show N completed`、`... (N ancestors, click to expand)`）：共用同一套弱化纯文字按钮样式，无多余折叠箭头字符，统一字号、内边距、圆角与悬停底色。
     - **图标按钮族**（刷新、Host 图表一键展开、打开原生 Tasks 面板、行尾 Resume / Resume in new worktree）：统一尺寸（`1.375rem` 方形热区）、圆角、默认透明边框与悬停态。

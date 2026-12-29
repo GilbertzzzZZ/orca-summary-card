@@ -356,4 +356,136 @@ describe('HostHistoryStore & IPC contracts', () => {
       assert.ok(m15Cost.objects <= MAX_SHARD_OBJECTS)
     }
   })
+
+  it('prevents overwriting persisted shards after a hydrate read error until re-read succeeds and merges', async () => {
+    const map = new Map<string, unknown>()
+    const baseMs = Date.UTC(2026, 11, 29, 2, 0, 0)
+    const initial = new HostHistoryStore()
+    for (let i = 0; i < 10; i += 1) {
+      initial.record({
+        sampledAt: baseMs + i * 60_000,
+        cpu: 20 + i,
+        gpu: 10,
+        memory: 50,
+        disk: 40,
+        diskVolumeKey: 'dev:1'
+      })
+    }
+    const baseStorage: HostHistoryStorageAdapter = {
+      async get(key) {
+        return map.get(key) ?? null
+      },
+      async set(key, value) {
+        map.set(key, value)
+      }
+    }
+    await initial.maybeFlush(baseStorage, true, baseMs + 600_000)
+    assert.equal((map.get(HOST_HISTORY_M1_KEY) as { ts: number[] }).ts.length, 10)
+
+    let failReads = true
+    let writeCount = 0
+    const flakyStorage: HostHistoryStorageAdapter = {
+      async get(key) {
+        if (failReads) {
+          throw new Error('transient storage read error')
+        }
+        return map.get(key) ?? null
+      },
+      async set(key, value) {
+        writeCount += 1
+        map.set(key, value)
+      }
+    }
+
+    const restarted = new HostHistoryStore()
+    await restarted.hydrate(flakyStorage, baseMs + 660_000)
+    restarted.record({
+      sampledAt: baseMs + 660_000,
+      cpu: 55,
+      gpu: 15,
+      memory: 52,
+      disk: 40,
+      diskVolumeKey: 'dev:1'
+    })
+
+    // While storage reads still fail, force flush MUST NOT clobber the 10 persisted buckets.
+    const wroteWhileFailing = await restarted.maybeFlush(flakyStorage, true, baseMs + 660_000)
+    assert.equal(wroteWhileFailing, false)
+    assert.equal(writeCount, 0)
+    assert.equal((map.get(HOST_HISTORY_M1_KEY) as { ts: number[] }).ts.length, 10)
+
+    // Once storage read recovers, flush merges existing 10 buckets + 1 new bucket -> 11 buckets!
+    failReads = false
+    const wroteAfterRecovery = await restarted.maybeFlush(flakyStorage, true, baseMs + 660_000)
+    assert.equal(wroteAfterRecovery, true)
+    assert.equal((map.get(HOST_HISTORY_M1_KEY) as { ts: number[] }).ts.length, 11)
+  })
+
+  it('awaits in-flight flushChain when maybeFlush(storage, true) is called during shutdown', async () => {
+    const baseMs = Date.UTC(2026, 11, 29, 3, 0, 0)
+    const store = new HostHistoryStore({ flushIntervalMs: 1_000 })
+    store.record({
+      sampledAt: baseMs,
+      cpu: 30,
+      gpu: 10,
+      memory: 50,
+      disk: 40,
+      diskVolumeKey: 'dev:1'
+    })
+
+    const releases: Array<() => void> = []
+    let finishedWrites = 0
+    const slowStorage: HostHistoryStorageAdapter = {
+      async get() {
+        return null
+      },
+      async set() {
+        await new Promise<void>((resolve) => {
+          releases.push(resolve)
+        })
+        finishedWrites += 1
+      }
+    }
+
+    // Start throttled flush (blocks on first storage.set)
+    const bgFlush = store.maybeFlush(slowStorage, false, baseMs + 2_000)
+    await Promise.resolve()
+
+    let forceSettled = false
+    const forceFlush = store.maybeFlush(slowStorage, true, baseMs + 2_100).then((res) => {
+      forceSettled = true
+      return res
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(forceSettled, false, 'force flush must wait for in-flight flushChain')
+
+    // Release both m1 and m15 writes
+    for (let i = 0; i < 4; i += 1) {
+      while (releases.length > 0) {
+        releases.shift()?.()
+      }
+      await Promise.resolve()
+      await Promise.resolve()
+    }
+    await Promise.all([bgFlush, forceFlush])
+    assert.equal(forceSettled, true)
+    assert.equal(finishedWrites, 2)
+  })
+
+  it('reports real recordedSec instead of aligned 6h slot start on fresh single sample in 28d range', () => {
+    const store = new HostHistoryStore()
+    // UTC 05:59:58 is at the very end of the 00:00..06:00 6-hour bucket.
+    const t0 = Date.UTC(2026, 11, 29, 5, 59, 58)
+    store.record({
+      sampledAt: t0,
+      cpu: 18,
+      gpu: 9,
+      memory: 60,
+      disk: 70,
+      diskVolumeKey: 'dev:1'
+    })
+    const q = store.query('28d', t0 + 8_000)
+    assert.ok(q.recordedSec <= 15, `Expected ~8s recordedSec, got ${q.recordedSec}`)
+  })
 })

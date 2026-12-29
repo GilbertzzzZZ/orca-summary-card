@@ -411,4 +411,43 @@ describe('Interactive 68px trend chart', () => {
     assert.ok(findByPart(loadingRoot, 'line'))
     assert.equal(findByPart(loadingRoot, 'empty'), null)
   })
+
+  it('clamps floating tooltip inside stage bounds, shows small peak rounding diffs, and keeps 1d ticks compact', () => {
+    const doc = makeDoc(true)
+    const startMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const history = makeHistory({
+      range: '1d',
+      stepSec: 900,
+      windowSec: 86_400,
+      startMs,
+      endMs: startMs + 86_400_000,
+      recordedSec: 86_400,
+      timestamps: [startMs + 1_800_000, startMs + 43_200_000, startMs + 85_500_000],
+      cpu: { avg: [10.4, 25, 42], max: [10.6, 25, 42] }
+    })
+
+    const root = renderTrendChart(doc, { metric: 'cpu', history }) as unknown as FakeEl
+    const axis = findByPart(root, 'axis')!
+    // 1d ticks should be compact HH:MM (5 chars), never 11-char MM-DD HH:MM
+    for (const tick of axis.children) {
+      assert.match(tick.textContent, /^\d{2}:\d{2}$/)
+    }
+
+    const stage = findByPart(root, 'stage')!
+    const tooltip = findByPart(root, 'tooltip')!
+    // Mock measured tooltip width (140px inside 240px stage)
+    tooltip.getBoundingClientRect = () => ({ left: 0, width: 140, top: 0, height: 22 })
+
+    // Near right edge (~99% -> anchor 237px): clamped left must be stageWidth - tipWidth = 100px
+    stage.dispatch('mousemove', { clientX: 237 })
+    assert.equal(tooltip.hidden, false)
+    assert.equal(tooltip.style.left, '100px')
+    assert.equal(tooltip.style.right, 'auto')
+
+    // Near left edge (~2% -> anchor 5px): clamped left must be 0px, and 10.4 vs 10.6 shows Avg 10% · Peak 11%
+    stage.dispatch('mousemove', { clientX: 5 })
+    assert.equal(tooltip.hidden, false)
+    assert.equal(tooltip.style.left, '0px')
+    assert.ok(tooltip.textContent.includes('Avg 10% · Peak 11%'), tooltip.textContent)
+  })
 })

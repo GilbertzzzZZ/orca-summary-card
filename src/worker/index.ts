@@ -90,12 +90,8 @@ const HOST_HISTORY_FLUSH_TIMEOUT_MS = 1_500
 function createHostHistoryStorageAdapter(orca: OrcaWorkerApi): HostHistoryStorageAdapter {
   return {
     async get(key: string): Promise<unknown> {
-      try {
-        const res = (await orca.host.call('storage.get', { key })) as { value?: unknown } | null
-        return res?.value ?? null
-      } catch {
-        return null
-      }
+      const res = (await orca.host.call('storage.get', { key })) as { value?: unknown } | null
+      return res?.value ?? null
     },
     async set(key: string, value: unknown): Promise<void> {
       await orca.host.call('storage.set', { key, value: value as JsonValue })

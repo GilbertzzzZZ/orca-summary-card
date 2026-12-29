@@ -327,7 +327,22 @@ export class BlockScheduler {
           this.syncBlockTimer(collector, Math.max(1, interval - Math.max(0, elapsed)))
           continue
         }
-        void this.isolator.collect(collector.id)
+        this.syncBlockTimer(collector)
+        void this.isolator.collect(collector.id).then((snap) => {
+          if (this.disposed || !this.isPanelActive() || !snap || !interval || interval <= 0) {
+            return
+          }
+          if (snap.status === 'error' || snap.status === 'degraded') {
+            return
+          }
+          const settledAt = this.now()
+          const snapSampledAt = this.getLastSampledAt(snap)
+          const remaining = interval - Math.max(0, settledAt - snapSampledAt)
+          if (remaining > 0 && remaining < interval) {
+            this.syncBlockTimer(collector, Math.max(1, remaining))
+          }
+        })
+        continue
       } else {
         void this.isolator.collect(collector.id)
       }

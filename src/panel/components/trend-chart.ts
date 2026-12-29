@@ -125,11 +125,15 @@ function formatAxisTick(tsMs: number, range: TrendChartRange): string {
   const mm = pad2(d.getMinutes())
   const mo = pad2(d.getMonth() + 1)
   const da = pad2(d.getDate())
-  if (range === '10m' || range === '1h' || range === '3h' || range === '6h' || range === '12h') {
+  if (
+    range === '10m' ||
+    range === '1h' ||
+    range === '3h' ||
+    range === '6h' ||
+    range === '12h' ||
+    range === '1d'
+  ) {
     return `${hh}:${mm}`
-  }
-  if (range === '1d') {
-    return `${mo}-${da} ${hh}:${mm}`
   }
   return `${mo}-${da}`
 }
@@ -213,7 +217,10 @@ function formatTooltipText(
   history: TrendChartHistoryInput
 ): string {
   const timeText = formatHoverTime(point.ts, history.range)
-  const hasDistinctPeak = point.max !== null && Math.abs(point.max - point.avg) >= 0.5
+  const hasDistinctPeak =
+    point.max !== null &&
+    (Math.abs(point.max - point.avg) >= 0.5 ||
+      Math.round(clamp(point.max, 0, 100)) !== Math.round(clamp(point.avg, 0, 100)))
   const totalBytes =
     metric === 'memory'
       ? history.memTotalBytes
@@ -356,18 +363,41 @@ function applyHoverAtRatio(state: TrendChartState, ratio: number): void {
   setHidden(state.dotEl, false)
 
   state.tooltipEl.textContent = formatTooltipText(nearest, metric, history)
-  if (xPct > 58) {
-    state.tooltipEl.className = 'sc-trend-tooltip sc-trend-tooltip-left'
+  state.tooltipEl.className = 'sc-trend-tooltip'
+  state.tooltipEl.style.right = 'auto'
+  setHidden(state.tooltipEl, false)
+
+  const stageRect =
+    typeof state.stageEl.getBoundingClientRect === 'function'
+      ? state.stageEl.getBoundingClientRect()
+      : null
+  const stageWidth =
+    stageRect && Number.isFinite(stageRect.width) && stageRect.width > 0 ? stageRect.width : 0
+  const tipRect =
+    typeof state.tooltipEl.getBoundingClientRect === 'function'
+      ? state.tooltipEl.getBoundingClientRect()
+      : null
+  const tipWidth =
+    (tipRect && Number.isFinite(tipRect.width) && tipRect.width > 0 ? tipRect.width : 0) ||
+    (typeof (state.tooltipEl as unknown as { offsetWidth?: number }).offsetWidth === 'number'
+      ? (state.tooltipEl as unknown as { offsetWidth: number }).offsetWidth
+      : 0)
+
+  if (stageWidth > 0 && tipWidth > 0) {
+    const anchorPx = (xPct / 100) * stageWidth
+    const maxLeft = Math.max(0, stageWidth - tipWidth)
+    const clampedLeft = clamp(anchorPx - tipWidth / 2, 0, maxLeft)
+    state.tooltipEl.style.left = `${Math.round(clampedLeft)}px`
+    state.tooltipEl.setAttribute('data-align', xPct > 58 ? 'left' : 'right')
+  } else if (xPct > 58) {
     state.tooltipEl.setAttribute('data-align', 'left')
     state.tooltipEl.style.left = 'auto'
-    state.tooltipEl.style.right = `${round1(100 - xPct)}%`
+    state.tooltipEl.style.right = '0px'
   } else {
-    state.tooltipEl.className = 'sc-trend-tooltip sc-trend-tooltip-right'
     state.tooltipEl.setAttribute('data-align', 'right')
     state.tooltipEl.style.left = `${round1(xPct)}%`
     state.tooltipEl.style.right = 'auto'
   }
-  setHidden(state.tooltipEl, false)
 }
 
 function handlePointerMove(state: TrendChartState, event: Event): void {

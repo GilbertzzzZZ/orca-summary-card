@@ -84,7 +84,7 @@ body {
 
 body {
   font-family: var(--sc-font-sans);
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }
@@ -348,7 +348,7 @@ select:focus-visible {
 
 .sc-block-title {
   margin: 0;
-  font-size: 0.8125rem;
+  font-size: 0.875rem;
   font-weight: 600;
   line-height: 1.35;
   letter-spacing: 0;
@@ -482,7 +482,7 @@ select:focus-visible {
 
 .sc-meter-track {
   position: relative;
-  height: 0.5rem;
+  height: 0.375rem;
   width: 100%;
   min-width: 2.25rem;
   background: var(--sc-track-bg);
@@ -776,8 +776,12 @@ select:focus-visible {
 
 .sc-trend-tooltip {
   position: absolute;
-  top: 4px;
-  z-index: 2;
+  bottom: calc(100% + 4px);
+  top: auto;
+  z-index: 3;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   padding: 0.1875rem 0.4375rem;
   font-family: var(--sc-font-mono);
   font-variant-numeric: tabular-nums;
@@ -790,14 +794,6 @@ select:focus-visible {
   white-space: nowrap;
   pointer-events: none;
   box-shadow: var(--sc-tooltip-shadow);
-}
-
-.sc-trend-tooltip-right {
-  transform: translateX(6px);
-}
-
-.sc-trend-tooltip-left {
-  transform: translateX(calc(-100% - 6px));
 }
 
 .sc-trend-empty {
@@ -813,6 +809,8 @@ select:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 0.25rem;
+  overflow: hidden;
   margin-top: 0.25rem;
   font-family: var(--sc-font-mono);
   font-variant-numeric: tabular-nums;
@@ -848,10 +846,10 @@ select:focus-visible {
 
 .sc-wr-id-row {
   display: grid;
-  grid-template-columns: 5rem minmax(0, 1fr);
+  grid-template-columns: 4.75rem minmax(0, 1fr);
   align-items: center;
   gap: 0.375rem;
-  font-size: 0.875rem;
+  font-size: 0.75rem;
   min-width: 0;
 }
 
@@ -900,7 +898,7 @@ select:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 0.375rem;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   min-width: 0;
 }
 
@@ -1023,7 +1021,7 @@ select:focus-visible {
 /* Align refresh icon vertically dead-center with the 13px block title under 0.625rem 0.75rem padding */
 .sc-ip-toolbar {
   position: absolute;
-  top: 0.5rem;
+  top: 0.5625rem;
   right: 0.75rem;
   display: flex;
   align-items: center;
@@ -1053,7 +1051,7 @@ select:focus-visible {
   border: 1px solid transparent;
   border-radius: 0.25rem;
   color: var(--sc-fg);
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   line-height: 1.35;
   cursor: pointer;
   min-width: 0;
@@ -1254,7 +1252,7 @@ select:focus-visible {
   display: flex;
   align-items: center;
   gap: 0.375rem;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   min-width: 0;
   padding: 0.125rem 0.25rem;
   margin: 0 -0.25rem;
@@ -1364,7 +1362,7 @@ select:focus-visible {
   display: flex;
   align-items: center;
   gap: 0.375rem;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
 }
 
 .sc-step-marker {
@@ -1409,7 +1407,7 @@ select:focus-visible {
   display: flex;
   align-items: center;
   gap: 0.3125rem;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   color: var(--sc-muted-fg);
 }
 
@@ -1519,7 +1517,7 @@ select:focus-visible {
 }
 
 .sc-ctx-model {
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   font-weight: 500;
   color: var(--sc-fg);
   white-space: nowrap;
@@ -1602,7 +1600,7 @@ select:focus-visible {
   align-items: baseline;
   justify-content: space-between;
   gap: 0.5rem;
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   min-width: 0;
 }
 
@@ -1663,7 +1661,7 @@ select:focus-visible {
 }
 
 .sc-quota-provider {
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--sc-fg);
   white-space: nowrap;
@@ -1724,7 +1722,7 @@ select:focus-visible {
 }
 
 .sc-host-name {
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
   font-weight: 600;
   color: var(--sc-fg);
   white-space: nowrap;
@@ -1753,6 +1751,6 @@ select:focus-visible {
 
 .sc-machine .sc-meter-row,
 .sc-host .sc-meter-row {
-  grid-template-columns: 3.625rem minmax(3rem, 1fr) 7.25rem;
+  grid-template-columns: 3.625rem minmax(2.5rem, 1fr) auto;
   column-gap: 0.5rem;
 }

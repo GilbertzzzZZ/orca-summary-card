@@ -410,8 +410,11 @@ export class HostHistoryStore {
   private diskVolumeKey: string | null = null
   private memTotalBytes: number | null = null
   private diskTotalBytes: number | null = null
+  private earliestSampleMs: number | null = null
   private dirtyM1 = false
   private readonly dirtyM15Slots = new Set<number>()
+  private unhydratedM1 = false
+  private readonly unhydratedM15Slots = new Set<number>()
   private lastFlushAt: number | null = null
   private flushChain: Promise<void> = Promise.resolve()
 
@@ -470,8 +473,13 @@ export class HostHistoryStore {
       return
     }
 
+    const roundedSampledAt = Math.round(sampledAt)
+    if (this.earliestSampleMs === null || roundedSampledAt < this.earliestSampleMs) {
+      this.earliestSampleMs = roundedSampledAt
+    }
+
     // Tier 1: raw points in memory (keep sorted by timestamp).
-    const rawEntry: RawPointEntry = { tsMs: Math.round(sampledAt), cpu, gpu, mem, disk }
+    const rawEntry: RawPointEntry = { tsMs: roundedSampledAt, cpu, gpu, mem, disk }
     if (
       this.rawPoints.length === 0 ||
       rawEntry.tsMs >= this.rawPoints[this.rawPoints.length - 1]!.tsMs
@@ -550,12 +558,19 @@ export class HostHistoryStore {
     const nowSec = Math.floor(nowMs / 1000)
 
     let m1Raw: unknown = null
+    let m1ReadFailed = false
     try {
       m1Raw = await storage.get(HOST_HISTORY_M1_KEY)
     } catch {
       m1Raw = null
+      m1ReadFailed = true
     }
-    const m1Parsed = parseShardPayload(m1Raw, M1_STEP_SEC)
+    if (m1ReadFailed) {
+      this.unhydratedM1 = true
+    } else {
+      this.unhydratedM1 = false
+    }
+    const m1Parsed = m1ReadFailed ? null : parseShardPayload(m1Raw, M1_STEP_SEC)
 
     const m15ParsedList: Array<{
       slot: number
@@ -563,11 +578,18 @@ export class HostHistoryStore {
     }> = []
     for (let slot = 0; slot < HOST_HISTORY_M15_KEYS.length; slot += 1) {
       let shardRaw: unknown = null
+      let shardReadFailed = false
       try {
         shardRaw = await storage.get(HOST_HISTORY_M15_KEYS[slot]!)
       } catch {
         shardRaw = null
+        shardReadFailed = true
       }
+      if (shardReadFailed) {
+        this.unhydratedM15Slots.add(slot)
+        continue
+      }
+      this.unhydratedM15Slots.delete(slot)
       const parsed = parseShardPayload(shardRaw, M15_STEP_SEC)
       if (parsed) {
         m15ParsedList.push({ slot, parsed })
@@ -617,6 +639,10 @@ export class HostHistoryStore {
       }
       for (const [ts, bucket] of m1Parsed.buckets) {
         this.mergeIntoMap(this.m1Buckets, ts, bucket)
+        const bucketMs = ts * 1000
+        if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
+          this.earliestSampleMs = bucketMs
+        }
       }
       const pruned = pruneBucketMap(this.m1Buckets, nowSec - M1_RETENTION_SEC, M1_MAX_BUCKETS)
       if (diskCleared || pruned) {
@@ -639,6 +665,10 @@ export class HostHistoryStore {
         // Place hydrated buckets into their canonical calendar slot so stale cross-slot data stays consistent.
         const canonicalSlot = getM15ShardSlot(ts)
         this.mergeIntoMap(this.m15Shards[canonicalSlot]!, ts, bucket)
+        const bucketMs = ts * 1000
+        if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
+          this.earliestSampleMs = bucketMs
+        }
         if (canonicalSlot !== slot) {
           this.dirtyM15Slots.add(canonicalSlot)
         }
@@ -680,16 +710,17 @@ export class HostHistoryStore {
   /**
    * Flushes only dirty shards through a serialized write queue.
    * When `force` is false, throttles writes to `flushIntervalMs` (default 10 minutes).
+   * When `force` is true, always awaits any in-flight `flushChain` before checking dirty shards.
    */
   maybeFlush(
     storage: HostHistoryStorageAdapter,
     force = false,
     nowMs: number = Date.now()
   ): Promise<boolean> {
-    if (!this.hasDirtyShards()) {
-      return Promise.resolve(false)
-    }
     if (!force) {
+      if (!this.hasDirtyShards()) {
+        return Promise.resolve(false)
+      }
       if (this.lastFlushAt === null) {
         this.lastFlushAt = nowMs
         return Promise.resolve(false)
@@ -702,21 +733,95 @@ export class HostHistoryStore {
     this.lastFlushAt = nowMs
     let wroteAny = false
 
+    const ensureM1HydratedBeforeWrite = async (): Promise<boolean> => {
+      if (!this.unhydratedM1) {
+        return true
+      }
+      try {
+        const raw = await storage.get(HOST_HISTORY_M1_KEY)
+        const parsed = parseShardPayload(raw, M1_STEP_SEC)
+        if (parsed) {
+          const volumeMismatch =
+            this.diskVolumeKey !== null &&
+            parsed.diskVolumeKey !== null &&
+            parsed.diskVolumeKey !== this.diskVolumeKey
+          for (const [ts, bucket] of parsed.buckets) {
+            if (volumeMismatch) {
+              clearAccumulator(bucket.disk)
+            }
+            this.mergeIntoMap(this.m1Buckets, ts, bucket)
+            const bucketMs = ts * 1000
+            if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
+              this.earliestSampleMs = bucketMs
+            }
+          }
+          pruneBucketMap(this.m1Buckets, Math.floor(nowMs / 1000) - M1_RETENTION_SEC, M1_MAX_BUCKETS)
+        }
+        this.unhydratedM1 = false
+        return true
+      } catch {
+        return false
+      }
+    }
+
+    const ensureM15HydratedBeforeWrite = async (slot: number): Promise<boolean> => {
+      if (!this.unhydratedM15Slots.has(slot)) {
+        return true
+      }
+      try {
+        const raw = await storage.get(HOST_HISTORY_M15_KEYS[slot]!)
+        const parsed = parseShardPayload(raw, M15_STEP_SEC)
+        if (parsed) {
+          const volumeMismatch =
+            this.diskVolumeKey !== null &&
+            parsed.diskVolumeKey !== null &&
+            parsed.diskVolumeKey !== this.diskVolumeKey
+          for (const [ts, bucket] of parsed.buckets) {
+            if (volumeMismatch) {
+              clearAccumulator(bucket.disk)
+            }
+            const canonicalSlot = getM15ShardSlot(ts)
+            this.mergeIntoMap(this.m15Shards[canonicalSlot]!, ts, bucket)
+            const bucketMs = ts * 1000
+            if (this.earliestSampleMs === null || bucketMs < this.earliestSampleMs) {
+              this.earliestSampleMs = bucketMs
+            }
+          }
+          pruneBucketMap(
+            this.m15Shards[slot]!,
+            Math.floor(nowMs / 1000) - M15_RETENTION_SEC,
+            M15_MAX_BUCKETS_PER_SHARD
+          )
+        }
+        this.unhydratedM15Slots.delete(slot)
+        return true
+      } catch {
+        return false
+      }
+    }
+
     const run = async (): Promise<void> => {
       if (this.dirtyM1) {
-        this.dirtyM1 = false
-        const payload = this.serializeM1()
-        try {
-          await storage.set(HOST_HISTORY_M1_KEY, payload)
-          wroteAny = true
-        } catch {
-          this.dirtyM1 = true
+        const canWrite = await ensureM1HydratedBeforeWrite()
+        if (canWrite) {
+          this.dirtyM1 = false
+          const payload = this.serializeM1()
+          try {
+            await storage.set(HOST_HISTORY_M1_KEY, payload)
+            wroteAny = true
+          } catch {
+            this.dirtyM1 = true
+          }
         }
       }
 
       const slots = Array.from(this.dirtyM15Slots).sort((a, b) => a - b)
-      this.dirtyM15Slots.clear()
       for (const slot of slots) {
+        const canWrite = await ensureM15HydratedBeforeWrite(slot)
+        if (!canWrite) {
+          continue
+        }
+        this.dirtyM15Slots.delete(slot)
         const payload = this.serializeM15Shard(slot)
         try {
           await storage.set(HOST_HISTORY_M15_KEYS[slot]!, payload)
@@ -932,6 +1037,7 @@ export class HostHistoryStore {
       disk: createAccumulator()
     }))
 
+    let earliestSourceBucketSec: number | null = null
     const mergeSource = (source: Map<number, BucketEntry>): void => {
       for (const bucket of source.values()) {
         if (bucket.ts < gridStartSec) {
@@ -940,6 +1046,11 @@ export class HostHistoryStore {
         const idx = Math.floor((bucket.ts - gridStartSec) / stepSec)
         if (idx < 0 || idx >= slotCount) {
           continue
+        }
+        const hasValid =
+          bucket.cpu.cnt > 0 || bucket.gpu.cnt > 0 || bucket.mem.cnt > 0 || bucket.disk.cnt > 0
+        if (hasValid && (earliestSourceBucketSec === null || bucket.ts < earliestSourceBucketSec)) {
+          earliestSourceBucketSec = bucket.ts
         }
         const target = slots[idx]!
         mergeAccumulator(target.cpu, bucket.cpu)
@@ -988,9 +1099,21 @@ export class HostHistoryStore {
       diskMax.push(disk.max)
     }
 
+    const baseStepMs = (useM1 ? M1_STEP_SEC : M15_STEP_SEC) * 1000
+    let effectiveEarliestMs: number | null =
+      earliestSourceBucketSec !== null ? earliestSourceBucketSec * 1000 : earliestValidMs
+    if (
+      effectiveEarliestMs !== null &&
+      this.earliestSampleMs !== null &&
+      this.earliestSampleMs > effectiveEarliestMs &&
+      this.earliestSampleMs < effectiveEarliestMs + baseStepMs
+    ) {
+      effectiveEarliestMs = this.earliestSampleMs
+    }
+
     const recordedSec =
-      earliestValidMs !== null
-        ? Math.max(0, Math.min(windowSec, Math.round((nowMs - earliestValidMs) / 1000)))
+      effectiveEarliestMs !== null
+        ? Math.max(0, Math.min(windowSec, Math.round((nowMs - effectiveEarliestMs) / 1000)))
         : 0
 
     return {

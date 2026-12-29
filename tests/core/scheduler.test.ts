@@ -570,4 +570,53 @@ describe('BlockScheduler', () => {
     await p2
     scheduler.dispose()
   })
+
+  it('recomputes remaining wake cadence when onPanelWake collect returns a cached snapshot from an earlier sampledAt', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator)
+
+    const t0 = Date.now()
+    let calls = 0
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 8_000,
+      closedPollIntervalMs: 60_000,
+      keepAliveWhenPanelClosed: true,
+      refreshOnScopeChange: true,
+      async collect() {
+        calls += 1
+        // Simulate scope-change wake at t=7s returning cached snapshot sampled at t=0.
+        if (calls === 1) {
+          return { status: 'ready', data: { sampledAt: t0 } }
+        }
+        return { status: 'ready', data: { sampledAt: Date.now() } }
+      }
+    })
+
+    // Advance 7s without any snapshot on the new scope, then open panel:
+    // wake triggers collect #1 which returns cached sampledAt = t0 (7s old).
+    t.mock.timers.tick(7_000)
+    const ac = new AbortController()
+    const p = scheduler.handlePresence(
+      { clientId: 'panel-cached', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-cached',
+      ac.signal
+    )
+    await flushMicrotasks()
+    assert.equal(calls, 1)
+
+    // Next real sample MUST fire 1s later (at t=8s), NOT 8s later (at t=15s)!
+    t.mock.timers.tick(999)
+    await flushMicrotasks()
+    assert.equal(calls, 1)
+    t.mock.timers.tick(1)
+    await flushMicrotasks()
+    assert.equal(calls, 2)
+
+    ac.abort()
+    await p
+    scheduler.dispose()
+  })
 })

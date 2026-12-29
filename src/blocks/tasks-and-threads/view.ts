@@ -723,7 +723,7 @@ function renderThreadTreeSection(
 
   const heading = doc.createElement('span')
   heading.className = 'sc-tt-subheading'
-  heading.textContent = `THREAD TREE (L${data.depth})`
+  heading.textContent = `Thread Tree (L${data.depth})`
   header.appendChild(heading)
 
   if (data.truncated) {

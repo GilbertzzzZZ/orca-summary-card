@@ -461,6 +461,7 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         liveVolume === null || resVolume === null || resVolume === liveVolume
       if (!reqVolumeMatches || !liveVolumeMatches) {
         historyLoading = false
+        refreshAllExpandedCharts(live)
         return
       }
       cachedHistory = res.history
