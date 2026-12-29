@@ -126,6 +126,39 @@ export function resolveHostLabel(
   return hostId
 }
 
+function normalizeFsPathForMatch(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return null
+  }
+  const slashed = trimmed.replace(/\\/g, '/')
+  if (/^[A-Za-z]:\/?$/.test(slashed)) {
+    return `${slashed[0]!.toLowerCase()}:/`
+  }
+  const withoutTrailing = slashed === '/' ? '/' : slashed.replace(/\/+$/, '')
+  if (/^[A-Za-z]:\//.test(withoutTrailing)) {
+    return `${withoutTrailing[0]!.toLowerCase()}${withoutTrailing.slice(1)}`
+  }
+  return withoutTrailing
+}
+
+function extractPathFromLegacyWorkspaceId(rawId: string): string | null {
+  let candidate = rawId.trim()
+  if (!candidate) {
+    return null
+  }
+  if (candidate.startsWith('id:')) {
+    candidate = candidate.slice(3).trim()
+  }
+  const sepIdx = candidate.indexOf('::')
+  if (sepIdx === -1) {
+    return null
+  }
+  const extracted = candidate.slice(sepIdx + 2).trim()
+  const isRooted = /^(?:[A-Za-z]:[\\/]|\/)/.test(extracted) && !/^[\\/]{2}/.test(extracted)
+  return isRooted ? normalizeFsPathForMatch(extracted) : null
+}
+
 export function extractLocalWorkspacePath(
   workspaceId: string | null,
   explicitPath: string | null,
@@ -264,6 +297,43 @@ export class ContextBus implements SharedReadBus {
 
   getScope(): ActiveScope {
     return this.scope
+  }
+
+  matchesActiveWorkspace(candidate: {
+    readonly workspaceId?: string | null
+    readonly workspaceListId?: string | null
+  }): boolean {
+    const activeWsId = this.scope.workspaceId?.trim() || null
+    if (!activeWsId) {
+      return false
+    }
+    const candidates = [candidate.workspaceListId, candidate.workspaceId]
+      .map((value) => (typeof value === 'string' ? value.trim() : ''))
+      .filter((value) => value.length > 0)
+    if (candidates.length === 0) {
+      return false
+    }
+    const activeSelector = this.scope.worktreeSelector?.trim() || null
+    for (const id of candidates) {
+      if (id === activeWsId || (activeSelector && id === activeSelector)) {
+        return true
+      }
+      if (id.startsWith('id:') && id.slice(3) === activeWsId) {
+        return true
+      }
+    }
+    if (this.scope.hostConfirmedLocal && !this.scope.isRemote && this.scope.workspacePath) {
+      const activePath = normalizeFsPathForMatch(this.scope.workspacePath)
+      if (activePath) {
+        for (const id of candidates) {
+          const candidatePath = extractPathFromLegacyWorkspaceId(id)
+          if (candidatePath && candidatePath === activePath) {
+            return true
+          }
+        }
+      }
+    }
+    return false
   }
 
   onScopeChange(listener: (scope: ActiveScope) => void): Unsubscribe {

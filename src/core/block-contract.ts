@@ -121,6 +121,11 @@ export interface SharedReadBus {
   getQuotaSummary(): QuotaSummarySnapshot | null
   setQuotaSummary(summary: QuotaSummarySnapshot | null): void
   onQuotaSummaryChange(listener: (summary: QuotaSummarySnapshot | null) => void): Unsubscribe
+  /** Matches an event workspace identifier (exact ID, selector, or local normalized ::path) against the active scope. */
+  matchesActiveWorkspace?(candidate: {
+    readonly workspaceId?: string | null
+    readonly workspaceListId?: string | null
+  }): boolean
 }
 
 export interface BlockCollectContext {
@@ -144,6 +149,8 @@ export interface BlockCollector<T = unknown> {
   readonly timeoutMs?: number
   /** Active polling interval when panel is open; omit for event-only blocks. */
   readonly pollIntervalMs?: number
+  /** Optional active polling interval when panel is open on a remote/unindexed workspace. */
+  readonly remotePollIntervalMs?: number
   /** Whether this block continues running on a slow/idle schedule when panel is closed. */
   readonly keepAliveWhenPanelClosed?: boolean
   /** Optional polling interval used immediately when panel is closed (before idle backoff). */
