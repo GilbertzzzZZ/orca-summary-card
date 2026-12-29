@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # Plan: Summary Card V2 Native UI Polish, AI Provider Logo & Interactive Host History
 
-Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与整体交互设计](../designs/ui-and-interaction.md), [Context](../designs/blocks/context.md), [Workspace Repos](../designs/blocks/workspace-repos.md), [Issues & PRs](../designs/blocks/issues-and-prs.md), [AI Provider](../designs/blocks/quota.md), [Host](../designs/blocks/machine.md)
+Design: [Summary Card Total Design](../../designs/summary-card.md), [UI 呈现与整体交互设计](../../designs/ui-and-interaction.md), [Context](../../designs/blocks/context.md), [Workspace Repos](../../designs/blocks/workspace-repos.md), [Issues & PRs](../../designs/blocks/issues-and-prs.md), [AI Provider](../../designs/blocks/quota.md), [Host](../../designs/blocks/machine.md)
 
 ## Goal
 
