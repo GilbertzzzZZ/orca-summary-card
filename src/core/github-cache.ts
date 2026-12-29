@@ -712,24 +712,18 @@ export class GitHubCache {
         return null
       }
     }
-    const currentMs = this.now()
     const key = makeBranchPrCacheKey(owner, repo, branch)
     const entry = this.branchPrs.get(key)
-    if (entry && currentMs - entry.fetchedAt < this.ttlMs) {
-      if (entry.pr) {
-        return entry.pr
-      }
+    // Stale-while-revalidate: keep showing the last known branch PR while the next
+    // background GraphQL refresh is pending so the badge never flickers off between TTL and poll.
+    if (entry?.pr) {
+      return entry.pr
     }
-    // Also check fresh PR items already fetched by Block 3 in the same repo with matching headRefName.
+    // Also check PR items already fetched by Block 3 in the same repo with matching headRefName.
     const prefix = `${owner.toLowerCase()}/${repo.toLowerCase()}#pr:`
     const matches: CachedBranchPr[] = []
     for (const [itemKey, item] of this.items) {
-      if (
-        item.kind === 'pr' &&
-        itemKey.startsWith(prefix) &&
-        item.headRefName === branch &&
-        currentMs - item.fetchedAt < this.ttlMs
-      ) {
+      if (item.kind === 'pr' && itemKey.startsWith(prefix) && item.headRefName === branch) {
         matches.push({
           number: item.number,
           url: item.url,

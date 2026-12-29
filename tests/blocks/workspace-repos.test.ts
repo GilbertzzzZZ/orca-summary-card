@@ -390,7 +390,7 @@ describe('Block 2: workspace-repos git-inspector', () => {
     assert.equal(result.stdout.trim(), 'true')
   })
 
-  it('passes --untracked-files=no to git status, avoids local ref shadowing, and keeps main default when ahead > 0', async () => {
+  it('passes --untracked-files=normal to git status, parses working-tree counters, avoids local ref shadowing, and keeps main default when ahead > 0', async () => {
     const { repoDir } = initRepoWithOriginMain('acme-ref-shadow')
 
     // Create an unpushed commit on main so ahead === 1, and a conflicting local branch named origin/main.
@@ -398,6 +398,8 @@ describe('Block 2: workspace-repos git-inspector', () => {
     writeFileSync(path.join(repoDir, 'app.txt'), 'line 1\nline 2\nline 3\nunpushed\n', 'utf8')
     git(repoDir, ['add', 'app.txt'])
     git(repoDir, ['commit', '-m', 'unpushed on main'])
+    // Add one untracked file to verify workingTree.untracked counter.
+    writeFileSync(path.join(repoDir, 'scratch.txt'), 'untracked\n', 'utf8')
     // Create a local branch literally named `origin/main` pointing at HEAD (ahead=0 if shadowed).
     git(repoDir, ['branch', 'origin/main', 'HEAD'])
     assert.notEqual(git(repoDir, ['rev-parse', 'HEAD']), baseSha)
@@ -417,9 +419,9 @@ describe('Block 2: workspace-repos git-inspector', () => {
       seenCommands.some(
         (cmd) =>
           cmd[0] === 'status' &&
-          cmd.includes('--untracked-files=no')
+          cmd.includes('--untracked-files=normal')
       ),
-      'git status must include --untracked-files=no'
+      'git status must include --untracked-files=normal'
     )
     assert.ok(
       seenCommands.some(
@@ -432,6 +434,7 @@ describe('Block 2: workspace-repos git-inspector', () => {
     assert.equal(status.behind, 0)
     assert.equal(status.isDefaultBranch, true)
     assert.equal(status.diffBaselineLabel, 'uncommitted')
+    assert.equal(status.workingTree?.untracked, 1)
   })
 
   it('extracts GitHub owner/repo slug from local HTTPS and SSH remotes and returns null otherwise', async () => {
@@ -1164,12 +1167,14 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(aheadEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-up').length, 1)
     assert.equal(behindEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-down').length, 1)
 
-    // Semantic green/red diff spans split +N and -M.
+    // Semantic green/red diff button splits +N and -M and opens Source Control on click.
     const diffEl = container.findByClass('sc-wr-diff')
     assert.equal(diffEl?.textContent, '+148 -24')
     assert.equal(diffEl?.findByClass('sc-wr-add')?.textContent, '+148')
     assert.equal(diffEl?.findByClass('sc-wr-del')?.textContent, '-24')
-    assert.equal(diffEl?.getAttribute('title'), '4 files changed (vs origin/main)')
+    assert.equal(diffEl?.getAttribute('title'), '4 files changed (vs origin/main) — open Source Control')
+    diffEl?.click()
+    assert.deepEqual(hostCommands, ['sidebar.sourceControl.toggle', 'sidebar.sourceControl.toggle'])
 
     // PR pill button invokes openExternal synchronously inside click handler and renders vector PR icon + PR #N.
     const prBtn = container.findByClass('sc-wr-pr-btn')
@@ -1205,7 +1210,7 @@ describe('Block 2: workspace-repos collector & view', () => {
       'Hide additional repos button must appear BELOW the expanded additional repos list'
     )
 
-    // Option A (Signal-Only): 100% clean repo (no PR, 0 ahead/behind, 0 additions/deletions) hides zeros & omits Row 2.
+    // Clean repo keeps persistent clickable +0 -0 while hiding zero ahead/behind and marking data-clean="true".
     const zeroDiffContainer = new FakeElement('div')
     createWorkspaceReposView({ documentRef: doc }).render(
       zeroDiffContainer as unknown as HTMLElement,
@@ -1230,14 +1235,14 @@ describe('Block 2: workspace-repos collector & view', () => {
       },
       helpers
     )
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-row-bottom'), null)
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-add'), null)
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-del'), null)
+    assert.ok(zeroDiffContainer.findByClass('sc-wr-row-bottom'))
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-add')?.textContent, '+0')
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-del')?.textContent, '-0')
     assert.equal(zeroDiffContainer.findByClass('sc-wr-ahead'), null)
     assert.equal(zeroDiffContainer.findByClass('sc-wr-behind'), null)
     assert.equal(zeroDiffContainer.findByClass('sc-wr-repo')?.getAttribute('data-clean'), 'true')
 
-    // Partial non-zero (only behind > 0, zero ahead/add/del) shows ONLY red ↓18 on Row 2 right.
+    // Partial non-zero (behind > 0 + statusline working-tree counters) shows red ↓18, working-tree tokens, and persistent +0 -0.
     const behindOnlyContainer = new FakeElement('div')
     createWorkspaceReposView({ documentRef: doc }).render(
       behindOnlyContainer as unknown as HTMLElement,
@@ -1255,7 +1260,19 @@ describe('Block 2: workspace-repos collector & view', () => {
             additions: 0,
             deletions: 0,
             changedFiles: 0,
-            diffBaselineLabel: 'uncommitted'
+            diffBaselineLabel: 'uncommitted',
+            workingTree: {
+              staged: 1,
+              modified: 2,
+              added: 1,
+              deleted: 0,
+              renamed: 0,
+              copied: 0,
+              typeChanged: 0,
+              unmerged: 0,
+              untracked: 3,
+              stash: 1
+            }
           },
           additional: []
         }
@@ -1265,7 +1282,8 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.ok(behindOnlyContainer.findByClass('sc-wr-row-bottom'))
     assert.equal(behindOnlyContainer.findByClass('sc-wr-ahead'), null)
     assert.equal(behindOnlyContainer.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '18')
-    assert.equal(behindOnlyContainer.findByClass('sc-wr-diff'), null)
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-wt')?.textContent, '1S2M1A3?1*')
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-diff')?.textContent, '+0 -0')
 
     // Partial diff failure (ahead/behind succeeded, diff failed) surfaces error on row 2.
     const partialErrView = createWorkspaceReposView({ documentRef: doc })

@@ -17,6 +17,19 @@ export interface DiscoveredRepo {
   readonly isPrimary: boolean
 }
 
+export interface GitWorkingTreeStatus {
+  readonly staged: number
+  readonly modified: number
+  readonly added: number
+  readonly deleted: number
+  readonly renamed: number
+  readonly copied: number
+  readonly typeChanged: number
+  readonly unmerged: number
+  readonly untracked: number
+  readonly stash: number
+}
+
 export interface RepoEntryStatus {
   readonly repoId: string
   readonly name: string
@@ -34,6 +47,7 @@ export interface RepoEntryStatus {
   readonly deletions: number | null
   readonly changedFiles: number | null
   readonly diffBaselineLabel: string | null
+  readonly workingTree?: GitWorkingTreeStatus | null
   readonly branchPr?: BranchPrInfo | null
   readonly errorMessage?: string
 }

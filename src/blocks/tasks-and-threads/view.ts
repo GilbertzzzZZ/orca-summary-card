@@ -153,15 +153,14 @@ function renderResumeActions(
     'data-action',
     options.includeWorktree ? 'resume-thread' : 'resume-chat'
   )
-  const resumeTitle = options.includeWorktree
-    ? 'Resume in current workspace'
-    : 'Resume session in current workspace'
+  // Align tooltip naming with Orca's native Agent Session History (`Resume in New Terminal`).
+  const resumeTitle = 'Resume in New Terminal'
   resumeBtn.setAttribute('title', resumeTitle)
   resumeBtn.setAttribute('aria-label', resumeTitle)
   if (isBusy) {
     resumeBtn.setAttribute('disabled', 'true')
   }
-  resumeBtn.appendChild(createUiIcon(doc, 'play', 11) as unknown as HTMLElement)
+  resumeBtn.appendChild(createUiIcon(doc, 'play', 13) as unknown as HTMLElement)
   resumeBtn.addEventListener('click', () => {
     runGuardedAction(runtime, key, async () => {
       const fn = runtime.helpers?.resumeSession
@@ -188,12 +187,12 @@ function renderResumeActions(
     worktreeBtn.className = 'sc-icon-btn sc-row-action-btn'
     worktreeBtn.setAttribute('type', 'button')
     worktreeBtn.setAttribute('data-action', 'resume-worktree')
-    worktreeBtn.setAttribute('title', 'Resume in new worktree')
-    worktreeBtn.setAttribute('aria-label', 'Resume in new worktree')
+    worktreeBtn.setAttribute('title', 'Resume in New Worktree')
+    worktreeBtn.setAttribute('aria-label', 'Resume in New Worktree')
     if (isBusy) {
       worktreeBtn.setAttribute('disabled', 'true')
     }
-    worktreeBtn.appendChild(createUiIcon(doc, 'plus-square', 11) as unknown as HTMLElement)
+    worktreeBtn.appendChild(createUiIcon(doc, 'plus-square', 13) as unknown as HTMLElement)
     worktreeBtn.addEventListener('click', () => {
       runGuardedAction(runtime, key, async () => {
         const fn = runtime.helpers?.resumeInNewWorktree
@@ -287,16 +286,23 @@ function renderCurrentTaskSection(
   })
   headRow.appendChild(headerBtn)
 
-  // Only show the concise subtitle inline on the right of the header row when collapsed (or empty).
-  const showSubtitle = !state.currentTaskExpanded || data.steps.length === 0
-  if (showSubtitle) {
+  const activeStep = data.steps.find((s) => s.status === 'in_progress') ?? null
+  const isAllDone =
+    !data.truncated && data.total > 0 && data.completed >= data.total && !activeStep
+
+  // When collapsed with no active in-progress step (e.g. All done), show concise status inline on the right.
+  const showHeaderSubtitle =
+    (!state.currentTaskExpanded && !activeStep) || data.steps.length === 0
+  if (showHeaderSubtitle) {
     const subtitle = doc.createElement('span')
-    subtitle.className = 'sc-current-task-subtitle'
+    subtitle.className = isAllDone
+      ? 'sc-current-task-subtitle sc-current-task-done'
+      : 'sc-current-task-subtitle'
     const subtitleText =
       data.currentStepTitle ??
       (data.truncated
         ? 'Summary incomplete'
-        : data.total > 0 && data.completed >= data.total
+        : isAllDone
           ? 'All done'
           : 'No active step')
     subtitle.textContent = subtitleText
@@ -306,30 +312,40 @@ function renderCurrentTaskSection(
 
   section.appendChild(headRow)
 
+  const renderStepRow = (step: CurrentTaskStep): HTMLElement => {
+    const li = doc.createElement('li')
+    li.className = `sc-current-task-step sc-step-${step.status}`
+    li.setAttribute('data-status', step.status)
+
+    const marker = doc.createElement('span')
+    marker.className = 'sc-step-marker'
+    marker.setAttribute('aria-hidden', 'true')
+    marker.appendChild(
+      createUiIcon(doc, STEP_STATUS_ICONS[step.status], 12) as unknown as HTMLElement
+    )
+
+    const label = doc.createElement('span')
+    label.className = 'sc-step-title'
+    label.textContent = step.title
+    label.setAttribute('title', step.title)
+
+    li.appendChild(marker)
+    li.appendChild(label)
+    return li
+  }
+
   if (state.currentTaskExpanded && data.steps.length > 0) {
     const list = doc.createElement('ul')
     list.className = 'sc-current-task-steps'
     for (const step of data.steps) {
-      const li = doc.createElement('li')
-      li.className = `sc-current-task-step sc-step-${step.status}`
-      li.setAttribute('data-status', step.status)
-
-      const marker = doc.createElement('span')
-      marker.className = 'sc-step-marker'
-      marker.setAttribute('aria-hidden', 'true')
-      marker.appendChild(
-        createUiIcon(doc, STEP_STATUS_ICONS[step.status], 12) as unknown as HTMLElement
-      )
-
-      const label = doc.createElement('span')
-      label.className = 'sc-step-title'
-      label.textContent = step.title
-      label.setAttribute('title', step.title)
-
-      li.appendChild(marker)
-      li.appendChild(label)
-      list.appendChild(li)
+      list.appendChild(renderStepRow(step))
     }
+    section.appendChild(list)
+  } else if (!state.currentTaskExpanded && activeStep) {
+    // Collapsed default: show only the current in-progress step clearly underneath.
+    const list = doc.createElement('ul')
+    list.className = 'sc-current-task-steps sc-current-task-steps-preview'
+    list.appendChild(renderStepRow(activeStep))
     section.appendChild(list)
   }
 
@@ -555,8 +571,11 @@ function renderTreeNode(
 
   if (node.isCurrent) {
     const currentMarker = doc.createElement('span')
-    currentMarker.className = 'sc-tree-current-dot'
+    currentMarker.className = 'sc-tree-current-arrow'
     currentMarker.setAttribute('aria-hidden', 'true')
+    currentMarker.appendChild(
+      createUiIcon(doc, 'triangle-right', 11) as unknown as HTMLElement
+    )
     row.appendChild(currentMarker)
   } else {
     row.appendChild(renderStatusDot(doc, node.state))
@@ -775,7 +794,7 @@ export function createTasksAndThreadsView(
   const uiState: ViewUiState = {
     scopeKey: null,
     sideChatsExpanded: false,
-    currentTaskExpanded: true,
+    currentTaskExpanded: false,
     ancestorsExpanded: false,
     expandedCompletedParentIds: new Set(),
     inFlightKeys: new Set(),
@@ -800,7 +819,7 @@ export function createTasksAndThreadsView(
       if (uiState.scopeKey !== snapshot.scopeKey) {
         uiState.scopeKey = snapshot.scopeKey
         uiState.sideChatsExpanded = false
-        uiState.currentTaskExpanded = true
+        uiState.currentTaskExpanded = false
         uiState.ancestorsExpanded = false
         uiState.expandedCompletedParentIds.clear()
         uiState.inFlightKeys.clear()

@@ -5,6 +5,8 @@
  * are always enforced. Never runs `git fetch`.
  */
 
+import { readFileSync, statSync } from 'node:fs'
+import path from 'node:path'
 import { parseGitHubRepoUrl, type GitHubRepoSlug } from '../../core/github-cache.ts'
 import {
   CliError,
@@ -12,7 +14,7 @@ import {
   type RunCommandOptions,
   type RunCommandResult
 } from '../../core/orca-cli.ts'
-import type { DiscoveredRepo, RepoEntryStatus } from './types.ts'
+import type { DiscoveredRepo, GitWorkingTreeStatus, RepoEntryStatus } from './types.ts'
 
 export const DEFAULT_GIT_TIMEOUT_MS = 2_000
 
@@ -38,6 +40,7 @@ interface ParsedBranchStatus {
   readonly isUnborn: boolean
   readonly branchLabel: string
   readonly branchFull: string
+  readonly workingTree: Omit<GitWorkingTreeStatus, 'stash'>
 }
 
 interface ParsedNumstat {
@@ -46,9 +49,53 @@ interface ParsedNumstat {
   readonly changedFiles: number
 }
 
+function readStashCountFast(repoPath: string): number {
+  try {
+    const dotGit = path.join(repoPath, '.git')
+    const st = statSync(dotGit)
+    let gitDir = dotGit
+    if (st.isFile()) {
+      const text = readFileSync(dotGit, 'utf8')
+      const match = /^gitdir:\s*(.+)$/m.exec(text)
+      if (!match?.[1]) {
+        return 0
+      }
+      gitDir = path.resolve(repoPath, match[1].trim())
+    }
+    let commonDir = gitDir
+    try {
+      const commonRaw = readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim()
+      if (commonRaw) {
+        commonDir = path.resolve(gitDir, commonRaw)
+      }
+    } catch {
+      // Main repo has no commondir file; gitDir itself is the common dir.
+    }
+    const stashLog = readFileSync(path.join(commonDir, 'logs', 'refs', 'stash'), 'utf8')
+    let count = 0
+    for (const line of stashLog.split(/\r?\n/)) {
+      if (line.trim().length > 0) {
+        count += 1
+      }
+    }
+    return count
+  } catch {
+    return 0
+  }
+}
+
 function parseBranchStatus(stdout: string): ParsedBranchStatus {
   let oid: string | null = null
   let branchHead: string | null = null
+  let staged = 0
+  let modified = 0
+  let added = 0
+  let deleted = 0
+  let renamed = 0
+  let copied = 0
+  let typeChanged = 0
+  let unmerged = 0
+  let untracked = 0
 
   const lines = stdout.split(/\r?\n/)
   for (const line of lines) {
@@ -56,7 +103,35 @@ function parseBranchStatus(stdout: string): ParsedBranchStatus {
       oid = line.slice('# branch.oid '.length).trim() || null
     } else if (line.startsWith('# branch.head ')) {
       branchHead = line.slice('# branch.head '.length).trim() || null
+    } else if (line.startsWith('? ')) {
+      untracked += 1
+    } else if (line.startsWith('u ')) {
+      unmerged += 1
+    } else if ((line.startsWith('1 ') || line.startsWith('2 ')) && line.length >= 4) {
+      const x = line[2]!
+      const y = line[3]!
+      if (x !== '.' && x !== ' ') {
+        staged += 1
+      }
+      if (x === 'M' || y === 'M') modified += 1
+      if (x === 'A' || y === 'A') added += 1
+      if (x === 'D' || y === 'D') deleted += 1
+      if (x === 'R' || y === 'R') renamed += 1
+      if (x === 'C' || y === 'C') copied += 1
+      if (x === 'T' || y === 'T') typeChanged += 1
     }
+  }
+
+  const workingTree = {
+    staged,
+    modified,
+    added,
+    deleted,
+    renamed,
+    copied,
+    typeChanged,
+    unmerged,
+    untracked
   }
 
   const isUnborn = oid === '(initial)'
@@ -72,7 +147,8 @@ function parseBranchStatus(stdout: string): ParsedBranchStatus {
       branchLabel: validOid
         ? `HEAD@${validOid.slice(0, DETACHED_HEAD_SHORT_SHA_LEN)}`
         : 'HEAD',
-      branchFull: validOid ?? 'HEAD'
+      branchFull: validOid ?? 'HEAD',
+      workingTree
     }
   }
 
@@ -83,7 +159,8 @@ function parseBranchStatus(stdout: string): ParsedBranchStatus {
     isDetached: false,
     isUnborn,
     branchLabel: full,
-    branchFull: full
+    branchFull: full,
+    workingTree
   }
 }
 
@@ -286,7 +363,7 @@ export async function inspectLocalGitRepo(
   try {
     const statusResult = await runGit(
       repo.path,
-      ['status', '--porcelain=v2', '--branch', '--untracked-files=no'],
+      ['status', '--porcelain=v2', '--branch', '--untracked-files=normal'],
       gitOptions
     )
     status = parseBranchStatus(statusResult.stdout)
@@ -359,6 +436,12 @@ export async function inspectLocalGitRepo(
       errorMessage = formatGitError(err)
     }
 
+    const stash = options.runGit ? 0 : readStashCountFast(repo.path)
+    const workingTree: GitWorkingTreeStatus = {
+      ...status.workingTree,
+      stash
+    }
+
     return {
       repoId: repo.id,
       name: repo.name,
@@ -375,6 +458,7 @@ export async function inspectLocalGitRepo(
       deletions,
       changedFiles,
       diffBaselineLabel,
+      workingTree,
       ...(errorMessage ? { errorMessage } : {})
     }
   } catch (err) {

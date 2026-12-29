@@ -1767,5 +1767,35 @@ describe('issues-and-prs view', () => {
     assert.equal(singleContainer.findByAttr('data-action', 'toggle-issues'), null)
     assert.equal(singleContainer.findAllByClass('sc-ip-pr').length, 1)
     assert.equal(singleContainer.findByAttr('data-action', 'toggle-prs'), null)
+
+    // Initial unenriched refreshing snapshot renders a single loading line instead of flashing all closed items open.
+    const loadingContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      loadingContainer as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-zero::loading',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          offline: false,
+          offlineReason: null,
+          refreshing: true,
+          issues: [
+            { ...mkIssue('i-u1', 1), state: null, githubEnriched: false },
+            { ...mkIssue('i-u2', 2), state: null, githubEnriched: false }
+          ],
+          prs: [
+            { ...mkPr('p-u1', 3, 'MERGED'), state: null, githubEnriched: false }
+          ]
+        }
+      },
+      helpers
+    )
+    assert.equal(loadingContainer.findByClass('sc-ip-loading')?.textContent, 'Loading Issues & PRs…')
+    assert.equal(loadingContainer.findAllByClass('sc-ip-issue').length, 0)
+    assert.equal(loadingContainer.findAllByClass('sc-ip-pr').length, 0)
   })
 })

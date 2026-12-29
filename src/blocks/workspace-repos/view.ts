@@ -175,6 +175,60 @@ function prPillMeta(state?: string | null): {
   return { className: 'sc-wr-pr-open', icon: 'pr-open' }
 }
 
+function buildWorkingTreeTokens(
+  wt: RepoEntryStatus['workingTree']
+): {
+  readonly tokens: readonly { readonly text: string; readonly cls: string }[]
+  readonly tooltip: string
+} {
+  if (!wt) {
+    return { tokens: [], tooltip: '' }
+  }
+  const tokens: { readonly text: string; readonly cls: string }[] = []
+  const tipParts: string[] = []
+  if (wt.staged > 0) {
+    tokens.push({ text: `${wt.staged}S`, cls: 'sc-wr-wt-staged' })
+    tipParts.push(`Staged: ${wt.staged}`)
+  }
+  if (wt.modified > 0) {
+    tokens.push({ text: `${wt.modified}M`, cls: 'sc-wr-wt-mod' })
+    tipParts.push(`Modified: ${wt.modified}`)
+  }
+  if (wt.added > 0) {
+    tokens.push({ text: `${wt.added}A`, cls: 'sc-wr-wt-add' })
+    tipParts.push(`Added: ${wt.added}`)
+  }
+  if (wt.deleted > 0) {
+    tokens.push({ text: `${wt.deleted}D`, cls: 'sc-wr-wt-del' })
+    tipParts.push(`Deleted: ${wt.deleted}`)
+  }
+  if (wt.renamed > 0) {
+    tokens.push({ text: `${wt.renamed}R`, cls: 'sc-wr-wt-ren' })
+    tipParts.push(`Renamed: ${wt.renamed}`)
+  }
+  if (wt.copied > 0) {
+    tokens.push({ text: `${wt.copied}C`, cls: 'sc-wr-wt-ren' })
+    tipParts.push(`Copied: ${wt.copied}`)
+  }
+  if (wt.typeChanged > 0) {
+    tokens.push({ text: `${wt.typeChanged}T`, cls: 'sc-wr-wt-mod' })
+    tipParts.push(`Type-changed: ${wt.typeChanged}`)
+  }
+  if (wt.unmerged > 0) {
+    tokens.push({ text: `${wt.unmerged}U`, cls: 'sc-wr-wt-del' })
+    tipParts.push(`Unmerged: ${wt.unmerged}`)
+  }
+  if (wt.untracked > 0) {
+    tokens.push({ text: `${wt.untracked}?`, cls: 'sc-wr-wt-unt' })
+    tipParts.push(`Untracked: ${wt.untracked}`)
+  }
+  if (wt.stash > 0) {
+    tokens.push({ text: `${wt.stash}*`, cls: 'sc-wr-wt-stash' })
+    tipParts.push(`Stashed: ${wt.stash}`)
+  }
+  return { tokens, tooltip: tipParts.join(' · ') }
+}
+
 function renderRepoEntry(
   doc: Document,
   repo: RepoEntryStatus,
@@ -210,15 +264,21 @@ function renderRepoEntry(
   const hasSyncFallback = !hasSyncValues
   const hasSyncSegment = hasAhead || hasBehind || hasSyncFallback
 
-  const hasDiffValues = repo.additions !== null && repo.deletions !== null
-  const hasAdditions = hasDiffValues && repo.additions! > 0
-  const hasDeletions = hasDiffValues && repo.deletions! > 0
-  const hasDiffError = !hasDiffValues && hasSyncValues && Boolean(repo.errorMessage)
-  const hasDiffSegment = hasAdditions || hasDeletions || hasDiffError
+  const wtInfo = buildWorkingTreeTokens(repo.workingTree)
+  const hasWorkingTree = wtInfo.tokens.length > 0
 
-  const hasPr = Boolean(repo.branchPr)
-  const hasBottomRow = hasPr || hasSyncSegment || hasDiffSegment
-  if (!hasBottomRow) {
+  const hasDiffValues = repo.additions !== null && repo.deletions !== null
+  const hasDiffError = !hasDiffValues && hasSyncValues && Boolean(repo.errorMessage)
+  const hasDiffSegment = hasDiffValues || hasDiffError
+
+  const isClean =
+    !repo.branchPr &&
+    !hasSyncSegment &&
+    !hasWorkingTree &&
+    hasDiffValues &&
+    repo.additions === 0 &&
+    repo.deletions === 0
+  if (isClean) {
     item.className += ' sc-wr-repo-clean'
     item.setAttribute('data-clean', 'true')
   }
@@ -255,11 +315,12 @@ function renderRepoEntry(
 
   item.appendChild(topRow)
 
+  const hasBottomRow = Boolean(repo.branchPr) || hasSyncSegment || hasWorkingTree || hasDiffSegment
   if (!hasBottomRow) {
     return item
   }
 
-  // Row 2 (Option A signal-only): left = optimized PR pill, right = non-zero ahead/behind + non-zero diff
+  // Row 2: left = optimized PR pill, right = non-zero sync + statusline working-tree counters + persistent clickable +N -M
   const bottomRow = doc.createElement('div')
   bottomRow.className = 'sc-wr-row sc-wr-row-bottom'
 
@@ -291,7 +352,7 @@ function renderRepoEntry(
     bottomRow.appendChild(prBtn)
   }
 
-  if (hasSyncSegment || hasDiffSegment) {
+  if (hasSyncSegment || hasWorkingTree || hasDiffSegment) {
     const metricsEl = doc.createElement('span')
     metricsEl.className = 'sc-wr-metrics'
 
@@ -336,38 +397,60 @@ function renderRepoEntry(
       metricsEl.appendChild(syncEl)
     }
 
+    if (hasWorkingTree) {
+      const wtEl = doc.createElement('span')
+      wtEl.className = 'sc-wr-wt'
+      wtEl.setAttribute('title', wtInfo.tooltip)
+      for (const tok of wtInfo.tokens) {
+        const span = doc.createElement('span')
+        span.className = `sc-wr-wt-tok ${tok.cls}`
+        span.textContent = tok.text
+        wtEl.appendChild(span)
+      }
+      metricsEl.appendChild(wtEl)
+    }
+
     if (hasDiffSegment) {
-      const diffEl = doc.createElement('span')
       if (hasDiffValues) {
-        diffEl.className = 'sc-wr-diff'
-        if (hasAdditions) {
-          const addEl = doc.createElement('span')
-          addEl.className = 'sc-wr-add'
-          addEl.textContent = `+${repo.additions}`
-          diffEl.appendChild(addEl)
-        }
-        if (hasAdditions && hasDeletions) {
-          const sepEl = doc.createElement('span')
-          sepEl.className = 'sc-wr-diff-sep'
-          sepEl.setAttribute('aria-hidden', 'true')
-          sepEl.textContent = ' '
-          diffEl.appendChild(sepEl)
-        }
-        if (hasDeletions) {
-          const delEl = doc.createElement('span')
-          delEl.className = 'sc-wr-del'
-          delEl.textContent = `-${repo.deletions}`
-          diffEl.appendChild(delEl)
-        }
+        const diffBtn = doc.createElement('button')
+        diffBtn.className =
+          repo.additions === 0 && repo.deletions === 0
+            ? 'sc-wr-diff sc-wr-diff-btn sc-wr-diff-zero'
+            : 'sc-wr-diff sc-wr-diff-btn'
+        diffBtn.setAttribute('type', 'button')
+        diffBtn.setAttribute('data-action', 'open-source-control')
+
+        const addEl = doc.createElement('span')
+        addEl.className = 'sc-wr-add'
+        addEl.textContent = `+${repo.additions}`
+
+        const sepEl = doc.createElement('span')
+        sepEl.className = 'sc-wr-diff-sep'
+        sepEl.setAttribute('aria-hidden', 'true')
+        sepEl.textContent = ' '
+
+        const delEl = doc.createElement('span')
+        delEl.className = 'sc-wr-del'
+        delEl.textContent = `-${repo.deletions}`
+
+        diffBtn.appendChild(addEl)
+        diffBtn.appendChild(sepEl)
+        diffBtn.appendChild(delEl)
+
         const fileCount = repo.changedFiles ?? 0
         const baseline = repo.diffBaselineLabel ?? 'uncommitted'
-        diffEl.setAttribute('title', `${fileCount} files changed (${baseline})`)
+        diffBtn.setAttribute('title', `${fileCount} files changed (${baseline}) — open Source Control`)
+        diffBtn.addEventListener('click', () => {
+          void helpers.runHostCommand?.('sidebar.sourceControl.toggle')
+        })
+        metricsEl.appendChild(diffBtn)
       } else if (hasDiffError && repo.errorMessage) {
+        const diffEl = doc.createElement('span')
         diffEl.className = 'sc-wr-diff sc-wr-error'
         diffEl.textContent = repo.errorMessage
         diffEl.setAttribute('title', repo.errorMessage)
+        metricsEl.appendChild(diffEl)
       }
-      metricsEl.appendChild(diffEl)
     }
 
     bottomRow.appendChild(metricsEl)

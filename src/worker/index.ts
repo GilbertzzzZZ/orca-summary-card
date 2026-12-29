@@ -1,4 +1,6 @@
+import { watch as fsWatch, type FSWatcher } from 'node:fs'
 import { hostname as osHostname } from 'node:os'
+import path from 'node:path'
 import type { Disposable, JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type {
   ActionFocusTerminalResult,
@@ -69,6 +71,10 @@ import {
 } from '../core/ipc.ts'
 import { runOrcaJson } from '../core/orca-cli.ts'
 import { BlockScheduler, type BlockSchedulerOptions } from '../core/scheduler.ts'
+import {
+  resolveActiveProfileStateDb,
+  resolveOrcaUserDataDir
+} from '../core/sqlite-readonly.ts'
 
 export interface WorkerRuntimeOptions {
   readonly collectors?: readonly BlockCollector[]
@@ -283,6 +289,8 @@ export async function createWorkerRuntime(
   let disposed = false
   let disposePromise: Promise<void> | null = null
   let sideChatsRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  let profileStateWatcher: FSWatcher | null = null
+  let profileStateDebounceTimer: ReturnType<typeof setTimeout> | null = null
   let sideChatsEventSeq = 0
   let sideChatsTrailingRunning = false
   let quotaCacheSeq = 0
@@ -1090,6 +1098,43 @@ export async function createWorkerRuntime(
   }
   scheduler.start()
 
+  // Watch Orca's local profile-state.db directory for tab switches within the same
+  // workspace so active thread changes propagate to Summary Card in ~100 ms instead of
+  // waiting for the 1.8 s context poll interval.
+  if (useDefaultCollectors) {
+    try {
+      const profileDbPath = resolveActiveProfileStateDb(resolveOrcaUserDataDir())
+      if (profileDbPath) {
+        const profileDir = path.dirname(profileDbPath)
+        const profileBase = path.basename(profileDbPath)
+        profileStateWatcher = fsWatch(profileDir, { persistent: false }, (_eventType, filename) => {
+          if (disposed || !scheduler.isPanelActive()) {
+            return
+          }
+          if (typeof filename === 'string' && !filename.startsWith(profileBase)) {
+            return
+          }
+          if (profileStateDebounceTimer !== null) {
+            clearTimeout(profileStateDebounceTimer)
+          }
+          profileStateDebounceTimer = setTimeout(() => {
+            profileStateDebounceTimer = null
+            if (disposed || !scheduler.isPanelActive()) {
+              return
+            }
+            void isolator.collect('context')
+          }, 75)
+          profileStateDebounceTimer.unref?.()
+        })
+        profileStateWatcher.on('error', () => {
+          // Non-fatal: periodic context polling remains as fallback.
+        })
+      }
+    } catch {
+      // Non-fatal when profile directory does not exist yet.
+    }
+  }
+
   return {
     bus,
     isolator,
@@ -1102,6 +1147,18 @@ export async function createWorkerRuntime(
       if (sideChatsRefreshTimer !== null) {
         clearTimeout(sideChatsRefreshTimer)
         sideChatsRefreshTimer = null
+      }
+      if (profileStateDebounceTimer !== null) {
+        clearTimeout(profileStateDebounceTimer)
+        profileStateDebounceTimer = null
+      }
+      if (profileStateWatcher !== null) {
+        try {
+          profileStateWatcher.close()
+        } catch {
+          // Best-effort watcher cleanup.
+        }
+        profileStateWatcher = null
       }
       // Abort scheduler and in-flight collectors first so no concurrent writes race the final flush.
       scheduler.dispose()

@@ -19,6 +19,7 @@ export type UiIconName =
   | 'chevron-right'
   | 'check'
   | 'play'
+  | 'triangle-right'
   | 'circle'
   | 'minus'
   | 'alert'
@@ -117,6 +118,9 @@ const UI_ICON_SPECS: Readonly<Record<UiIconName, readonly SvgNodeSpec[]>> = {
   ],
   play: [
     { tag: 'path', attrs: { d: 'M5 3.6l7.2 4.4L5 12.4Z' } }
+  ],
+  'triangle-right': [
+    { tag: 'path', attrs: { d: 'M5 3.6l6.8 4.4L5 12.4Z', fill: 'currentColor', stroke: 'none' } }
   ],
   circle: [
     { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.2' } }
@@ -222,6 +226,7 @@ const UI_ICON_FALLBACK: Readonly<Record<UiIconName, string>> = {
   'chevron-right': '▸',
   check: '✓',
   play: '▸',
+  'triangle-right': '▸',
   circle: '○',
   minus: '-',
   alert: '!',

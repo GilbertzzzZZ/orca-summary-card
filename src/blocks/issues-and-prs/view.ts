@@ -516,6 +516,22 @@ export function createIssuesAndPrsView(
           root.appendChild(offlineEl)
         }
 
+        // Prevent initial flash-and-shrink when GraphQL metadata has not resolved yet:
+        // unenriched items all have state=null and would temporarily render fully expanded.
+        const isInitialUnenrichedLoad =
+          data.refreshing &&
+          !data.offline &&
+          data.issues.every((item) => !item.githubEnriched && item.state === null) &&
+          data.prs.every((item) => !item.githubEnriched && item.state === null)
+        if (isInitialUnenrichedLoad) {
+          const loadingEl = doc.createElement('div')
+          loadingEl.className = 'sc-muted sc-ip-loading'
+          loadingEl.setAttribute('data-loading', 'true')
+          loadingEl.textContent = 'Loading Issues & PRs…'
+          root.appendChild(loadingEl)
+          return
+        }
+
         // Fixed vertical order: Issues group on top.
         if (data.issues.length > 0) {
           const issuesGroup = doc.createElement('div')

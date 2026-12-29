@@ -493,33 +493,33 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     foldBtn.click()
     assert.equal(container.findAll((el) => el.className === 'sc-tree-ancestor-row').length, 4)
 
-    // Current Task is expanded by default with all 3 steps and SVG icons (no [x]/[ ]/[!] text markers).
-    const initialSteps = container.findAll(
+    // Current Task is collapsed by default, previewing ONLY the active in_progress step.
+    const collapsedSteps = container.findAll(
       (el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')
     )
-    assert.equal(initialSteps.length, 3)
-    assert.equal(container.findOne((el) => el.className === 'sc-current-task-subtitle'), null)
-    assert.equal(initialSteps[0]?.findOne((el) => el.getAttribute('data-icon') === 'check')?.tagName, 'SVG')
-    assert.equal(initialSteps[1]?.findOne((el) => el.getAttribute('data-icon') === 'play')?.tagName, 'SVG')
-    assert.equal(initialSteps[2]?.findOne((el) => el.getAttribute('data-icon') === 'alert')?.tagName, 'SVG')
-    assert.equal(initialSteps[2]?.textContent.includes('[!]'), false)
+    assert.equal(collapsedSteps.length, 1)
+    assert.equal(collapsedSteps[0]?.getAttribute('data-status'), 'in_progress')
+    assert.equal(collapsedSteps[0]?.findOne((el) => el.getAttribute('data-icon') === 'play')?.tagName, 'SVG')
 
-    // Collapsing Current Task hides the steps and shows the concise subtitle.
+    // Expanding Current Task reveals all 3 steps with SVG icons (no [x]/[ ]/[!] text markers).
     const taskToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
     assert.ok(taskToggle)
     taskToggle.click()
-    assert.equal(
-      container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length,
-      0
+    const expandedSteps = container.findAll(
+      (el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')
     )
-    assert.equal(
-      container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
-      'Verify fault isolation'
-    )
+    assert.equal(expandedSteps.length, 3)
+    assert.equal(container.findOne((el) => el.className === 'sc-current-task-subtitle'), null)
+    assert.equal(expandedSteps[0]?.findOne((el) => el.getAttribute('data-icon') === 'check')?.tagName, 'SVG')
+    assert.equal(expandedSteps[1]?.findOne((el) => el.getAttribute('data-icon') === 'play')?.tagName, 'SVG')
+    assert.equal(expandedSteps[2]?.findOne((el) => el.getAttribute('data-icon') === 'alert')?.tagName, 'SVG')
+    assert.equal(expandedSteps[2]?.textContent.includes('[!]'), false)
+
+    // Collapsing again returns to the 1-row active in_progress step preview.
     taskToggle.click()
     assert.equal(
       container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length,
-      3
+      1
     )
 
     // When only lower group (Thread Tree) exists, divider is omitted.
@@ -692,7 +692,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         setStorage: async () => {}
       }
     )
-    container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')?.click()
+    // Already collapsed by default with no active step -> shows Summary incomplete immediately.
     assert.equal(
       container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
       'Summary incomplete'
@@ -1310,12 +1310,12 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
     view.render(container as unknown as HTMLElement, snap, helpers)
 
-    // Current Task defaults to expanded (chevron-down SVG), collapsing flips to chevron-right SVG.
+    // Current Task defaults to collapsed (chevron-right SVG); clicking expands to chevron-down SVG.
     const arrowIcon = () =>
       container.findOne((el) => el.className === 'sc-current-task-arrow')?.children[0]
-    assert.equal(arrowIcon()?.getAttribute('data-icon'), 'chevron-down')
-    container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')?.click()
     assert.equal(arrowIcon()?.getAttribute('data-icon'), 'chevron-right')
+    container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')?.click()
+    assert.equal(arrowIcon()?.getAttribute('data-icon'), 'chevron-down')
 
     // Active child & parent with active grandchild render immediately; purely done children are folded!
     assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-working'))
@@ -2171,22 +2171,38 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
     view.render(container as unknown as HTMLElement, snap, helpers)
 
-    // All 5 step SVG icons match specification with zero bracket markers.
-    const stepIcons = container
+    // Current Task defaults to collapsed, showing ONLY the active in_progress step preview.
+    const collapsedStepIcons = container
       .findAll((el) => el.className === 'sc-step-marker')
       .map((el) => el.children[0]?.getAttribute('data-icon'))
-    assert.deepEqual(stepIcons, ['check', 'play', 'circle', 'minus', 'alert'])
+    assert.deepEqual(collapsedStepIcons, ['play'])
 
-    // Unrelated Orca native Tasks launcher button is removed; collapsed subtitle sits inline on the right of the header row.
+    // Unrelated Orca native Tasks launcher button is removed; expanding shows all 5 SVG step icons.
     const openTasksBtn = container.findOne((el) => el.getAttribute('data-action') === 'open-native-tasks')
     assert.equal(openTasksBtn, null)
     const toggleCurrentTaskBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
     assert.ok(toggleCurrentTaskBtn)
     toggleCurrentTaskBtn.click()
-    const headRow = container.findOne((el) => el.className === 'sc-current-task-head-row')
-    assert.ok(headRow?.findOne((el) => el.className === 'sc-current-task-subtitle'))
-    toggleCurrentTaskBtn.click()
+    const expandedStepIcons = container
+      .findAll((el) => el.className === 'sc-step-marker')
+      .map((el) => el.children[0]?.getAttribute('data-icon'))
+    assert.deepEqual(expandedStepIcons, ['check', 'play', 'circle', 'minus', 'alert'])
     assert.deepEqual(commands, [])
+
+    // Current page thread uses triangle-right arrow instead of dot; Resume tooltips match Orca native labels.
+    assert.ok(container.findOne((el) => el.className === 'sc-tree-current-arrow'))
+    assert.equal(
+      container.findOne((el) => el.className === 'sc-tree-current-arrow')?.children[0]?.getAttribute('data-icon'),
+      'triangle-right'
+    )
+    assert.equal(
+      container.findOne((el) => el.getAttribute('data-action') === 'resume-thread')?.getAttribute('title'),
+      'Resume in New Terminal'
+    )
+    assert.equal(
+      container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')?.getAttribute('title'),
+      'Resume in New Worktree'
+    )
 
     // Side chat Fork badge displays git-fork SVG + Fork label + source tooltip.
     const forkBadge = container.findOne((el) => el.className === 'sc-fork-badge')

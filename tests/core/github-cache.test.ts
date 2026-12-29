@@ -212,9 +212,9 @@ describe('Core: GitHubCache', () => {
     assert.equal(branchPr?.number, 12)
     assert.equal(branchPr?.state, 'OPEN')
 
-    // After TTL expires, expired branch PR returns null instead of stale badge.
+    // Stale-while-revalidate: after TTL passes, cached branch PR stays visible without flickering off until refreshed or offline.
     nowMs += 130_000
-    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1'), null)
+    assert.equal(cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1')?.number, 12)
 
     // Failing gh call enters offline backoff while preserving cached items, and offline suppresses branch PR lookup.
     failNext = true

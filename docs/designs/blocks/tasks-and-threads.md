@@ -18,7 +18,7 @@ status: active
 
 - **`Current Task`（2026-12-29 调整）**：
   - 只显示当前有效对话段（当前 `epoch` 且晚于 `/clear` 边界 `context_boundary`）正在进行的那一组任务步骤，不显示历史或已删除计划；无任务时自动隐藏。
-  - **默认展开与收起同行摘要**：头行左侧显示 `Current Task` + 完成数 `已完成/总数` + 展开/收起箭头，展开时下方直接展示完整步骤清单；收起时将摘要（如 `All done` 或当前进行中步骤）显示在同一头行右侧，不再额外占第二行，也不放跳转 Orca 原生 `view.tasks` 的按钮（两者语义不同）。
+  - **默认收起与状态语义色（2026-12-29 调整）**：默认收起步骤清单；存在进行中步骤时下方仅预览当前进行中的那一条（黄色图标），全部完成时在头行右侧内联显示绿色 `All done`；展开后完整展示清单并按状态区分配色（进行中黄色、待办/等待橙色、完成绿色、失败红色、跳过灰色）；不放跳转 Orca 原生 `view.tasks` 的按钮。
   - **步骤状态图标**：各步骤状态标记统一使用内置 SVG 图标（完成勾选、进行中指示、待办空心圈、跳过短横、失败感叹图标），不再使用 `[x]`、`[ ]`、`[>]` 等纯文本方括号。
 - **`Side chats`（2026-12-29 调整）**：
   - 展示同工作区其他可识别对话（排除当前对话与纳入 `Thread Tree` 的派发及子代理成员，默认最多显示前 5 条，其余折叠）。
@@ -31,10 +31,10 @@ status: active
 - **严格限定当前工作区内（不混入工作区层级）**：
   - 仅展示当前工作区内线程之间的纵向派发与子代理关系（`orchestration.db` 的 `worker-start` 父子派发 + 当前会话内子代理），不再将 `forkedFrom` 混作父子边；跨工作区的父子派发或工作区树层级一律不混入 `Thread Tree`，遇到跨工作区边界即停止向上或向下延伸。
 - **已确认规则（方案 A + 活跃优先折叠 + 树线增强 + 点击聚焦与恢复按钮）**：
-  - 当前 thread 以实心圆点 `●` 与 `(Now)` 高亮定位。
+  - 当前 thread 以右侧三角箭头（`▸`）与 `(Now)` 高亮定位；小标题使用与大标题一致的主文字色。
   - 向下从当前 thread 出发递归展示同工作区派发子线程（多轮 follow-up 按 `assignee_orca_session_id` 去重）与会话内子代理，附状态圆点与状态词。
-  - **连接线视觉增强（2026-12-29 确认）**：显著增强树形竖线对比度，并为每个子节点与折叠按钮补齐清晰的 **横向连接线**（`├─` / `└─` 形态的 CSS 伪元素或 SVG 连线），避免只剩极淡竖线导致层级难以辨认。
-  - **点击跳转与行尾功能按钮（2026-12-29 确认）**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转，行尾悬停露出轻量 SVG 图标按钮 `Resume`（使用 Provider 原生 `resumeSessionId` 调用 `agent.resume` 在当前工作区恢复打开）与 `Resume in new worktree`（仅 Git 项目可用，前置检查运行状态后调用 `workspace.create` + `agent.resume` 在新 worktree 中恢复），插件清单相应新增 `agent:launch`、`workspace:write` 与 `workspace:create` 权限。
+  - **连接线视觉增强（2026-12-29 确认）**：竖向主干精准对齐父节点圆点/箭头中心，横向分支臂（`├─` / `└─`）垂直居中衔接子节点，多层嵌套零偏移。
+  - **点击跳转与行尾功能按钮（2026-12-29 调整）**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转；行尾放大至 `1.5rem` 的 SVG 图标按钮与 Orca 原生命名对齐，分别为 `Resume in New Terminal`（调用 `agent.resume` 在当前工作区新终端恢复）与 `Resume in New Worktree`（前置检查运行状态后调用 `workspace.create` + `agent.resume` 在新 worktree 中恢复）。
   - **子项折叠与排序规则（2026-12-29 对齐 Orca 左侧导航栏）**：以页面是否仍打开（`agent_session_tabs` 索引或存在活动终端 `terminalId`）决定默认显隐，而非按任务完成状态折叠；仍打开的线程（及存在打开后代的中间父节点）默认直接展开，已关闭且无打开后代的节点归入底部 `Show N closed` / `Hide closed` 折叠区；同级节点默认按 `journal_chat_state.last_activity_at`（`last active`）倒序排列。
   - **常驻子线程状态保护**：编排派发仍处于打开态（`dispatch_contexts.status IN ('pending','dispatched')` 或 `worker_dispatches.state IN ('starting','ready')`，或存在 `question_threads` 待回复提问）时，即使 `agents.list` 因回合结束返回 `done`，仍保留为 `waiting` 而非降级为 `done`。
   - 向上祖先展示：当前处于第 1 层时直接作为树根；处于第 2–3 层时完整展示 `Root → Parent → Current`；处于第 4 层及以上时保留根祖先与直接父级，中间层折叠为 `... (N ancestors, click to expand)`，点击可展开完整祖先链。
