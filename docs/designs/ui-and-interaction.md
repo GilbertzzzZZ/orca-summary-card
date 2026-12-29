@@ -17,9 +17,9 @@ status: active
 
 ### 1. Orca 原生平铺侧栏、字号与界面融为一体
 
-- **已实测平台事实**：Orca 在加载插件 HTML 面板时会自动把宿主设计令牌注入 `:root`（前缀 `--orca-*`），包含 `--orca-font-sans`（Interface font）、`--orca-font-mono`、`--orca-card` 与 `--orca-border`，但不会向 HTML 沙箱转发应用内自定义字号设置；Orca 原生侧栏（如 Workers 与 Agent Session History）直接铺在与顶部图标栏同色的 `--orca-card` 平面底色上，使用通栏细横线分区，正文约 `14px`、副文字约 `12px`、区块标题约 `13px` 正常大小写。
+- **已实测平台事实**：Orca 在加载插件 HTML 面板时会自动把 22 个宿主设计令牌注入 `:root`（前缀 `--orca-*`），但不注入右侧栏专用的 `--worktree-sidebar` / `--shell-frame`，且插件 `iframe`/`webview` 宿主容器自带不透明 `bg-background`，因此无法靠 `transparent` 透出原生侧栏底色；浅色模式下 `--orca-secondary`（`#f5f5f5`）与原生右侧栏完全一致，深色模式下以 `color-mix(in srgb, var(--orca-secondary) 95.5%, var(--orca-foreground))` 精确对齐原生右侧栏底色并随深浅与自定义主题自动联动。
 - **已确定规则**：
-  - **画布与分区**：页面底色改为 `var(--orca-card)` 与 Orca 原生侧栏顶栏无缝融合；取消 6 个区块外层圆角边框盒子与四周外留白，改为通栏平铺布局，相邻可见区块之间使用 `1px solid var(--orca-border)` 水平分隔线。
+  - **画布与分区**：浅色主题底色使用 `var(--orca-secondary)`、深色主题使用 `color-mix(in srgb, var(--orca-secondary) 95.5%, var(--orca-foreground))`，与 Orca 原生右侧栏顶栏零色差融合；取消 6 个区块外层圆角边框盒子与四周外留白，改为通栏平铺布局，相邻可见区块之间使用 `1px solid var(--orca-border)` 水平分隔线。
   - **字体与 4 档原生字号阶梯**：正文字体一律使用 `var(--orca-font-sans, system-ui, sans-serif)`，数字与等宽字段一律使用 `var(--orca-font-mono, ui-monospace, monospace)`；`html` 保持默认 16px 根基准防止 `rem` 双重缩放，建立 4 档清晰层级：L1 区块标题 `14px`（`0.875rem` 半粗体正常大小写）、L2 主内容行 `13px`（`0.8125rem`）、L3 辅助信息与交互控件 `12px`（`0.75rem`）、L4 徽章与趋势图刻度/浮标 `11px`（`0.6875rem`）。
   - **同类交互控件统一样式兜底**：
     - **纯文字折叠/展开按钮族**（`Additional Repos (N)`、`Show N closed ...`、`Hide closed ...`、`Show N more`、`Show N completed`、`... (N ancestors, click to expand)`）：共用同一套弱化纯文字按钮样式，无多余折叠箭头字符，统一字号、内边距、圆角与悬停底色。

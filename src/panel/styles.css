@@ -5,8 +5,8 @@
   --sc-bg: var(--orca-background, #111317);
   --sc-fg: var(--orca-foreground, #e6e8ec);
   --sc-muted-fg: var(--orca-muted-foreground, #9aa1ad);
-  --sc-card-bg: var(--orca-card, #181a1f);
-  --sc-select-bg: #1f2229;
+  --sc-card-bg: color-mix(in srgb, var(--orca-secondary, #262626) 95.5%, var(--orca-foreground, #f0f0f0));
+  --sc-select-bg: color-mix(in srgb, var(--orca-secondary, #262626) 90%, var(--orca-foreground, #f0f0f0));
   --sc-chart-bg: rgba(0, 0, 0, 0.16);
   --sc-tooltip-bg: var(--orca-popover, #1f2229);
   --sc-tooltip-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
@@ -14,7 +14,7 @@
   --sc-tree-line: rgba(255, 255, 255, 0.28);
   --sc-accent: var(--orca-ring, #5ea1ff);
   --sc-focus-ring: var(--orca-ring, #5ea1ff);
-  --sc-surface-hover: var(--orca-accent, rgba(255, 255, 255, 0.07));
+  --sc-surface-hover: color-mix(in srgb, var(--orca-foreground, #f0f0f0) 8%, transparent);
   --sc-track-bg: rgba(255, 255, 255, 0.12);
   --sc-ok: #3fb950;
   --sc-ok-bg: rgba(63, 185, 80, 0.14);
@@ -40,8 +40,8 @@ html.light {
   --sc-bg: var(--orca-background, #ffffff);
   --sc-fg: var(--orca-foreground, #1a1d23);
   --sc-muted-fg: var(--orca-muted-foreground, #5f6672);
-  --sc-card-bg: var(--orca-card, #f7f8fa);
-  --sc-select-bg: #ffffff;
+  --sc-card-bg: var(--orca-secondary, #f5f5f5);
+  --sc-select-bg: var(--orca-card, #ffffff);
   --sc-chart-bg: rgba(0, 0, 0, 0.03);
   --sc-tooltip-bg: var(--orca-popover, #ffffff);
   --sc-tooltip-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
@@ -49,7 +49,7 @@ html.light {
   --sc-tree-line: rgba(0, 0, 0, 0.28);
   --sc-accent: var(--orca-ring, #1f6feb);
   --sc-focus-ring: var(--orca-ring, #1f6feb);
-  --sc-surface-hover: var(--orca-accent, rgba(0, 0, 0, 0.06));
+  --sc-surface-hover: color-mix(in srgb, var(--orca-foreground, #0a0a0a) 7%, transparent);
   --sc-track-bg: rgba(0, 0, 0, 0.1);
   --sc-ok: #1a7f37;
   --sc-ok-bg: rgba(26, 127, 55, 0.1);
