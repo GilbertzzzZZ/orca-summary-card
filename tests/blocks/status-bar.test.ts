@@ -11,6 +11,7 @@ import {
 } from '../../src/core/block-contract.ts'
 import {
   createStatusBarController,
+  DEFAULT_DEBOUNCE_MS,
   MAX_STATUS_TEXT_CHARS,
   MAX_STATUS_TOOLTIP_CHARS,
   STATUS_BAR_ITEM_ID,
@@ -164,6 +165,10 @@ function makeCollectContext(bus: SharedReadBus, manual = false): BlockCollectCon
 }
 
 describe('Status Bar block', () => {
+  it('uses 100ms default debounce interval', () => {
+    assert.equal(DEFAULT_DEBOUNCE_MS, 100)
+  })
+
   it('filters permission workspaces on startup and counts waiting and blocked agents only', async () => {
     const { bus } = createFakeBus()
     bus.setQuotaSummary({

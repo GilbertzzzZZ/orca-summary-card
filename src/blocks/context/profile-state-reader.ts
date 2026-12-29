@@ -37,6 +37,7 @@ export type ActiveThreadResolution =
       readonly sessionId: string
       readonly sessionTitle: string | null
       readonly agent: string | null
+      readonly hasCustomLabel?: boolean
       readonly tabKind: 'agent-session'
       readonly worktreeKey: string
     }
@@ -243,13 +244,15 @@ function resolveTabFromSlice(
   if (contentType === 'agent-session') {
     const sessionId = nonEmptyString(activeTab.entityId)
     const agent = nonEmptyString(activeTab.agentSessionAgent)
-    const sessionTitle = nonEmptyString(activeTab.customLabel) ?? nonEmptyString(activeTab.label)
+    const customLabel = nonEmptyString(activeTab.customLabel)
+    const sessionTitle = customLabel ?? nonEmptyString(activeTab.label)
     if (sessionId) {
       return {
         status: 'thread',
         sessionId,
         sessionTitle,
         agent,
+        hasCustomLabel: customLabel !== null,
         tabKind: 'agent-session',
         worktreeKey
       }

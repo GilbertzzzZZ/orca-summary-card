@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, it } from 'node:test'
-import { createContextCollector } from '../../src/blocks/context/collector.ts'
+import {
+  createContextCollector,
+  DEFAULT_CONTEXT_POLL_INTERVAL_MS
+} from '../../src/blocks/context/collector.ts'
 import {
   CONTEXT_USAGE_QUERY,
   ContextUsageReader
@@ -1501,5 +1504,225 @@ describe('Block 1: Context', () => {
       fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row')).map((r) => r.getAttribute('data-metric-key')),
       ['input', 'output', 'free-space', 'duration']
     )
+  })
+
+  it('uses 5s default pollIntervalMs and syncs mid-thread provider/title switches from agent_session_records without ping-pong', async () => {
+    const dir = makeTempDir('ctx-provider-sync-')
+    const profileDbPath = path.join(dir, 'profile-state.db')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const worktreeKey = 'repo-sync::/tmp/demo-sync'
+
+    const pDb = createSplitPartsDb(profileDbPath, true)
+    upsertPart(pDb, 'workspaceSession', JSON.stringify(['activeTabIdByWorktree', worktreeKey]), 'tab-auto')
+    upsertPart(pDb, 'workspaceSession', JSON.stringify(['unifiedTabs', worktreeKey]), [
+      {
+        id: 'tab-auto',
+        entityId: 'sess-sync',
+        contentType: 'agent-session',
+        agentSessionAgent: 'claude',
+        label: 'Stale auto label'
+      }
+    ])
+
+    const sDb = createSessionDomainDb(sessionDbPath, { walMode: true })
+    sDb
+      .prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)')
+      .run('sess-sync', 'ep-1', 0)
+    sDb
+      .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      .run(
+        'sess-sync',
+        JSON.stringify({
+          provider: 'claude',
+          conversationName: 'Original thread',
+          options: { model: 'claude-model-1', effort: 'medium' }
+        })
+      )
+    seedTurnRow(sDb, {
+      sessionId: 'sess-sync',
+      epoch: 'ep-1',
+      itemId: 'turn-1',
+      ordinal: 1,
+      sequence: 1,
+      payload: {
+        body: {
+          contextUsage: {
+            used: {
+              kind: 'report',
+              model: 'claude-model-1',
+              usedTokens: 20_000,
+              windowTokens: 200_000,
+              percentage: 10
+            }
+          }
+        }
+      }
+    })
+
+    const bus = await createStartedBus({
+      workspaceId: worktreeKey,
+      workspaceName: 'acme-sync',
+      workspacePath: '/tmp/demo-sync'
+    })
+
+    const collector = createContextCollector({
+      dbPath: profileDbPath,
+      sessionDbPath,
+      forceRecheckMs: 60_000
+    })
+
+    assert.equal(collector.pollIntervalMs, 5_000)
+    assert.equal(DEFAULT_CONTEXT_POLL_INTERVAL_MS, 5_000)
+
+    try {
+      // Seed thread identity matching stale profile-state.db values.
+      const initGen = bus.getScope().generation
+      const first = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(first.status, 'hidden')
+      assert.equal(bus.getScope().sessionId, 'sess-sync')
+      assert.equal(bus.getScope().agent, 'claude')
+      assert.equal(bus.getScope().sessionTitle, 'Stale auto label')
+      assert.equal(bus.getScope().generation, initGen + 1)
+
+      // Mid-thread provider switch updates agent_session_records while profile-state.db stays frozen.
+      sDb
+        .prepare('UPDATE agent_session_records SET record_json = ? WHERE session_id = ?')
+        .run(
+          JSON.stringify({
+            provider: 'antigravity',
+            conversationName: 'Switched thread',
+            options: { model: 'ag-model-2', effort: 'high' }
+          }),
+          'sess-sync'
+        )
+
+      const switched = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(switched.status, 'hidden')
+      assert.equal(bus.getScope().agent, 'antigravity')
+      assert.equal(bus.getScope().sessionTitle, 'Switched thread')
+      const stabilizedGen = bus.getScope().generation
+
+      // Next generation hits 0ms cache and stabilizes with zero ping-pong back to claude.
+      const ready = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(ready.status, 'ready')
+      assert.equal(ready.data?.agent, 'antigravity')
+      assert.equal(bus.getScope().agent, 'antigravity')
+      assert.equal(bus.getScope().sessionTitle, 'Switched thread')
+      assert.equal(bus.getScope().generation, stabilizedGen)
+
+      // Subsequent poll still stays on antigravity without bumping generation.
+      const steady = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(steady.status, 'ready')
+      assert.equal(steady.data?.agent, 'antigravity')
+      assert.equal(bus.getScope().generation, stabilizedGen)
+
+      // Explicit customLabel must NOT be overwritten by conversationName.
+      upsertPart(pDb, 'workspaceSession', JSON.stringify(['unifiedTabs', worktreeKey]), [
+        {
+          id: 'tab-auto',
+          entityId: 'sess-sync',
+          contentType: 'agent-session',
+          agentSessionAgent: 'claude',
+          label: 'Stale auto label',
+          customLabel: 'Pinned User Title'
+        }
+      ])
+      const customLabelRes = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(customLabelRes.status, 'hidden')
+      assert.equal(bus.getScope().agent, 'antigravity')
+      assert.equal(bus.getScope().sessionTitle, 'Pinned User Title')
+      const customGen = bus.getScope().generation
+      const customSteady = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(customSteady.status, 'ready')
+      assert.equal(customSteady.data?.agent, 'antigravity')
+      assert.equal(bus.getScope().sessionTitle, 'Pinned User Title')
+      assert.equal(bus.getScope().generation, customGen)
+
+      // Zero-turn thread (no journal_chat_state row yet, usage === null) still syncs providerSwitchDivider.toAgent.
+      upsertPart(pDb, 'workspaceSession', JSON.stringify(['unifiedTabs', worktreeKey]), [
+        {
+          id: 'tab-auto',
+          entityId: 'sess-zero-turn',
+          contentType: 'agent-session',
+          agentSessionAgent: 'claude',
+          label: 'Fresh chat'
+        }
+      ])
+      sDb
+        .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+        .run(
+          'sess-zero-turn',
+          JSON.stringify({
+            providerSwitchDivider: { toAgent: 'antigravity' },
+            providerConversationTitle: { title: 'Zero-turn switched' }
+          })
+        )
+      const zeroFirst = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(zeroFirst.status, 'hidden')
+      assert.equal(bus.getScope().sessionId, 'sess-zero-turn')
+      assert.equal(bus.getScope().agent, 'claude')
+
+      const zeroSync = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(zeroSync.status, 'hidden')
+      assert.equal(bus.getScope().agent, 'antigravity')
+      assert.equal(bus.getScope().sessionTitle, 'Zero-turn switched')
+      const zeroGen = bus.getScope().generation
+
+      const zeroSteady = await collector.collect({
+        scope: bus.getScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+      assert.equal(zeroSteady.status, 'hidden')
+      assert.equal(bus.getScope().agent, 'antigravity')
+      assert.equal(bus.getScope().sessionTitle, 'Zero-turn switched')
+      assert.equal(bus.getScope().generation, zeroGen)
+    } finally {
+      collector.dispose?.()
+      pDb.close()
+      sDb.close()
+      bus.dispose()
+    }
   })
 })
