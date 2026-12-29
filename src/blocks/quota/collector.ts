@@ -366,20 +366,15 @@ export function createQuotaCollector(
       const cacheExpired = cache === null || currentTime >= cache.refreshDueAt
       const canRetryNow = ctx.manual || currentTime >= nextRetryAllowedAt
 
-      // Never expose local active account quota for a remote workspace; return in 0 ms.
+      // Never expose local active account quota for a remote workspace; hide quietly
+      // under unified show-what-is-available rules (Orca forbids cross-machine account queries).
       if (ctx.scope.isRemote) {
         if ((ctx.manual || cacheExpired) && canRetryNow) {
           void startFetch(ctx.bus)
         }
         return {
-          status: 'ready',
-          data: {
-            state: 'remote-unavailable',
-            scopeHonestyNote: SCOPE_HONESTY_REMOTE,
-            stale: false,
-            fetchedAt: cache?.fetchedAt ?? null,
-            activeProvider: null
-          }
+          status: 'hidden',
+          data: null
         }
       }
 

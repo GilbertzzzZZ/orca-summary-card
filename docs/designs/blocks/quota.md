@@ -12,7 +12,7 @@ status: active
 
 ## 呈现内容与交互设计
 
-- **账号归属与精简脚注**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，卡片头部标明 Provider 图标、名称与套餐及完整当前活跃账户标识；本机正常态不再在底部重复渲染多余的 `Local active account` 文字（仅在缓存过期 `Stale` 或远程降级时展示提示）。
+- **账号归属与精简脚注**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，卡片头部标明 Provider 图标、名称与套餐及完整当前活跃账户标识；本机正常态不再在底部重复渲染多余的 `Local active account` 文字（仅在缓存过期 `Stale` 时展示提示）。
 - **区块标题、原生比例 16×16 彩色图标与磨砂账号隐私保护（2026-12-29 调整）**：
   - 区块展示标题由 `Quota` 改为 **`AI Provider`**（内部 `blockId` 保持 `quota` 不变）。
   - 左侧直接使用与 Orca 原生 `AgentIcon` 完全一致的 `16×16` 品牌图标（Claude、Codex、Copilot、Grok、OpenCode Go 采用官方原生矢量路径，Antigravity、Gemini、Cursor、DeepSeek、Kimi、MiniMax、Mistral Vibe、ZCode、Muse 采用内联 64×64 原生 PNG data URI，零外链请求）+ `Provider · 套餐` + **默认自然高斯模糊的无框账号文字**（无背景底框、无生硬裁切边缘，未点击不泄露原始邮箱提示；点击清晰显示并保持悬停可见，鼠标移开或失焦立即恢复模糊）；右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`）与带防抖手动刷新按钮，切换状态持久化至插件 `storage`。
@@ -26,7 +26,7 @@ status: active
   - 当聚焦终端/文件编辑器或处于本机整工作区视图而无单一 `agent` 时，优先回退展示当前工作区 `agents.list` 中最近活跃的 Provider；若工作区无对话，则展示本机已有数据的活跃 Provider 紧凑汇总。
   - 预付费余额型（如 `DeepSeek`）或 API Key 按量计费型自动切换为余额或当日估算花费文本行。
   - 未接入 Orca 额度系统的其他 Agent 诚实提示 `Quota not supported by Orca` 或自动收起，不自研第三方采集器。
-  - 处于远程配对工作区时展示单行安静提示 `Unavailable for remote account`，不渲染重复警告框与无效 `Retry` 按钮，绝不拿本机账号额度冒充远程账号。
+  - 处于远程工作区时直接安静隐藏本区块（Orca 禁止跨机查询其他主机账号与额度），绝不拿本机账号额度冒充远程账号，也不渲染无数据的占位卡片。
 - **交互**：点击 `[Remaining]` / `[Used]` 即时在前端切换口径，不触发网络请求；提供带防抖的单区块手动刷新按钮。
 
 ## 数据来源评估（原则 1）

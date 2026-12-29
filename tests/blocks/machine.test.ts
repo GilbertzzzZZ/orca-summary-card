@@ -1524,4 +1524,82 @@ describe('Block 6: Host view', () => {
     assert.equal(recoveredLive.data?.cpu.available, true)
     assert.equal(recoveredLive.data?.cpu.percent, 25)
   })
+
+  it('collects and renders paired remote memory, core count, and 1m load while hiding unavailable metrics and trend controls', async () => {
+    const cliArgs: Array<readonly string[]> = []
+    const bus = new ContextBus('rt-remote-host')
+    const collector = createMachineCollector({
+      now: () => 1_700_000_000_000,
+      runOrcaJson: async <T>(args: readonly string[]) => {
+        cliArgs.push(args)
+        return {
+          ok: true,
+          result: {
+            host: {
+              totalMemory: 32 * 1024 ** 3,
+              usedMemory: 12.5 * 1024 ** 3,
+              memoryUsagePercent: 39.06,
+              cpuCoreCount: 12,
+              loadAverage1m: 1.85
+            }
+          }
+        } as T
+      }
+    })
+
+    const remoteScope = makeScope({
+      isRemote: true,
+      hostConfirmedLocal: false,
+      hostId: 'runtime:env-mac',
+      hostLabel: 'RemoteMac',
+      environmentId: 'env-mac'
+    })
+
+    const res = await collector.collect({
+      scope: remoteScope,
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+
+    assert.deepEqual(cliArgs[0], ['diagnostics', 'memory', '--json', '--environment', 'env-mac'])
+    assert.equal(res.status, 'ready')
+    assert.equal(res.data?.state, 'local')
+    assert.equal(res.data?.isRemoteHost, true)
+    assert.equal(res.data?.supportsHistory, false)
+    assert.equal(res.data?.chip?.summary, '12C')
+    assert.equal(res.data?.memory.available, true)
+    assert.equal(res.data?.memory.percent, 39.1)
+    assert.equal(res.data?.cpu.available, false)
+    assert.deepEqual(res.data?.loadAvg, [1.85])
+
+    const { doc, createRoot } = createFakeDocument()
+    const container = createRoot()
+    const view = createMachineView({ documentRef: doc })
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'machine',
+        scopeKey: remoteScope.scopeKey,
+        generation: 1,
+        version: 1,
+        status: 'ready',
+        updatedAt: 1_700_000_000_000,
+        data: res.data!
+      },
+      {
+        openExternal: async () => ({ opened: true }),
+        requestRefresh: async () => {},
+        getStorage: async () => null,
+        setStorage: async () => {}
+      }
+    )
+
+    assert.equal(container.findOne((el) => el.className === 'sc-host-name')?.textContent, 'RemoteMac')
+    assert.equal(container.findOne((el) => el.className === 'sc-host-chip')?.textContent, '12C · load 1.85')
+    assert.equal(container.findOne((el) => el.className.includes('sc-host-trends-all-btn')), null)
+    const metricGroups = container.findAll((el) => el.className === 'sc-host-metric-group')
+    assert.equal(metricGroups.length, 1)
+    assert.equal(metricGroups[0]?.getAttribute('data-metric'), 'memory')
+  })
 })

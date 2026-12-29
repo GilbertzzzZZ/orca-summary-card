@@ -525,10 +525,10 @@ describe('Worker <-> Panel IPC integration', () => {
     now += 5_000
     assert.equal(await resolveEnv('env-1'), null)
     assert.equal(recordedArgs.length, 1)
-    // After 10s failure backoff (well under 5m TTL), retries and resolves real name.
+    // After 10s failure backoff (well under 5m TTL), retries and resolves canonical { envId, name }.
     now += 6_000
-    assert.equal(await resolveEnv('env-1'), 'RemoteMac')
-    assert.equal(await resolveEnv('rt-remote'), 'RemoteMac')
+    assert.deepEqual(await resolveEnv('env-1'), { envId: 'env-1', name: 'RemoteMac' })
+    assert.deepEqual(await resolveEnv('rt-remote'), { envId: 'env-1', name: 'RemoteMac' })
     assert.equal(recordedArgs.length, 2)
 
     // 2. parseRunCommandRequest rejects omitted targetWorkspaceId.

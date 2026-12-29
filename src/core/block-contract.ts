@@ -56,6 +56,10 @@ export interface ActiveScope {
   readonly isRemote: boolean
   /** True only when the workspace host is confirmed local via workspaceIndex (or no workspace). */
   readonly hostConfirmedLocal: boolean
+  /** Resolved paired Orca server environment ID (`env.id`) for `--environment` CLI calls; null on local or unresolvable hosts. */
+  readonly environmentId?: string | null
+  /** Execution-host worktree selector ready for `orca ... --worktree <selector>` (normalizes remote runtime identity to local). */
+  readonly worktreeSelector?: string | null
   readonly sessionId: string | null
   readonly sessionTitle: string | null
   readonly agent: string | null

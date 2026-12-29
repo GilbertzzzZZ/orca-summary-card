@@ -9,7 +9,10 @@
 
 import type { ActiveScope } from '../../core/block-contract.ts'
 import { isValidGitHubSlug, parseGitHubReferenceUrl } from '../../core/github-cache.ts'
-import { runOrcaJson as defaultRunOrcaJson } from '../../core/orca-cli.ts'
+import {
+  runOrcaJson as defaultRunOrcaJson,
+  withEnvironmentArgs
+} from '../../core/orca-cli.ts'
 import type {
   GitHubRefTarget,
   NormalizedReference,
@@ -369,13 +372,20 @@ export async function readWorkspaceReferences(
     return []
   }
 
+  const isRemoteHost = scope.isRemote || !scope.hostConfirmedLocal
+  if (isRemoteHost && !scope.environmentId) {
+    return []
+  }
+
   const runJson = options.runOrcaJson ?? defaultRunOrcaJson
-  const selector = normalizeWorktreeSelector(scope.workspaceId)
+  const selector = scope.worktreeSelector ?? normalizeWorktreeSelector(scope.workspaceId)
   const timeoutMs = options.timeoutMs ?? DEFAULT_REFERENCE_READER_TIMEOUT_MS
 
-  // Never pass `--environment` for remote workspaces in v1.
   const response = await runJson<RawOrcaReferenceListResponse>(
-    ['reference', 'list', '--worktree', selector, '--json'],
+    withEnvironmentArgs(
+      ['reference', 'list', '--worktree', selector, '--json'],
+      isRemoteHost ? scope.environmentId : null
+    ),
     {
       timeoutMs,
       signal: options.signal

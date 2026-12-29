@@ -1909,4 +1909,85 @@ describe('issues-and-prs view', () => {
       ]
     )
   })
+
+  it('reads and enriches paired remote workspace references via --environment', async () => {
+    const cliArgs: Array<readonly string[]> = []
+    const remoteScope = makeScope({
+      workspaceId: 'identity:wt2:runtime:env-1:inst-9',
+      workspacePath: null,
+      hostId: 'runtime:env-1',
+      hostLabel: 'RemoteBox',
+      isRemote: true,
+      hostConfirmedLocal: false,
+      environmentId: 'env-1',
+      worktreeSelector: 'identity:wt2:local:inst-9'
+    })
+
+    const collector = createIssuesAndPrsCollector({
+      readReferences: (s, opts) =>
+        readWorkspaceReferences(s, {
+          ...opts,
+          runOrcaJson: async <T>(args: readonly string[]) => {
+            cliArgs.push(args)
+            return {
+              ok: true,
+              result: {
+                references: [
+                  {
+                    id: 'ref-remote-pr',
+                    kind: 'pr',
+                    provider: 'github',
+                    number: 42,
+                    url: 'https://github.com/acme/plugin/pull/42'
+                  }
+                ]
+              }
+            } as T
+          }
+        }),
+      githubCache: {
+        readBatch: async () => ({
+          items: new Map([
+            [
+              'acme/plugin#pr:42',
+              {
+                kind: 'pr',
+                owner: 'acme',
+                repo: 'plugin',
+                number: 42,
+                title: 'Remote PR',
+                state: 'OPEN',
+                url: 'https://github.com/acme/plugin/pull/42',
+                createdAt: '2026-12-29T01:00:00Z',
+                updatedAt: '2026-12-29T02:00:00Z',
+                headRefName: 'feat/remote',
+                ciStatus: 'OK',
+                commentCount: 3,
+                fetchedAt: 1000
+              }
+            ]
+          ]),
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          lastFetchedAt: 1000
+        })
+      }
+    })
+
+    const res = await collector.collect(makeCollectContext(remoteScope))
+    assert.deepEqual(cliArgs[0], [
+      'reference',
+      'list',
+      '--worktree',
+      'identity:wt2:local:inst-9',
+      '--json',
+      '--environment',
+      'env-1'
+    ])
+    assert.equal(res.status, 'ready')
+    assert.equal(res.data?.prs.length, 1)
+    assert.equal(res.data?.prs[0]?.number, 42)
+    assert.equal(res.data?.prs[0]?.ciStatus, 'OK')
+  })
 })

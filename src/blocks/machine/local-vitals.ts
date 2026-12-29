@@ -122,6 +122,34 @@ export function formatBytesGb(bytes: number): string {
   return `${formatGbNumber(bytes)} GB`
 }
 
+export function buildBytesMetricBar(
+  usedBytes: number,
+  totalBytes: number,
+  percentOverride?: number | null
+): MachineMetricBar {
+  if (!Number.isFinite(usedBytes) || !Number.isFinite(totalBytes) || totalBytes <= 0) {
+    return UNAVAILABLE_METRIC
+  }
+  const safeUsed = Math.max(0, Math.min(usedBytes, totalBytes))
+  const rawPct =
+    typeof percentOverride === 'number' && Number.isFinite(percentOverride)
+      ? percentOverride
+      : (safeUsed / totalBytes) * 100
+  const percent = roundOneDecimal(clampPercent(rawPct))
+  const usedText = formatGbNumber(safeUsed)
+  const totalText = formatGbNumber(totalBytes)
+  return {
+    available: true,
+    percent,
+    valueText: `${usedText} / ${totalText} GB`,
+    usedBytes: safeUsed,
+    totalBytes,
+    usedText,
+    totalText,
+    unit: 'GB'
+  }
+}
+
 function formatUsageRatioGb(usedBytes: number, totalBytes: number): string {
   return `${formatGbNumber(usedBytes)} / ${formatGbNumber(totalBytes)} GB`
 }

@@ -589,7 +589,7 @@ describe('Block 5: Quota collector', () => {
     noAgents.dispose?.()
   })
 
-  it('returns remote-unavailable immediately in 0 ms without leaking local quota', async () => {
+  it('hides quietly in 0 ms on remote workspaces without leaking local quota', async () => {
     const clock = Date.UTC(2026, 11, 28, 12, 0, 0)
     const bus = new ContextBus('rt-test')
     let releaseFetch: () => void = () => {}
@@ -615,10 +615,8 @@ describe('Block 5: Quota collector', () => {
     const elapsedMs = Date.now() - startedAt
 
     assert.ok(elapsedMs < 50, `Expected immediate return, got ${elapsedMs}ms`)
-    assert.equal(res.status, 'ready')
-    assert.equal(res.data?.state, 'remote-unavailable')
-    assert.equal(res.data?.scopeHonestyNote, 'Unavailable for remote account')
-    assert.equal(res.data?.activeProvider, null)
+    assert.equal(res.status, 'hidden')
+    assert.equal(res.data, null)
     assert.equal(res.degradedReason, undefined)
 
     releaseFetch()

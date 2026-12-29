@@ -29,6 +29,18 @@ export const READ_ONLY_GIT_PREFIX_ARGS: readonly string[] = [
   'gc.auto=0'
 ]
 
+/** Appends `--environment <envId>` to Orca CLI arguments when targeting a paired remote server. */
+export function withEnvironmentArgs(
+  args: readonly string[],
+  environmentId?: string | null
+): string[] {
+  const trimmed = typeof environmentId === 'string' ? environmentId.trim() : ''
+  if (!trimmed) {
+    return [...args]
+  }
+  return [...args, '--environment', trimmed]
+}
+
 export type CliErrorCode = 'timeout' | 'aborted' | 'enoent' | 'exec_failed'
 
 export interface CliErrorDetails {

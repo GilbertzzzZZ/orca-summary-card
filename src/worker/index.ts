@@ -46,7 +46,13 @@ import {
   updateExpandedLruMap,
   type ExpandedByWorkspaceMap
 } from '../blocks/workspace-repos/expanded-state.ts'
-import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
+import {
+  ContextBus,
+  type ContextBusHostAdapter,
+  type ResolvedRemoteEnvironment,
+  type WorkspaceContextInput,
+  type WorkspaceListEntryInput
+} from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
 import {
   BRANCH_PR_STORAGE_KEY,
@@ -74,6 +80,10 @@ import {
   type SnapshotGetAllResponse
 } from '../core/ipc.ts'
 import { runOrcaJson } from '../core/orca-cli.ts'
+import {
+  readRemoteActiveSessionId,
+  resolveUnindexedRemoteHostId
+} from '../core/remote-workspace-resolver.ts'
 import { BlockScheduler, type BlockSchedulerOptions } from '../core/scheduler.ts'
 import {
   resolveActiveProfileStateDb,
@@ -208,12 +218,12 @@ const REMOTE_ENV_FAILURE_RETRY_MS = 10_000
 export function createRemoteEnvironmentResolver(
   runJson: typeof runOrcaJson = runOrcaJson,
   nowFn: () => number = Date.now
-): (envId: string) => Promise<string | null> {
+): (envId: string) => Promise<ResolvedRemoteEnvironment | null> {
   let cacheExpiresAt = 0
-  let cacheMap = new Map<string, string>()
-  let inFlight: Promise<Map<string, string>> | null = null
+  let cacheMap = new Map<string, ResolvedRemoteEnvironment>()
+  let inFlight: Promise<Map<string, ResolvedRemoteEnvironment>> | null = null
 
-  const loadMap = async (): Promise<Map<string, string>> => {
+  const loadMap = async (): Promise<Map<string, ResolvedRemoteEnvironment>> => {
     const now = nowFn()
     if (cacheExpiresAt > now) {
       return cacheMap
@@ -232,19 +242,19 @@ export function createRemoteEnvironmentResolver(
             }>
           }
         } | null
-        const next = new Map<string, string>()
+        const next = new Map<string, ResolvedRemoteEnvironment>()
         const list = res?.result?.environments
         if (Array.isArray(list)) {
           for (const item of list) {
+            const id = typeof item?.id === 'string' ? item.id.trim() : ''
             const name = typeof item?.name === 'string' ? item.name.trim() : ''
-            if (!name) {
+            if (!id || !name) {
               continue
             }
-            if (typeof item.id === 'string' && item.id.trim()) {
-              next.set(item.id.trim(), name)
-            }
+            const entry: ResolvedRemoteEnvironment = { envId: id, name }
+            next.set(id, entry)
             if (typeof item.runtimeId === 'string' && item.runtimeId.trim()) {
-              next.set(item.runtimeId.trim(), name)
+              next.set(item.runtimeId.trim(), entry)
             }
           }
         }
@@ -261,7 +271,7 @@ export function createRemoteEnvironmentResolver(
     return inFlight
   }
 
-  return async (envId: string): Promise<string | null> => {
+  return async (envId: string): Promise<ResolvedRemoteEnvironment | null> => {
     const map = await loadMap()
     return map.get(envId) ?? null
   }
@@ -285,7 +295,9 @@ export async function createWorkerRuntime(
   const bus = new ContextBus({
     localHostname: () => osHostname(),
     resolveRemoteEnvironmentName:
-      options.collectors === undefined ? createRemoteEnvironmentResolver() : undefined
+      options.collectors === undefined ? createRemoteEnvironmentResolver() : undefined,
+    resolveUnindexedWorkspaceHost:
+      options.collectors === undefined ? resolveUnindexedRemoteHostId : undefined
   })
   const isolator = new FaultIsolator(bus, options.isolatorOptions)
   const scheduler = new BlockScheduler(bus, isolator, options.schedulerOptions)
@@ -556,7 +568,8 @@ export async function createWorkerRuntime(
             sideChatsHost,
             sessionDbReader,
             orchestrationDbReader,
-            forkIndexCache
+            forkIndexCache,
+            readRemoteActiveSessionId
           }),
           createQuotaCollector({
             listWorkspaceAgents: async (workspaceId: string): Promise<readonly WorkspaceAgentEntry[]> => {

@@ -320,10 +320,138 @@ describe('ContextBus', () => {
     envDeferred.resolve('Remote Build Box')
     await new Promise((resolve) => setImmediate(resolve))
     assert.equal(bus.getScope().hostLabel, 'Remote Build Box')
+    assert.equal(bus.getScope().environmentId, 'env-123')
+    assert.equal(bus.getScope().worktreeSelector, 'path:/srv/remote')
 
     // Switching back to local never lets a stale remote lookup clobber hostLabel.
     onChanged!({ workspaceId: 'ws-local', displayName: 'local', branch: 'main' })
     assert.equal(bus.getScope().hostLabel, 'dev-mac')
+    assert.equal(bus.getScope().environmentId, null)
+    bus.dispose()
+  })
+
+  it('normalizes remote runtime identity selector to identity:wt2:local and resolves canonical envId', async () => {
+    let onChanged: ((ctx: WorkspaceContextInput | null) => void) | null = null
+    const bus = new ContextBus({
+      localHostname: 'dev-mac.local',
+      resolveRemoteEnvironmentName: async (rawId) =>
+        rawId === 'rt-remote-99' ? { envId: 'env-real-1', name: 'Remote Box' } : null
+    })
+
+    await bus.start({
+      async readContext() {
+        return null
+      },
+      async listWorkspaces() {
+        return [
+          {
+            id: 'identity:wt2:runtime:rt-remote-99:uuid-abc',
+            name: 'Worker R1',
+            path: '/srv/work/r1',
+            branch: 'feat/remote',
+            hostId: 'runtime:rt-remote-99'
+          }
+        ]
+      },
+      onWorkspaceChanged(listener) {
+        onChanged = listener
+        return () => undefined
+      }
+    })
+
+    onChanged!({
+      workspaceId: 'identity:wt2:runtime:rt-remote-99:uuid-abc',
+      displayName: 'Worker R1',
+      branch: 'feat/remote'
+    })
+    assert.equal(bus.getScope().worktreeSelector, 'identity:wt2:local:uuid-abc')
+    assert.equal(bus.getScope().workspacePath, null)
+
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(bus.getScope().hostLabel, 'Remote Box')
+    assert.equal(bus.getScope().environmentId, 'env-real-1')
+    assert.equal(bus.getScope().worktreeSelector, 'identity:wt2:local:uuid-abc')
+    bus.dispose()
+  })
+
+  it('resolves unindexed paired remote workspace hostId via resolveUnindexedWorkspaceHost and accepts remote thread identity', async () => {
+    const hostDeferred = createDeferred<string | null>()
+    let onChanged: ((ctx: WorkspaceContextInput | null) => void) | null = null
+    const bus = new ContextBus({
+      localHostname: 'dev-mac.local',
+      resolveUnindexedWorkspaceHost: async (wsId) =>
+        wsId === 'repo-remote::/srv/projects/demo' ? hostDeferred.promise : null,
+      resolveRemoteEnvironmentName: async (envId) =>
+        envId === 'env-remote-7' ? { envId: 'env-remote-7', name: 'Remote Studio' } : null
+    })
+
+    await bus.start({
+      async readContext() {
+        return { workspaceId: 'ws-local', displayName: 'local', branch: 'main' }
+      },
+      async listWorkspaces() {
+        // Orca workspace.list() only returns local workspaces.
+        return [{ id: 'ws-local', name: 'local', path: '/tmp/local', branch: 'main', hostId: 'local' }]
+      },
+      onWorkspaceChanged(listener) {
+        onChanged = listener
+        return () => undefined
+      }
+    })
+
+    onChanged!({
+      workspaceId: 'repo-remote::/srv/projects/demo',
+      displayName: 'main',
+      branch: 'main'
+    })
+    assert.equal(bus.getScope().isRemote, true)
+    assert.equal(bus.getScope().hostConfirmedLocal, false)
+    assert.equal(bus.getScope().environmentId, null)
+
+    hostDeferred.resolve('runtime:env-remote-7')
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+
+    const resolved = bus.getScope()
+    assert.equal(resolved.hostId, 'runtime:env-remote-7')
+    assert.equal(resolved.hostLabel, 'Remote Studio')
+    assert.equal(resolved.environmentId, 'env-remote-7')
+    assert.equal(resolved.worktreeSelector, 'id:repo-remote::/srv/projects/demo')
+    assert.equal(resolved.workspacePath, null)
+
+    // Paired remote scope accepts thread identity updates while unpaired remote scopes still reject them.
+    assert.equal(
+      bus.updateThreadIdentity(resolved.workspaceId, resolved.generation, {
+        sessionId: 'remote-sess-1',
+        sessionTitle: 'Remote Chat',
+        agent: 'claude'
+      }),
+      true
+    )
+    assert.equal(bus.getScope().sessionId, 'remote-sess-1')
+    assert.equal(bus.getScope().sessionTitle, 'Remote Chat')
+    assert.equal(bus.getScope().agent, 'claude')
+    bus.dispose()
+  })
+
+  it('extracts runtime hostId directly from unindexed identity:wt2:runtime workspaceId', async () => {
+    const bus = new ContextBus({
+      localHostname: 'dev-mac.local',
+      resolveRemoteEnvironmentName: async (envId) =>
+        envId === 'env-direct-9' ? { envId: 'env-direct-9', name: 'Direct Remote' } : null
+    })
+
+    bus.applyWorkspaceContext({
+      workspaceId: 'identity:wt2:runtime:env-direct-9:inst-42',
+      displayName: 'Worker R9',
+      branch: 'feat/direct'
+    })
+    assert.equal(bus.getScope().hostId, 'runtime:env-direct-9')
+    assert.equal(bus.getScope().worktreeSelector, 'identity:wt2:local:inst-42')
+
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(bus.getScope().hostLabel, 'Direct Remote')
+    assert.equal(bus.getScope().environmentId, 'env-direct-9')
     bus.dispose()
   })
 })

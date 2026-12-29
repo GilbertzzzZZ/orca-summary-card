@@ -1648,4 +1648,108 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(container.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '1')
     assert.equal(container.findByClass('sc-wr-diff')?.textContent, '+24 -6')
   })
+
+  it('discovers and renders paired remote repos via --environment without local git or fake +0 -0', async () => {
+    const cliCalls: Array<readonly string[]> = []
+    let gitCalled = false
+    const scope = makeScope({
+      workspaceId: 'identity:wt2:runtime:env-1:inst-1',
+      workspaceName: 'Worker Remote',
+      workspacePath: null,
+      branch: 'feat/remote-branch',
+      hostId: 'runtime:env-1',
+      hostLabel: 'RemoteBox',
+      isRemote: true,
+      hostConfirmedLocal: false,
+      environmentId: 'env-1',
+      worktreeSelector: 'identity:wt2:local:inst-1'
+    })
+
+    const collector = createWorkspaceReposCollector({
+      discoverRepos: (s, opts) =>
+        discoverWorkspaceRepos(s, {
+          ...opts,
+          runOrcaJson: async <T>(args: readonly string[]) => {
+            cliCalls.push(args)
+            return {
+              ok: true,
+              result: {
+                worktree: {
+                  id: 'repo-1::/remote/ws/main-repo',
+                  identity: { key: 'wt2:local:inst-1' },
+                  path: '/remote/ws/main-repo',
+                  branch: 'refs/heads/feat/remote-branch',
+                  taskFolderMembers: [
+                    {
+                      memberId: 'm-1',
+                      displayName: 'main-repo',
+                      kind: 'git',
+                      checkoutPath: '/remote/ws/main-repo',
+                      branch: 'feat/remote-branch'
+                    },
+                    {
+                      memberId: 'm-2',
+                      displayName: 'extra-plugin',
+                      kind: 'git',
+                      checkoutPath: '/remote/ws/extra-plugin',
+                      branch: 'main'
+                    }
+                  ]
+                }
+              }
+            } as T
+          }
+        }),
+      inspectRepo: async () => {
+        gitCalled = true
+        throw new Error('must not run local git for remote workspace')
+      },
+      isAdditionalExpanded: () => true
+    })
+
+    const res = await collector.collect(makeCollectContext(scope))
+    assert.equal(gitCalled, false)
+    assert.deepEqual(cliCalls[0], [
+      'worktree',
+      'show',
+      '--worktree',
+      'identity:wt2:local:inst-1',
+      '--json',
+      '--environment',
+      'env-1'
+    ])
+    assert.equal(res.status, 'ready')
+    assert.equal(res.data?.totalCount, 2)
+    assert.equal(res.data?.primary?.name, 'main-repo')
+    assert.equal(res.data?.primary?.branchLabel, 'feat/remote-branch')
+    assert.equal(res.data?.primary?.hasLocalGit, false)
+    assert.equal(res.data?.additional[0]?.name, 'extra-plugin')
+
+    const container = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: makeFakeDocument() }).render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'workspace-repos',
+        status: 'ready',
+        scopeKey: scope.scopeKey,
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: res.data!
+      },
+      {
+        openExternal: async () => ({ opened: true }),
+        requestRefresh: async () => {},
+        getStorage: async () => null,
+        setStorage: async () => {}
+      }
+    )
+
+    // Renders real repos & branches, omits local Source Control button and omits fake diff/sync rows.
+    assert.equal(container.findByClass('sc-wr-remote-note'), null)
+    assert.equal(container.findAllByClass('sc-wr-repo').length, 2)
+    assert.equal(container.findByClass('sc-wr-name-btn'), null)
+    assert.equal(container.findByClass('sc-wr-metrics-btn'), null)
+    assert.equal(container.findByClass('sc-wr-branch')?.textContent, 'feat/remote-branch')
+  })
 })

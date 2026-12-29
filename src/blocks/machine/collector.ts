@@ -15,11 +15,16 @@ import type {
   BlockCollectResult,
   BlockCollector
 } from '../../core/block-contract.ts'
+import {
+  runOrcaJson as defaultRunOrcaJson,
+  withEnvironmentArgs
+} from '../../core/orca-cli.ts'
 import { HostHistoryStore, type HostHistoryStorageAdapter } from './history-store.ts'
 import {
   DEFAULT_MIN_CPU_ELAPSED_MS,
   DEFAULT_VITAL_COMMAND_TIMEOUT_MS,
   UNAVAILABLE_METRIC,
+  buildBytesMetricBar,
   defaultStatDev,
   readStaticHostChipInfo,
   sampleLocalVitals,
@@ -49,7 +54,24 @@ export interface MachineCollectorOptions {
   readonly readChipInfo?: () => Promise<HostChipInfo | null>
   readonly historyStore?: HostHistoryStore
   readonly historyStorage?: HostHistoryStorageAdapter
+  readonly runOrcaJson?: <T>(
+    args: readonly string[],
+    opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+  ) => Promise<T>
   readonly now?: () => number
+}
+
+interface RemoteDiagnosticsMemoryResponse {
+  readonly ok?: unknown
+  readonly result?: {
+    readonly host?: {
+      readonly totalMemory?: unknown
+      readonly usedMemory?: unknown
+      readonly memoryUsagePercent?: unknown
+      readonly cpuCoreCount?: unknown
+      readonly loadAverage1m?: unknown
+    }
+  }
 }
 
 function formatMetricLabel(kind: MachineMetricKind): string {
@@ -66,7 +88,7 @@ function formatMetricLabel(kind: MachineMetricKind): string {
 }
 
 function buildHostIdentityKey(ctx: BlockCollectContext): string {
-  return `${ctx.scope.isRemote ? '1' : '0'}::${ctx.scope.hostConfirmedLocal ? '1' : '0'}::${ctx.scope.hostLabel}`
+  return `${ctx.scope.isRemote ? '1' : '0'}::${ctx.scope.hostConfirmedLocal ? '1' : '0'}::${ctx.scope.environmentId ?? ''}::${ctx.scope.hostLabel}`
 }
 
 function buildVolumeKey(targetPath: string, statDevFn: (filePath: string) => number | null): string {
@@ -108,7 +130,11 @@ export function createMachineCollector(
   let cachedSampledAt: number | null = null
   let cachedHostIdentityKey: string | null = null
   let cachedVolumeKey: string | null = null
+  let remoteCachedResult: BlockCollectResult<MachineBlockData> | null = null
+  let remoteCachedSampledAt: number | null = null
+  let remoteCachedHostKey: string | null = null
   let lastSeenHostIdentityKey: string | null = null
+  const runOrcaJsonFn = options.runOrcaJson ?? defaultRunOrcaJson
 
   // Decoupled from per-collect AbortSignal so rapid scope switches during startup
   // cannot abort sysctl/ioreg and permanently poison the static chip info cache.
@@ -188,11 +214,127 @@ export function createMachineCollector(
 
       if (ctx.scope.isRemote || !ctx.scope.hostConfirmedLocal) {
         lastSeenHostIdentityKey = hostIdentityKey
+        const envId = ctx.scope.environmentId?.trim() ?? ''
+        if (!envId) {
+          return {
+            status: 'ready',
+            data: {
+              state: 'remote-unavailable',
+              hostLabel: ctx.scope.hostLabel,
+              isRemoteHost: true,
+              supportsHistory: false,
+              cpu: UNAVAILABLE_METRIC,
+              gpu: UNAVAILABLE_METRIC,
+              memory: UNAVAILABLE_METRIC,
+              disk: UNAVAILABLE_METRIC,
+              chip: null,
+              history: null,
+              diskVolumeKey: null,
+              loadAvg: null,
+              sampledAt: currentTime
+            }
+          }
+        }
+
+        const remoteCacheFresh =
+          !ctx.manual &&
+          remoteCachedResult !== null &&
+          remoteCachedSampledAt !== null &&
+          remoteCachedHostKey === hostIdentityKey &&
+          currentTime >= remoteCachedSampledAt &&
+          currentTime - remoteCachedSampledAt < pollIntervalMs
+        if (remoteCacheFresh && remoteCachedResult !== null) {
+          return remoteCachedResult
+        }
+
+        try {
+          const resp = await runOrcaJsonFn<RemoteDiagnosticsMemoryResponse>(
+            withEnvironmentArgs(['diagnostics', 'memory', '--json'], envId),
+            {
+              timeoutMs: Math.min(2_500, options.timeoutMs ?? MACHINE_COLLECTOR_TIMEOUT_MS),
+              signal: ctx.signal
+            }
+          )
+          const hostObj = resp?.ok !== false ? resp?.result?.host : undefined
+          const totalMem =
+            typeof hostObj?.totalMemory === 'number' && Number.isFinite(hostObj.totalMemory)
+              ? hostObj.totalMemory
+              : null
+          const usedMem =
+            typeof hostObj?.usedMemory === 'number' && Number.isFinite(hostObj.usedMemory)
+              ? hostObj.usedMemory
+              : null
+          const memPct =
+            typeof hostObj?.memoryUsagePercent === 'number' &&
+            Number.isFinite(hostObj.memoryUsagePercent)
+              ? hostObj.memoryUsagePercent
+              : null
+          const cores =
+            typeof hostObj?.cpuCoreCount === 'number' &&
+            Number.isFinite(hostObj.cpuCoreCount) &&
+            hostObj.cpuCoreCount > 0
+              ? Math.round(hostObj.cpuCoreCount)
+              : null
+          const load1m =
+            typeof hostObj?.loadAverage1m === 'number' && Number.isFinite(hostObj.loadAverage1m)
+              ? hostObj.loadAverage1m
+              : null
+
+          const memoryMetric =
+            totalMem !== null && usedMem !== null
+              ? buildBytesMetricBar(usedMem, totalMem, memPct)
+              : UNAVAILABLE_METRIC
+
+          if (memoryMetric.available || cores !== null || load1m !== null) {
+            const chip: HostChipInfo | null =
+              cores !== null
+                ? {
+                    brand: null,
+                    summary: `${cores}C`,
+                    detail: `${cores} CPU cores`,
+                    cpuCores: cores,
+                    perfCores: null,
+                    effCores: null,
+                    gpuCores: null,
+                    arch: 'remote'
+                  }
+                : null
+            const result: BlockCollectResult<MachineBlockData> = {
+              status: 'ready',
+              data: {
+                state: 'local',
+                hostLabel: ctx.scope.hostLabel,
+                isRemoteHost: true,
+                supportsHistory: false,
+                cpu: UNAVAILABLE_METRIC,
+                gpu: UNAVAILABLE_METRIC,
+                memory: memoryMetric,
+                disk: UNAVAILABLE_METRIC,
+                chip,
+                history: null,
+                diskVolumeKey: null,
+                loadAvg: load1m !== null ? [load1m] : null,
+                sampledAt: currentTime
+              }
+            }
+            if (!ctx.signal.aborted) {
+              remoteCachedResult = result
+              remoteCachedSampledAt = currentTime
+              remoteCachedHostKey = hostIdentityKey
+            }
+            return result
+          }
+        } catch {
+          // Fall through to quiet remote-unavailable notice when paired host is offline.
+        }
+
         return {
           status: 'ready',
           data: {
             state: 'remote-unavailable',
             hostLabel: ctx.scope.hostLabel,
+            isRemoteHost: true,
+            supportsHistory: false,
             cpu: UNAVAILABLE_METRIC,
             gpu: UNAVAILABLE_METRIC,
             memory: UNAVAILABLE_METRIC,

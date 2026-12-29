@@ -56,6 +56,7 @@ orca-summary-card/
 │   │   ├── scheduler.ts                       # 双频调度、ui.presence 存活休眠与空闲退避
 │   │   ├── ipc.ts                             # Worker ↔ Panel 契约（getAll 内存读 + 分区块推送 + 交互动作）
 │   │   ├── orca-cli.ts                        # 安全只读子进程池（并发上限、PATH 探测、禁 Git 写锁/联网）
+│   │   ├── remote-workspace-resolver.ts       # 本机只读远端配对环境与激活对话页解析器
 │   │   ├── sqlite-readonly.ts                 # 动态 node:sqlite、db+wal 双指纹与活跃 Profile 路径解析
 │   │   └── github-cache.ts                    # 共享批量 GraphQL 异步缓存、分支 PR 持久化与离线退避
 │   ├── blocks/                                # 7 块独立积木
@@ -117,6 +118,7 @@ orca-summary-card/
     │   ├── fault-isolator.test.ts
     │   ├── scheduler.test.ts
     │   ├── orca-cli.test.ts
+    │   ├── remote-workspace-resolver.test.ts
     │   ├── sqlite-readonly.test.ts
     │   ├── ipc-integration.test.ts
     │   └── github-cache.test.ts

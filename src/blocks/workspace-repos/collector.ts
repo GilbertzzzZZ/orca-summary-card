@@ -176,6 +176,43 @@ function touchSlugCache(
   }
 }
 
+function cleanRemoteBranchName(raw: string | null | undefined): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed) {
+    return ''
+  }
+  return trimmed.replace(/^refs\/heads\//, '')
+}
+
+function makeRemoteRepoEntry(repo: DiscoveredRepo, fallbackBranch: string | null): RepoEntryStatus {
+  const branchFull = cleanRemoteBranchName(repo.branch) || cleanRemoteBranchName(fallbackBranch)
+  const shortHead =
+    typeof repo.head === 'string' && repo.head.trim().length >= 7
+      ? repo.head.trim().slice(0, 7)
+      : null
+  const isDetached = !branchFull && Boolean(shortHead)
+  const branchLabel = branchFull || (shortHead ? `HEAD@${shortHead}` : 'unknown')
+  return {
+    repoId: repo.id,
+    name: repo.name,
+    isPrimary: repo.isPrimary,
+    collected: true,
+    branchLabel,
+    branchFull,
+    isDetached,
+    isDefaultBranch: false,
+    baseRef: null,
+    ahead: null,
+    behind: null,
+    additions: null,
+    deletions: null,
+    changedFiles: null,
+    diffBaselineLabel: null,
+    workingTree: null,
+    hasLocalGit: false
+  }
+}
+
 export function createWorkspaceReposCollector(
   options: WorkspaceReposCollectorOptions = {}
 ): BlockCollector<WorkspaceReposBlockData> {
@@ -240,7 +277,8 @@ export function createWorkspaceReposCollector(
         }
       }
 
-      if (scope.isRemote || !scope.hostConfirmedLocal) {
+      const canInspectLocalGit = scope.hostConfirmedLocal && !scope.isRemote
+      if (!canInspectLocalGit && !scope.environmentId) {
         return {
           status: 'ready',
           data: {
@@ -259,7 +297,7 @@ export function createWorkspaceReposCollector(
         }
       }
 
-      if (!scope.workspacePath) {
+      if (canInspectLocalGit && !scope.workspacePath) {
         if (scope.workspaceName) {
           return {
             status: 'ready',
@@ -282,7 +320,9 @@ export function createWorkspaceReposCollector(
         }
       }
 
-      const cacheKey = `${scope.workspaceId}::${scope.workspacePath}`
+      const cacheKey = canInspectLocalGit
+        ? `${scope.workspaceId}::${scope.workspacePath}`
+        : `remote::${scope.environmentId ?? ''}::${scope.worktreeSelector ?? scope.workspaceId}`
       const currentMs = now()
       let repos: readonly DiscoveredRepo[]
       const canUseCache =
@@ -291,14 +331,14 @@ export function createWorkspaceReposCollector(
         discoveryCache !== null &&
         discoveryCache.key === cacheKey &&
         currentMs - discoveryCache.cachedAt < discoveryCacheTtlMs &&
-        discoveryCache.repos.every((repo) => validateCachedRepo(repo))
+        (!canInspectLocalGit || discoveryCache.repos.every((repo) => validateCachedRepo(repo)))
       if (canUseCache && discoveryCache !== null) {
         repos = discoveryCache.repos
       } else {
         discoveryCache = null
         slugCache.clear()
         repos = await discoverRepos(scope, { signal })
-        if (!signal.aborted && discoveryCacheTtlMs > 0) {
+        if (!signal.aborted && discoveryCacheTtlMs > 0 && (canInspectLocalGit || repos.length > 0)) {
           discoveryCache = {
             key: cacheKey,
             repos,
@@ -313,6 +353,24 @@ export function createWorkspaceReposCollector(
             options.registerBranchTargets(scope.workspaceId, [])
           } catch {
             // Registration failure must not break local Git status.
+          }
+        }
+        if (!canInspectLocalGit) {
+          return {
+            status: 'ready',
+            data: {
+              workspaceId: scope.workspaceId,
+              workspaceName: scope.workspaceName,
+              chatTitle: null,
+              sessionId: null,
+              agent: null,
+              totalCount: 0,
+              primary: null,
+              additional: [],
+              additionalExpanded: false,
+              isRemote: true,
+              remoteNote: 'Local repository inspection unavailable for remote workspace'
+            }
           }
         }
         if (scope.workspaceName) {
@@ -339,6 +397,26 @@ export function createWorkspaceReposCollector(
 
       const primaryRepo = repos.find((repo) => repo.isPrimary) ?? repos[0]!
       const additionalRepos = repos.filter((repo) => repo !== primaryRepo)
+
+      if (!canInspectLocalGit) {
+        const additionalExpanded = options.isAdditionalExpanded?.(scope.workspaceId) ?? false
+        const primaryEntry = makeRemoteRepoEntry(primaryRepo, scope.branch)
+        const additionalEntries = additionalRepos.map((repo) => makeRemoteRepoEntry(repo, null))
+        return {
+          status: 'ready',
+          data: {
+            workspaceId: scope.workspaceId,
+            workspaceName: scope.workspaceName,
+            chatTitle: scope.sessionTitle,
+            sessionId: scope.sessionId,
+            agent: scope.agent,
+            totalCount: repos.length,
+            primary: primaryEntry,
+            additional: additionalEntries,
+            additionalExpanded
+          }
+        }
+      }
 
       let primaryEntry: RepoEntryStatus
       try {
