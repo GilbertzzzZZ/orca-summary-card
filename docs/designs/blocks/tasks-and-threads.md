@@ -34,7 +34,7 @@ status: active
   - 当前 thread 以实心圆点 `●` 与 `(Now)` 高亮定位。
   - 向下从当前 thread 出发递归展示同工作区派发子线程（多轮 follow-up 按 `assignee_orca_session_id` 去重）与会话内子代理，附状态圆点与状态词。
   - **连接线视觉增强（2026-12-29 确认）**：显著增强树形竖线对比度，并为每个子节点与折叠按钮补齐清晰的 **横向连接线**（`├─` / `└─` 形态的 CSS 伪元素或 SVG 连线），避免只剩极淡竖线导致层级难以辨认。
-  - **点击跳转与行尾功能按钮（2026-12-29 确认）**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转，行尾悬停露出轻量 SVG 图标按钮 `Resume`（调用 `agent.resume` 在当前工作区恢复打开）与 `Resume in new worktree`（调用 `workspace.create` + `agent.resume` 在新 worktree 中恢复），插件清单相应新增 `agent:launch` 与 `workspace:write` 权限。
+  - **点击跳转与行尾功能按钮（2026-12-29 确认）**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转，行尾悬停露出轻量 SVG 图标按钮 `Resume`（使用 Provider 原生 `resumeSessionId` 调用 `agent.resume` 在当前工作区恢复打开）与 `Resume in new worktree`（仅 Git 项目可用，前置检查运行状态后调用 `workspace.create` + `agent.resume` 在新 worktree 中恢复），插件清单相应新增 `agent:launch`、`workspace:write` 与 `workspace:create` 权限。
   - **子项折叠规则**：进行中或等待中（含后代仍活跃）的子线程/子代理默认展开置顶；已完成（`done` 且无活跃后代）的历史子线程默认折叠在底部紧凑按钮中（如 `Show N completed` / `Hide completed`），防止派发过大量历史子线程的主线程撑爆侧栏。
   - 向上祖先展示：当前处于第 1 层时直接作为树根；处于第 2–3 层时完整展示 `Root → Parent → Current`；处于第 4 层及以上时保留根祖先与直接父级，中间层折叠为 `... (N ancestors, click to expand)`，点击可展开完整祖先链。
 - 既无同工作区父级也无子线程/子代理时，下组整组自动隐藏。
@@ -44,16 +44,16 @@ status: active
 
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
-| 同工作区 `Side chats` 列表与状态 | 仅呈现 · 直接调用 | Host API `agents.list` + 事件 `agent.status.changed` | 官方推送，最多返回 50 条；配合 `agent_session_records_adopted_native` 索引映射原生会话 ID 并严格排除当前与同工作区家族树成员 |
+| 同工作区 `Side chats` 列表、状态与 `Fork` 标记 | 仅呈现 + 补充开发 | Host API `agents.list` + 事件 `agent.status.changed` + `agent_session_records`（`adopted_native_id` 索引） | 官方推送，最多返回 50 条；配合 `agent_session_records_adopted_native` 索引映射原生会话 ID，严格排除当前与同工作区派发树成员，并为 `forkedFrom` 分叉对话标注 `Fork` 标签与来源标题 |
 | `Current Task` 步骤摘要（对标 Orca 原生 `Tasks` 栏） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `agent-session-domain.db`（`journal_chat_state` + `journal_items`） | **已核实未暴露**：官方 Host API 无此字段，`orca agent read --json` 裁掉了工具参数；须统一约束 `epoch`、`hidden=0`、`root=1`、`sequence > context_boundary` 读取 `tool-call`（`todowrite`/`update_plan`/`update_steps`）与 `status` 计划帧（Codex `notification:turn/plan/updated`、Antigravity `plan`/`plan_update`/`plan_removed`），按 `(sequence, sequence_index, ordinal)` 顺序回放并处理失败调用、清除与截断帧 |
-| `Thread Tree` 祖先链与子孙关系（已确认范围） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `orchestration.db`（`dispatch_contexts` + `worker_dispatches` + `tasks`）与 `agent-session-domain.db`（`agent_session_records`、`journal_item_subagent_names`、`journal_items`） | 仅限当前工作区内（按 `worktree_id` / `location.workspaceId` 严格过滤），融合同工作区 `worker-start` 派发父子线程、`forkedFrom` 分叉线程与会话内子代理；每个会话内子代理按 `subagent_id` 读取对应独立块状态，无法确认时显示 `unknown` |
+| `Thread Tree` 祖先链与子孙关系（已确认范围） | 功能 + 呈现 · 补充开发 | 共享 `sqlite-readonly.ts` 只读 `orchestration.db`（`dispatch_contexts` + `worker_dispatches` + `tasks`）与 `agent-session-domain.db`（`agent_session_records`、`journal_item_subagent_names`、`journal_items`） | 仅限当前工作区内（按 `worktree_id` / `location.workspaceId` 严格过滤），仅融合同工作区 `worker-start` 派发父子线程与会话内子代理（不再混入 `forkedFrom`）；并从 `adopted_native_id` 解析 `resumeSessionId` 供恢复按钮使用；每个会话内子代理按 `subagent_id` 读取对应独立块状态，无法确认时显示 `unknown` |
 
 ## 性能与维护损耗评估（原则 2）
 
 - **严禁全表扫描与精确索引约定**：
   - `Current Task` 两步索引查：（1）主键查 `journal_chat_state` 取 `epoch` 与 `context_boundary`；（2）两类查询统一约束 `(session_id, epoch, hidden=0, root=1, sequence > context_boundary)` 分别读取 `tool-call` 与 `status` 计划帧，按 `(sequence, sequence_index, ordinal)` 排序回放并施加单次读取行数（≤ 200 行）与字节（≤ 512 KiB）预算，超限标示摘要不完整；以 `EXPLAIN QUERY PLAN` 实测确认走索引（验收上限 < 10 ms）。
   - `Thread Tree` 编排派发查询只读本机 `orchestration.db`（独立 `.db` + `-wal` 双指纹缓存与 `readOnly: true`），通过 `PRAGMA index_list` 验证原生索引 `idx_dispatch_assignee_orca_session_id` 与 `idx_dispatch_creator_orca_session_id` 存在后以 `INDEXED BY` 定向查询，单次受有界行数/字节预算限制，缺库或结构变化时零报错静默跳过。
-  - `Thread Tree` 分叉祖先链按 `session_id` 主键逐级向上查（O(深度)，每步约 0.02 ms）；**禁止在切换 thread 时全表扫描 `agent_session_records`**，分叉子孙采用有上限的后台低频增量索引缓存，超上限时诚实提示截断。
+  - `Side chats` 的 `Fork` 标签与 `Thread Tree` 节点的原生 `resumeSessionId` 均仅按 `adopted_native_id` 索引或 `session_id` 主键定向查询（零全表扫描），超上限时安全省略标记。
   - 会话内子代理按 `(session_id, epoch, ...)` 走 `journal_item_subagent_names` 与 `journal_items_producer_parent` 索引，按子代理标识独立解析各子代理块状态，无法区分时显示 `unknown`；同样受单次行/字节同步读取预算约束。
   - WAL 指纹统一由 `sqlite-readonly.ts` 同时校验 `.db` + `.db-wal`，并随 `ui.presence` 面板关闭自动休眠。
 - **诚实口径与降级预案**：
@@ -63,18 +63,20 @@ status: active
 
 - 区块 4 内部拆为三个互不阻塞的子采集器：`side-chats`（官方 API）、`current-task`（DB 索引查询）、`thread-tree`（DB 主键与有界缓存查询）。
 - 任一子采集器报错、超体积或表结构不兼容，仅隐藏或降级该子部分，并设循环引用深度保护（上限 16 层）防损坏数据死循环。
-- 远程工作区无法读取远端 `agent-session-domain.db` 时，自动仅保留官方接口可达的 `Side chats`，不报误导性错误。
+- 远程工作区无法读取远端 `agent-session-domain.db` 或 `agents.list({ workspaceId })` 返回 `selector_not_found` 时，先尝试无参 `agents.list()`，仍为空时安静隐藏，绝不报红错。
 
 ## 状态示意
 
 ```text
-# 第 3 层常规态（上组 + 分隔符 + 下组）
+# 第 3 层常规态（Current Task 默认展开 + SVG 图标 + Side chats Fork 标签 + 清晰树线）
 +--------------------------------------------------+
 | TASKS & SIDE CHATS                               |
-| Current Task                               2/4 > |
-| > Align quota bar and repo row layout            |
+| Current Task                         2/4 ▾ <list>|
+|   <check> Align quota bar layout                 |
+|   <play>  Refine thread tree lines               |
+|   <dot>   Add GPU meter bar                      |
 | Side chats                                       |
-|   (o) docs-sync                            Done  |
+|   (o) docs-sync [Fork]                     Done  |
 |   (*) research-orca-api                 Working  |
 | - - - - - - - - - - - - - - - - - - - - - - - -  |
 | THREAD TREE (L3)                                 |

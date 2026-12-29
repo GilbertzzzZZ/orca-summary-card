@@ -115,7 +115,7 @@ Status Bar:  [Quota 46%]  [Waiting 2]                 <- 区块 7：底栏最紧
    - **区块 1（Context）**：原顶部环境身份行拆迁至 `Host` 与 `Workspace Repos`，本区块移至 `Quota` 上方并重定义为对话上下文窗口与 Token 指标展示，数据来源采用纯复用本机 `agent-session-domain.db`（覆盖上下文占用、自动压缩阈值、Input/Output/Cache 摘要及点击展开原生分类明细）。
    - **区块 2（Workspace Repos）**：承接原顶部 `Workspace` 与 `Chat` 身份信息；游离 HEAD 采用 `HEAD@<短SHA>`；第二行非默认分支且展开仓库复用共享缓存显示分支 PR；增删行数默认显示绿色 `+N` 与红色 `-M`；附加仓库展开时与主仓库平级显示、不缩进。
    - **区块 3（Issues & PRs）**：按 `createdAt` 倒序排列，未关闭项默认展开、已关闭/已合并项默认底部折叠；单行布局为状态图标标签 → 标题前固定宽度 `#N` → 截断标题 → 右侧评论数（矢量图标 + 数量），PR 行同时保留精简 CI 状态。
-   - **区块 4（Tasks & Threads）**：`Current Task` 默认展开且步骤状态改用 SVG 图标；`forkedFrom` 分叉对话保留在平级 `Side chats` 并加 `Fork` 标签；`Thread Tree` 只表达同工作区派发与会话内子代理，增强竖线与横向连接线；活跃子线程点击 `terminal.focus` 跳转，行尾悬停提供 `Resume` 与 `Resume in new worktree`（新增 `agent:launch` 与 `workspace:write` 权限）。
+   - **区块 4（Tasks & Threads）**：`Current Task` 默认展开且步骤状态改用 SVG 图标；`forkedFrom` 分叉对话保留在平级 `Side chats` 并加 `Fork` 标签；`Thread Tree` 只表达同工作区派发与会话内子代理，增强竖线与横向连接线；活跃子线程点击 `terminal.focus` 跳转，行尾悬停提供 `Resume` 与 `Resume in new worktree`（新增 `agent:launch`、`workspace:write` 与 `workspace:create` 权限）。
    - **区块 5（Quota）**：默认处于「剩余」模式并透传 Orca 原生 14 家 Provider；显示轻量矢量 Provider 图标；账号显示完整不截断邮箱域名；窗口固定 `5H` 在上、`7D` 在下且大写；右侧百分比与时间剩余各自定宽垂直对齐；时间单位 `D`、`H` 大写，`m` 小写。
    - **区块 6（Host，原 Machine）**：区块标题改名为 `HOST` 并承接原 `Host` 名称；紧凑副标题展示芯片信息（如 `Apple M4 · 10C (4P+6E) / 10G`）；修复微窗口导致的 CPU 虚高缺陷；在 `CPU` 下方增加 `GPU` 占比；数值斜杠 `/` 前后留空格且定宽对齐；点击展开每条进度条下方趋势图，历史数据存放在 Worker 纯内存环形缓冲区（保留 30 至 60 分钟）。
    - **区块 7（Status Bar）**：底部状态栏采用「最紧张额度 + 等待回复数」。

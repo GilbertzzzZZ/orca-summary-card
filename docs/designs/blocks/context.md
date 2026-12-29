@@ -27,12 +27,11 @@ status: active
 | 数据项 | 分类 | Orca 现成来源 | 说明 |
 | --- | --- | --- | --- |
 | 当前活跃 thread 的 `sessionId`、模型与推理档位 | 仅呈现 · 补充开发 | 底座 `context-bus.ts` + `agent_session_records`（`options`） | 沿用现有 `profile-state.db` 与 `agent-session-domain.db` 只读链路 |
-| 上下文窗口占用、压缩阈值与分类占比 | 功能 + 呈现 · 补充开发 | 本机 `agent-session-domain.db` 的 `journal_items`（`context_window = 1` 行的 `body.contextUsage`） | 本机实测已确认：Claude 含完整 `usedTokens`、`windowTokens`、`autoCompactAtTokens` 与 `categories`（含 `deferred` 项）；Codex 含 `usedTokens`、`windowTokens`、`percentage` 与 `durationMs`；Antigravity 含 `usage`（`inputTokens`、`cacheReadInputTokens`、`cacheCreationInputTokens`、`outputTokens`）与 `window.tokens` |
-| 实时输出速率（`tok/s`）与跨会话多日累计（方案 B 可选） | 功能 + 呈现 · 必须自研 | 本机各 CLI 原生 transcript 增量读取（参考 `Session Cockpit`） | 仅在用户选择方案 B 时启用，须评估增量扫描开销与跨版本维护风险 |
+| 上下文窗口占用、压缩阈值与分类占比 | 功能 + 呈现 · 补充开发 | 本机 `agent-session-domain.db` 的 `journal_items`（走 `INDEXED BY journal_items_kind` 读取最新 `kind = 'turn'` 的 `body.contextUsage` 与 `body.durationMs`） | 本机实测已确认：Claude 含完整 `usedTokens`、`windowTokens`、`autoCompactAtTokens` 与 `categories`（含 `free_space` 与 `deferred` 项）；Codex 的 `turn` 行 `context_window = 0` 但 `body.contextUsage.used` 仍完整携带 `usedTokens`、`windowTokens`、`percentage` 与 `body.durationMs`；Antigravity 含 `usage`（`inputTokens`、`cacheReadInputTokens`、`cacheCreationInputTokens`、`outputTokens`）与 `window.tokens` |
 
 ## 性能与维护损耗评估（原则 2）
 
-- **索引与预算约束**：查询 `journal_items` 须按 `(session_id, epoch)` 结合 `context_window = 1` 倒序取最新记录，实测必须走索引且单次读取 < 5 ms；若缺失覆盖索引则限定最近 N 条 `kind = 'turn'` 行并施加行数与字节预算，严禁全表扫描。
+- **索引与预算约束**：验证 `journal_items_kind` 存在后，显式执行 `INDEXED BY journal_items_kind WHERE session_id = ? AND epoch = ? AND hidden = 0 AND kind = 'turn' AND sequence > ? ORDER BY ordinal DESC LIMIT 20`（不加 `context_window = 1` 过滤，避免漏掉 Codex 有效记录与触发临时 B-Tree 排序），施加字节预算并跳过 `used.kind === 'unknown'`，单次读取 < 5 ms，严禁全表扫描。
 - **双指纹与休眠**：复用底座 `sqlite-readonly.ts` 的 `.db` + `.db-wal` 双指纹缓存，并严格绑定 `ui.presence` 面板存活探针，面板隐藏后立即停更。
 - **表结构兼容**：`agent-session-domain.db` 属 Orca 私有结构，字段缺失或运行时无 `node:sqlite` 时软降级隐藏本区块，绝不阻塞插件启动或其他区块。
 
@@ -43,14 +42,14 @@ status: active
 ## 状态示意
 
 ```text
-# 方案 A 收起态（示意）
+# 收起态（示意）
 +--------------------------------------------------+
 | CONTEXT                      145.6k / 700k (21%) |
 | [===|------------------------------------------] |
 | Opus 5.6 · High                  Free 74.5%   ▾  |
 +--------------------------------------------------+
 
-# 方案 A 展开态（Claude 含原生 categories，示意）
+# 展开态（Claude 含原生 categories，示意）
 +--------------------------------------------------+
 | CONTEXT                      145.6k / 700k (21%) |
 | [===|------------------------------------------] |

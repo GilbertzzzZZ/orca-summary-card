@@ -37,12 +37,12 @@ status: active
 | 芯片型号与静态硬件参数 | 功能 + 呈现 · 必须自研 | 启动读一次：macOS `sysctl`（`machdep.cpu.brand_string`、`hw.ncpu`、`hw.perflevel0/1.physicalcpu`）+ `ioreg`（`gpu-core-count`）；Linux/Windows 回退 `os.cpus()` | 单次约 12 ms，启动缓存终身复用 |
 | 本机 CPU / 内存 / 磁盘 | 功能 + 呈现 · 必须自研 | Node 内置 `os.cpus()` + macOS `vm_stat` / `df -k`（Linux `/proc/meminfo`） | Orca 无系统资源接口，本机原生读取极轻量 |
 | 本机 GPU 占比 | 功能 + 呈现 · 必须自研 | macOS Apple Silicon：`ioreg -r -d 1 -w 0 -c IOAccelerator` 解析 `PerformanceStatistics["Device Utilization %"]`；其他平台按需探测或降级 | 本机实测约 14.7 ms、无需 root 权限 |
-| 远程机器 CPU / GPU / 内存 / 磁盘 | 暂缓（待远程策略确认） | 无 | 避免 SSH 建连与远端代理的维护及性能开销 |
+| 远程机器 CPU / GPU / 内存 / 磁盘 | 已裁剪（安静降级） | 无 | 避免 SSH 建连与远端代理的维护及性能开销，远程仅展示已解析主机名与单行降级文案 |
 
 ## 性能与维护损耗评估（原则 2）
 
 - **本机实测耗时与验收预算**：`os.cpus()` / `os.totalmem()` < 0.1 ms；macOS `vm_stat` 约 2.4 ms；`df -k` 约 6.6 ms；`ioreg IOAccelerator` 约 14.7 ms；整组本机采样实测约 24 ms（验收上限 < 40 ms）。静态芯片信息仅启动读一次（约 12 ms）。
-- **休眠与并发控制**：采用 5–10 秒采样周期，完全绑定底座 `ui.presence` 存活探针，面板隐藏关闭后立即停表（若选方案 A/B 历史趋势，需确认面板关闭时是否停止采样或降频采样）；短时子进程与区块 2 共用底座全局子进程并发池（总上限 3）。
+- **休眠与并发控制**：采用 8 秒固定采样周期，完全绑定底座 `ui.presence` 存活探针，面板隐藏关闭后立即停表（同步停止向纯内存环形缓冲区追加点位）；短时子进程与区块 2 共用底座全局子进程并发池（总上限 3）。
 
 ## 独立故障隔离边界（原则 3）
 

@@ -38,9 +38,9 @@ status: active
   2. **每次推送全量拆除重建 DOM**：`PanelShell.renderBlock` 每次收到快照都执行 `clearChildren(elements.body)`，哪怕只有时间戳变化也整块销毁再重建，导致进度条无法平滑过渡、滚动位置与 hover 态频繁丢失。
   3. **瞬时降级横幅撑开高度**：例如 `Host` 区块休眠唤醒后首帧因旧 CPU 基线过期返回 `CPU unavailable` 黄色横幅，8 秒后恢复正常又撤掉横幅，引发整页高度跳变。
 - **已确定优化方案**：
-  - **Stale-While-Revalidate 作用域切换**：切换 thread 时保留上一帧渲染结构与高度（必要时仅给陈旧区块加极轻透明度过渡），待新 `generation` 快照返回后再就地替换；仅当新作用域确认无数据时才隐藏区块。
-  - **数据指纹去重**：跳过仅 `sampledAt` / `fetchedAt` 变化而展示数据完全一致的快照重绘。
-  - **原地 DOM 增量更新**：高频刷新区块（`Host` 进度条与趋势图、`Context` 进度条、`Quota` 进度条与倒计时）复用既有 DOM 节点，只增量更新文本、宽度与属性，使 `transition` 平滑生效且不丢焦点与滚动位置。
+  - **Stale-While-Revalidate 作用域切换**：切换 thread 时保留上一帧渲染结构与高度，同时给陈旧区块加 `data-stale="true"` 与禁用指针交互（`pointer-events: none`）并配 4 秒兜底清理定时器，且所有写操作 IPC 携带 `(expectedGeneration, targetWorkspaceId)` 由 Worker 校验通过后执行，防止跨工作区误操作或熔断区块长期残留。
+  - **数据指纹去重**：同作用域下跳过仅 `sampledAt` / `fetchedAt` 变化而展示数据完全一致的快照重绘；命中去重时仍清除 `data-stale` 并更新渲染印记，跨 `scopeKey` 切换绝不跳过。
+  - **原地 DOM 增量更新**：仅在前后状态均为 `ready` 时允许走 `view.patch()`（与 `render()` 共享同一 Error Boundary），高频刷新区块复用既有 DOM 节点只增量更新文本、宽度与属性，状态在 `degraded` 与 `ready` 间切换时走完整渲染确保横幅不残留。
   - **消除可避免的瞬时横幅**：唤醒首帧沿用稳定基线或静默等待有效窗口，不在正常周期内闪现临时警告框。
 
 ## 整体交互设计矩阵（已确定）
@@ -52,7 +52,7 @@ status: active
 - **`[PR #N]` 按钮**：同步调用 `shell.openExternal` 在默认浏览器打开对应 PR。
 - **`Additional Repos (N)` 分组头**：点击原地展开或收起附加仓库列表并持久化折叠状态。
 - **`Chat` 标题行**：点击复制当前 thread 标题或会话标识，悬停显示完整标题与 Agent 类型。
-- **仓库名 / 分支名行**：点击仓库行调用 `commands.run('sidebar.sourceControl.toggle')` 切到 Orca 原生 Source Control 面板（零新增写权限），点击分支名复制分支名称。
+- **仓库名 / 分支名行**：点击仓库行调用 `commands.run('sidebar.sourceControl.toggle')` 切到 Orca 原生 Source Control 面板（复用已声明的 `workspace:write` 权限），点击分支名复制分支名称。
 
 ### 2. Issues & PRs
 
@@ -62,9 +62,9 @@ status: active
 
 ### 3. Tasks & Threads
 
-- **`Current Task` 标题行与原生视图按钮**：默认展开，点击标题行收起或重新展开步骤清单；行尾提供轻量 SVG 图标按钮，点击调用 `commands.run('view.tasks')` 打开 Orca 原生 Tasks 面板（零新增写权限）。
+- **`Current Task` 标题行与原生视图按钮**：默认展开，点击标题行收起或重新展开步骤清单；行尾提供轻量 SVG 图标按钮，点击调用 `commands.run('view.tasks')` 打开 Orca 原生 Tasks 面板（复用已声明的 `workspace:write` 权限）。
 - **`Side chats` 列表行**：与 `Thread Tree` 体验统一，存在活跃 `terminalId` 时点击直接 `terminal.focus` 跳转过去，已关闭对话行尾悬停提供 `Resume`。
-- **`Thread Tree` 节点与操作按钮**：活跃节点点击 `terminal.focus` 聚焦跳转；行尾悬停提供 `Resume`（同工作区恢复）与 `Resume in new worktree`（新建 worktree 并恢复）；已完成子线程与中间祖先支持点击展开/收起。
+- **`Thread Tree` 节点与操作按钮**：活跃节点点击 `terminal.focus` 聚焦跳转；行尾悬停提供 `Resume`（同工作区恢复，依赖 `agent:launch`）与 `Resume in new worktree`（仅 Git 项目可用，依赖 `workspace:create` 与 `agent:launch`）；已完成子线程与中间祖先支持点击展开/收起。
 
 ### 4. Context
 
