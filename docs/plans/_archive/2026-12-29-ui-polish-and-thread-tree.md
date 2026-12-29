@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # Plan: UI Polish & In-Workspace Thread Tree Upgrade
 
-Design: [Summary Card Total Design](../designs/summary-card.md), [Quota](../designs/blocks/quota.md), [Issues & PRs](../designs/blocks/issues-and-prs.md), [Tasks & Threads](../designs/blocks/tasks-and-threads.md)
+Design: [Summary Card Total Design](../../designs/summary-card.md), [Quota](../../designs/blocks/quota.md), [Issues & PRs](../../designs/blocks/issues-and-prs.md), [Tasks & Threads](../../designs/blocks/tasks-and-threads.md)
 Issues: #7, #8, #9, #10
 
 ## Goal
