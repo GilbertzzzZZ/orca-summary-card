@@ -1751,6 +1751,6 @@ select:focus-visible {
 
 .sc-machine .sc-meter-row,
 .sc-host .sc-meter-row {
-  grid-template-columns: 3.625rem minmax(2.5rem, 1fr) auto;
+  grid-template-columns: 3.625rem minmax(2.5rem, 1fr) minmax(8.25rem, auto);
   column-gap: 0.5rem;
 }
