@@ -984,8 +984,9 @@ export async function createWorkerRuntime(
           })) as { focused?: boolean } | null
           const liveScope = bus.getScope()
           if (
-            liveStateTracker.markRead({ terminalId: parsed.terminalId }) &&
-            liveScope.workspaceId === parsed.targetWorkspaceId
+            res?.focused === true &&
+            liveScope.workspaceId === parsed.targetWorkspaceId &&
+            liveStateTracker.markRead({ terminalId: parsed.terminalId })
           ) {
             isolator.patchLatestSnapshot<TasksAndThreadsData>(
               'tasks-and-threads',

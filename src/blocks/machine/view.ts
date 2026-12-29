@@ -850,6 +850,10 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         root.appendChild(group)
       }
 
+      if (supportsHistory) {
+        syncTrendsAllButton(refs)
+      }
+
       container.appendChild(root)
       if (supportsHistory) {
         maybeRefreshExpandedHistory(refs, data)

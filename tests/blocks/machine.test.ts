@@ -1874,5 +1874,102 @@ describe('Block 6: Host view', () => {
     await new Promise((r) => setTimeout(r, 0))
     const chart = container.findOne((el) => el.getAttribute('data-trend-chart') === 'true')!
     assert.ok(!chart.textContent.includes('Peak 99%'))
+
+    // GPU-less full remote host initializes toggle-all aria-expanded="true" when all 3 visible charts are expanded.
+    const noGpuData: MachineBlockData = {
+      ...makeFullRemoteData(1_700_000_010_000),
+      gpu: UNAVAILABLE_METRIC
+    }
+    const containerNoGpu = createRoot()
+    const viewNoGpu = createMachineView({ documentRef: doc })
+    viewNoGpu.render(
+      containerNoGpu as unknown as HTMLElement,
+      makeSnapshot(noGpuData, { scopeKey: 'runtime:env-nogpu::ws::workspace', generation: 3 }),
+      helpers
+    )
+    const allBtnNoGpu = containerNoGpu.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')!
+    allBtnNoGpu.click()
+    assert.equal(allBtnNoGpu.getAttribute('aria-expanded'), 'true')
+    // Re-rendering (fresh DOM) with all 3 visible metrics expanded must initialize aria-expanded="true".
+    viewNoGpu.render(
+      containerNoGpu as unknown as HTMLElement,
+      makeSnapshot(noGpuData, { scopeKey: 'runtime:env-nogpu::ws::workspace', generation: 3 }),
+      helpers
+    )
+    const reRenderedBtn = containerNoGpu.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')!
+    assert.equal(reRenderedBtn.getAttribute('aria-expanded'), 'true')
+  })
+
+  it('protects 28d disk history when last local workspace path disappears during remote sampling and stops remote CLI on panel close', async () => {
+    const bus = new ContextBus('rt-disk-guard')
+    let now = 1_700_000_000_000
+    let statReturnsNull = false
+    let panelActive = true
+    const remoteCliCalls: string[] = []
+    const historyStore = new HostHistoryStore()
+
+    const collector = createMachineCollector({
+      now: () => now,
+      historyStore,
+      isPanelActive: () => panelActive,
+      deps: {
+        statDev: () => (statReturnsNull ? null : 4242)
+      },
+      sampleVitals: async () => ({
+        cpu: { available: true, percent: 20, valueText: '20%' },
+        gpu: { available: true, percent: 10, valueText: '10%' },
+        memory: { available: true, percent: 50, valueText: '8 / 16 GB', totalBytes: 16 * 1024 ** 3 },
+        disk: statReturnsNull
+          ? UNAVAILABLE_METRIC
+          : { available: true, percent: 42, valueText: '420 / 1000 GB', totalBytes: 1000 * 1024 ** 3 },
+        loadAvg: [1, 1, 1],
+        sampledAt: now,
+        cpuSample: { idle: 800, total: 1000, sampledAt: now },
+        failedMetrics: statReturnsNull ? ['disk'] : []
+      }),
+      runOrcaJson: async <T>(args: readonly string[]) => {
+        remoteCliCalls.push(args.join(' '))
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          // Simulate user closing panel while discovery is in flight.
+          panelActive = false
+          return {
+            ok: true,
+            result: { plugins: [{ pluginKey: 'local.summary-card', status: 'running' }] }
+          } as T
+        }
+        throw new Error(`unexpected remote CLI after panel close: ${args.join(' ')}`)
+      }
+    })
+
+    // 1. Local sample seeds disk series at 42% on dev:4242.
+    await collector.collect({
+      scope: makeScope({ workspacePath: '/tmp/ext-vol/repo' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.deepEqual(historyStore.query('10m', now).disk.avg, [42])
+
+    // 2. Switch to remote while local workspace path disappears (statDev -> null, disk unavailable).
+    // Also closes panel mid-discovery -> MUST NOT call plugin logs or diagnostics memory,
+    // AND MUST NOT wipe prior 42% disk history!
+    statReturnsNull = true
+    now += 6_000
+    await collector.collect({
+      scope: makeScope({
+        isRemote: true,
+        hostConfirmedLocal: false,
+        hostId: 'runtime:env-x',
+        hostLabel: 'RemoteX',
+        environmentId: 'env-x'
+      }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+
+    assert.deepEqual(remoteCliCalls, ['plugin list --json --environment env-x'])
+    assert.equal(historyStore.getDiskVolumeKey(), 'dev:4242')
+    assert.equal(historyStore.query('10m', now).disk.avg[0], 42)
   })
 })

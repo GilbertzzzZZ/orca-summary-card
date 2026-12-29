@@ -358,15 +358,17 @@ export function createMachineCollector(
 
     lastLocalSampledAt = sample.sampledAt
 
-    // Cold-start direct remote boot protection: if homedir() resolves to a different
-    // volume than persisted 28-day disk history, omit disk fields so clearDiskSeries()
-    // is never triggered while CPU/GPU/Memory recording and beacon emission continue.
+    // Protect persisted 28-day disk history:
+    // - During remote background sampling, skip disk writes whenever disk failed, volume
+    //   could not be confirmed by device ID (e.g. deleted/unmounted local workspace path),
+    //   or volume differs from persisted history.
+    // - Even on local scopes, never let an unavailable disk probe wipe an existing volume's series.
     const persistedVolumeKey = historyStore.getDiskVolumeKey()
-    const skipDiskWrite =
-      isRemoteBackground &&
-      lastLocalDiskTargetPath === null &&
-      persistedVolumeKey !== null &&
-      volumeKey !== persistedVolumeKey
+    const volumeConfirmedByDev = volumeKey.startsWith('dev:')
+    const volumeDiffers = persistedVolumeKey !== null && volumeKey !== persistedVolumeKey
+    const skipDiskWrite = isRemoteBackground
+      ? !sample.disk.available || !volumeConfirmedByDev || volumeDiffers
+      : !sample.disk.available && volumeDiffers
 
     historyStore.record({
       sampledAt: sample.sampledAt,
@@ -547,13 +549,15 @@ export function createMachineCollector(
         let remoteResult: BlockCollectResult<MachineBlockData> | null = null
 
         // Full tier: read freshest SC_HOST1 log beacon while reserving >= 1.5 s for Basic fallback.
+        const isStillPanelActive = (): boolean => options.isPanelActive?.() !== false
         try {
           const beaconDeadline = deadlineAt - REMOTE_FALLBACK_RESERVE_MS
           const beaconRead = await remoteBeaconReader.read(envId, {
             signal: ctx.signal,
-            deadlineAt: beaconDeadline
+            deadlineAt: beaconDeadline,
+            shouldContinue: isStillPanelActive
           })
-          if (beaconRead.latest) {
+          if (beaconRead.latest && isStillPanelActive()) {
             remoteHistoryRegistry.ingest(envId, beaconRead.samples)
             remoteResult = {
               status: 'ready',
@@ -580,7 +584,8 @@ export function createMachineCollector(
         }
 
         // Basic tier fallback: orca diagnostics memory --environment <envId> --json.
-        if (remoteResult === null && !ctx.signal.aborted) {
+        // Never spawn a new remote CLI call if the panel closed while discovery was in flight.
+        if (remoteResult === null && !ctx.signal.aborted && isStillPanelActive()) {
           try {
             const remainingBudgetMs = Math.max(1, Math.min(2_500, deadlineAt - Date.now()))
             const resp = await runOrcaJsonFn<RemoteDiagnosticsMemoryResponse>(

@@ -1858,6 +1858,10 @@ export function createTasksAndThreadsCollector(
       // Side chats section removed in favor of unified root-anchored workspace Thread Tree.
       const sideChats = null
 
+      if (ctx.signal.aborted) {
+        return { status: 'hidden', data: null }
+      }
+
       if (options.liveStateTracker) {
         if (!subErrors.sideChats && rawAgents !== null) {
           const polledEntries: PolledThreadState[] = []

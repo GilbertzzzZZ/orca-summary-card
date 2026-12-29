@@ -78,6 +78,7 @@ const GENERIC_BRAND_LITERALS: ReadonlySet<string> = new Set([
 ])
 
 const APPLE_SILICON_RE = /^Apple M[1-9]\d?(?: (?:Pro|Max|Ultra))?$/
+const CPU_CLOCK_SUFFIX_RE = /\s+(?:CPU\s+)?@\s+\d+(?:\.\d+)?\s*[GM]Hz\b/gi
 const FORBIDDEN_BRAND_TOKENS_RE = /[\\/@]|:\s*\/\/|\.\.|\.local\b|[\u0000-\u001f\u007f]/i
 
 function clampPercent(value: number): number {
@@ -119,20 +120,23 @@ export function sanitizeBeaconBrand(brand: string | null | undefined): string | 
     return undefined
   }
   const normalized = brand.replace(/\s+/g, ' ').trim()
-  if (normalized.length === 0 || normalized.length > 80) {
+  if (normalized.length === 0 || normalized.length > 128) {
     return undefined
   }
-  if (FORBIDDEN_BRAND_TOKENS_RE.test(normalized)) {
+  // Strip standard hardware clock suffix (e.g. "CPU @ 2.40GHz") before checking forbidden "@" tokens
+  // so real Intel Core / Xeon brand strings pass while emails and arbitrary "@" tokens stay rejected.
+  const withoutClock = normalized.replace(CPU_CLOCK_SUFFIX_RE, '').replace(/\s+/g, ' ').trim()
+  if (withoutClock.length === 0 || FORBIDDEN_BRAND_TOKENS_RE.test(withoutClock)) {
     return undefined
   }
-  if (GENERIC_BRAND_LITERALS.has(normalized)) {
-    return normalized
+  if (GENERIC_BRAND_LITERALS.has(withoutClock)) {
+    return withoutClock
   }
-  if (APPLE_SILICON_RE.test(normalized)) {
-    return normalized
+  if (APPLE_SILICON_RE.test(withoutClock)) {
+    return withoutClock
   }
 
-  const stripped = normalized.replace(/\(R\)|\(TM\)|®|™/gi, '').replace(/\s+/g, ' ').trim()
+  const stripped = withoutClock.replace(/\(R\)|\(TM\)|®|™/gi, '').replace(/\s+/g, ' ').trim()
 
   const intelUltra = /\bIntel\s+Core\s+Ultra\s+([579])\b/i.exec(stripped)
   if (intelUltra) {
@@ -604,10 +608,15 @@ export class RemoteHostBeaconReader {
 
   async read(
     envId: string,
-    opts: { readonly signal?: AbortSignal; readonly deadlineAt?: number } = {}
+    opts: {
+      readonly signal?: AbortSignal
+      readonly deadlineAt?: number
+      readonly shouldContinue?: () => boolean
+    } = {}
   ): Promise<RemoteBeaconReadResult> {
     const trimmedEnv = envId.trim()
-    if (!trimmedEnv || opts.signal?.aborted) {
+    const canContinue = (): boolean => !opts.signal?.aborted && opts.shouldContinue?.() !== false
+    if (!trimmedEnv || !canContinue()) {
       return { latest: null, samples: [], pluginKey: null, exhausted: false }
     }
 
@@ -620,7 +629,7 @@ export class RemoteHostBeaconReader {
       opts.signal,
       remainingBudgetMs
     )
-    if (opts.signal?.aborted) {
+    if (!canContinue()) {
       return { latest: null, samples: [], pluginKey: null, exhausted: false }
     }
     if (!discovered) {
@@ -635,7 +644,7 @@ export class RemoteHostBeaconReader {
     const inspectCandidates = async (keys: readonly string[]): Promise<void> => {
       const limit = Math.min(this.maxCopiesToInspect, keys.length)
       for (let i = 0; i < limit; i += 1) {
-        if (opts.signal?.aborted) {
+        if (!canContinue()) {
           return
         }
         const remaining = remainingBudgetMs()
@@ -663,7 +672,7 @@ export class RemoteHostBeaconReader {
     }
 
     await inspectCandidates(discovered.runningKeys)
-    if (!winningBeacon && discovered.idleKeys.length > 0 && remainingBudgetMs() > 0) {
+    if (!winningBeacon && discovered.idleKeys.length > 0 && canContinue() && remainingBudgetMs() > 0) {
       await inspectCandidates(discovered.idleKeys)
     }
 

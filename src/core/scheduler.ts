@@ -141,23 +141,10 @@ export class BlockScheduler {
           collector.idlePollIntervalMs !== undefined &&
           nextInterval === collector.idlePollIntervalMs &&
           (prevInterval === undefined || nextInterval > prevInterval)
-        // Update blockIntervals and reschedule timer BEFORE collecting so collectors reading
-        // getBlockPollInterval() immediately observe the new idle cadence.
-        this.syncBlockTimer(collector)
         if (steppedIntoIdle) {
-          const hadInFlight = this.isolator.hasInFlight(collector.id)
-          const pending = this.isolator.collect(collector.id)
-          if (hadInFlight) {
-            void pending.finally(() => {
-              if (
-                !this.disposed &&
-                !this.isPanelActive() &&
-                this.resolvePollInterval(collector) === nextInterval
-              ) {
-                void this.isolator.collect(collector.id)
-              }
-            })
-          }
+          this.stepKeepAliveIntoIdle(collector, nextInterval)
+        } else {
+          this.syncBlockTimer(collector)
         }
       }
       this.syncIdleCheckTimer()
@@ -365,7 +352,19 @@ export class BlockScheduler {
           continue
         }
         this.syncBlockTimer(collector)
-        void this.isolator.collect(collector.id).then((snap) => {
+        const hadInFlightBeforeWake = this.isolator.hasInFlight(collector.id)
+        const wakePromise = this.isolator.collect(collector.id)
+        if (hadInFlightBeforeWake && (isRemoteScope || existingIsRemotePlaceholder)) {
+          // If a closed-panel local-only background sample was in flight right as the panel
+          // opened on a remote scope, run one immediate post-settlement fetch so the panel
+          // does not stay on a placeholder until the next poll tick.
+          void wakePromise.finally(() => {
+            if (!this.disposed && this.isPanelActive()) {
+              void this.isolator.collect(collector.id)
+            }
+          })
+        }
+        void wakePromise.then((snap) => {
           if (this.disposed || !this.isPanelActive() || !snap || !interval || interval <= 0) {
             return
           }
@@ -387,11 +386,40 @@ export class BlockScheduler {
     }
   }
 
+  private stepKeepAliveIntoIdle(collector: BlockCollector, nextInterval: number): void {
+    // Update blockIntervals and reschedule timer BEFORE collecting so collectors reading
+    // getBlockPollInterval() immediately observe the new idle cadence.
+    this.syncBlockTimer(collector)
+    const hadInFlight = this.isolator.hasInFlight(collector.id)
+    const pending = this.isolator.collect(collector.id)
+    if (hadInFlight) {
+      void pending.finally(() => {
+        if (
+          !this.disposed &&
+          !this.isPanelActive() &&
+          this.resolvePollInterval(collector) === nextInterval
+        ) {
+          void this.isolator.collect(collector.id)
+        }
+      })
+    }
+  }
+
   private onPanelSleep(): void {
     const now = this.now()
     for (const collector of this.isolator.getCollectors()) {
       if (collector.keepAliveWhenPanelClosed === true) {
+        const prevInterval = this.blockIntervals.get(collector.id)
         const intervalMs = this.resolvePollInterval(collector)
+        const steppedIntoIdle =
+          intervalMs !== null &&
+          collector.idlePollIntervalMs !== undefined &&
+          intervalMs === collector.idlePollIntervalMs &&
+          (prevInterval === undefined || intervalMs > prevInterval)
+        if (steppedIntoIdle) {
+          this.stepKeepAliveIntoIdle(collector, intervalMs)
+          continue
+        }
         const existing = this.isolator.getSnapshot(collector.id)
         if (intervalMs !== null && existing !== null) {
           const elapsed = Math.max(0, now - this.getLastSampledAt(existing))
@@ -509,23 +537,10 @@ export class BlockScheduler {
           collector.idlePollIntervalMs !== undefined &&
           nextInterval === collector.idlePollIntervalMs &&
           (prevInterval === undefined || nextInterval > prevInterval)
-        // Update blockIntervals and reschedule timer BEFORE collecting so collectors reading
-        // getBlockPollInterval() immediately observe the new idle cadence.
-        this.syncBlockTimer(collector)
         if (steppedIntoIdle) {
-          const hadInFlight = this.isolator.hasInFlight(collector.id)
-          const pending = this.isolator.collect(collector.id)
-          if (hadInFlight) {
-            void pending.finally(() => {
-              if (
-                !this.disposed &&
-                !this.isPanelActive() &&
-                this.resolvePollInterval(collector) === nextInterval
-              ) {
-                void this.isolator.collect(collector.id)
-              }
-            })
-          }
+          this.stepKeepAliveIntoIdle(collector, nextInterval)
+        } else {
+          this.syncBlockTimer(collector)
         }
       }
     }, remaining)

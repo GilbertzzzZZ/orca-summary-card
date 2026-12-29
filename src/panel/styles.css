@@ -1869,6 +1869,13 @@ select:focus-visible {
   box-shadow: 0 0 0 0 color-mix(in srgb, var(--sc-status-waiting) 55%, transparent);
 }
 
+.sc-tree-corner-dot.sc-dot-unknown,
+.sc-tree-icon-status.sc-dot-unknown {
+  background-color: var(--sc-surface-bg);
+  border-color: var(--sc-status-unknown);
+  box-shadow: 0 0 0 1.5px var(--sc-surface-bg);
+}
+
 .sc-tree-row:hover .sc-tree-corner-dot,
 .sc-tree-row:hover .sc-tree-icon-status {
   --sc-surface-bg: color-mix(in srgb, var(--sc-fg) 8%, var(--sc-card-bg));

@@ -113,19 +113,19 @@ function normalizeEventState(
   state: string | null | undefined,
   outcome: string | null | undefined
 ): SideChatState | null {
-  const normalizedOutcome = nonEmpty(outcome)?.toLowerCase() ?? null
-  if (normalizedOutcome === 'failure') {
-    return 'failed'
-  }
   const raw = nonEmpty(state)?.toLowerCase() ?? null
-  if (!raw) {
-    return null
-  }
   if (raw === 'working' || raw === 'running' || raw === 'in_progress') {
     return 'working'
   }
   if (raw === 'waiting' || raw === 'blocked' || raw === 'needs_input') {
     return 'waiting'
+  }
+  const normalizedOutcome = nonEmpty(outcome)?.toLowerCase() ?? null
+  if (normalizedOutcome === 'failure') {
+    return 'failed'
+  }
+  if (!raw) {
+    return null
   }
   if (raw === 'failed' || raw === 'error') {
     return 'failed'
@@ -308,8 +308,12 @@ export class LiveStateTracker {
         group.unreadDone = false
       }
 
-      // Stale-poll guard: never let an in-flight poll started before the latest event clobber it.
-      if (group.lastEventAt > 0 && safePollStartedAt < group.lastEventAt) {
+      // Stale-poll guard: never let an in-flight poll started before the latest event OR
+      // a fresher completed poll clobber newer state or manufacture false unread transitions.
+      if (
+        (group.lastEventAt > 0 && safePollStartedAt < group.lastEventAt) ||
+        (group.lastPolledAt > 0 && safePollStartedAt < group.lastPolledAt)
+      ) {
         continue
       }
 

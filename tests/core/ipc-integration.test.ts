@@ -887,6 +887,7 @@ describe('Worker <-> Panel IPC integration', () => {
     let contextCollects = 0
     let holdTasksCollect: (() => void) | null = null
     let remoteSupportsHistory = true
+    let focusShouldSucceed = true
 
     const makeTreeData = (currentSessionId: string | null): TasksAndThreadsData => {
       const mainNode = {
@@ -978,7 +979,7 @@ describe('Worker <-> Panel IPC integration', () => {
             return { terminals: [{ id: 'term-main' }, { id: 'term-bg' }] }
           }
           if (method === 'terminal.focus') {
-            return { focused: true }
+            return { focused: focusShouldSucceed }
           }
           if (method === 'statusBar.update') {
             return { ok: true }
@@ -1092,7 +1093,25 @@ describe('Worker <-> Panel IPC integration', () => {
       assert.equal(tasksCollects, tasksBefore + 1)
       assert.equal(contextCollects, ctxBefore + 1)
 
-      // 2. action.focusTerminal on term-bg clears unread immediately in 0ms!
+      // 2a. action.focusTerminal returning { focused: false } MUST preserve unread: true!
+      focusShouldSucceed = false
+      const failedFocusRes = (await handlers.get(IPC_METHODS.ACTION_FOCUS_TERMINAL)!(
+        {
+          expectedGeneration: runtime.bus.getScope().generation,
+          targetWorkspaceId: 'identity:wt2:local:ws1',
+          terminalId: 'term-bg'
+        },
+        {}
+      )) as { ok: boolean; focused?: boolean }
+      assert.equal(failedFocusRes.ok, true)
+      assert.equal(failedFocusRes.focused, false)
+      const bgAfterFailedFocus = (
+        runtime.isolator.getSnapshot('tasks-and-threads')?.data as TasksAndThreadsData
+      ).threadTree?.roots?.find((r) => r.sessionId === 'orca-bg')
+      assert.equal(bgAfterFailedFocus?.unread, true)
+
+      // 2b. action.focusTerminal returning { focused: true } on term-bg clears unread immediately in 0ms!
+      focusShouldSucceed = true
       const focusEventsBefore = postedEvents.length
       const focusRes = (await handlers.get(IPC_METHODS.ACTION_FOCUS_TERMINAL)!(
         {

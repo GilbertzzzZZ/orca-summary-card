@@ -20,9 +20,11 @@ describe('SC_HOST1 beacon allowlists, encoding & parsing', () => {
     assert.equal(sanitizeBeaconBrand('Apple M4 Pro'), 'Apple M4 Pro')
     assert.equal(sanitizeBeaconBrand('Apple M4 Ultra'), 'Apple M4 Ultra')
     assert.equal(sanitizeBeaconBrand('Intel(R) Core(TM) i9-14900K'), 'Intel Core i9')
+    assert.equal(sanitizeBeaconBrand('Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz'), 'Intel Core i9')
     assert.equal(sanitizeBeaconBrand('Intel Core i5'), 'Intel Core i5')
     assert.equal(sanitizeBeaconBrand('Intel Core Ultra 7 155H'), 'Intel Core Ultra 7')
     assert.equal(sanitizeBeaconBrand('Intel(R) Xeon(R) Gold 6330'), 'Intel Xeon')
+    assert.equal(sanitizeBeaconBrand('Intel(R) Xeon(R) Gold 6330 CPU @ 2.00GHz'), 'Intel Xeon')
     assert.equal(sanitizeBeaconBrand('AMD Ryzen 9 7950X'), 'AMD Ryzen 9')
     assert.equal(sanitizeBeaconBrand('AMD Ryzen 5'), 'AMD Ryzen 5')
     assert.equal(sanitizeBeaconBrand('AMD EPYC 9654'), 'AMD EPYC')
@@ -42,6 +44,8 @@ describe('SC_HOST1 beacon allowlists, encoding & parsing', () => {
       '/Users/demo/project',
       'C:\\Users\\demo',
       'user@example.com',
+      'Intel Core i7 user@example.com',
+      'Intel(R) Core(TM) i7-9700K @ admin@corp.local',
       'https://example.com/status',
       'Apple M4 dev-box.local',
       'Intel Core i7 /Users/alice',
@@ -306,5 +310,29 @@ describe('RemoteHostBeaconReader', () => {
     assert.equal(exhaustedRes.latest, null)
     assert.equal(exhaustedRes.exhausted, true)
     assert.equal(timeouts.length, 1)
+  })
+
+  it('stops before plugin logs when shouldContinue becomes false mid-discovery', async () => {
+    let panelOpen = true
+    const calls: string[] = []
+    const reader = new RemoteHostBeaconReader({
+      runOrcaJson: async <T>(args: readonly string[]) => {
+        calls.push(args.join(' '))
+        if (args[0] === 'plugin' && args[1] === 'list') {
+          panelOpen = false
+          return {
+            ok: true,
+            result: { plugins: [{ pluginKey: 'local.summary-card', status: 'running' }] }
+          } as T
+        }
+        throw new Error('plugin logs must not be called after panel closes')
+      }
+    })
+    const res = await reader.read('env-close', {
+      deadlineAt: Date.now() + 3_000,
+      shouldContinue: () => panelOpen
+    })
+    assert.equal(res.latest, null)
+    assert.equal(calls.length, 1)
   })
 })

@@ -325,4 +325,45 @@ describe('LiveStateTracker', () => {
     tracker.clear()
     assert.equal(tracker.groupCount, 0)
   })
+
+  it('rejects out-of-order older polls (pollStartedAt < lastPolledAt) and prioritizes active working/waiting over stale failure outcome', () => {
+    const tracker = new LiveStateTracker()
+
+    // Newer poll at t=200 observes done (read); older poll started at t=100 resolves late with working.
+    tracker.reconcilePolledStates(
+      [{ orcaSessionId: 'orca-stale', state: 'done' }],
+      200,
+      'orca-cur'
+    )
+    tracker.reconcilePolledStates(
+      [{ orcaSessionId: 'orca-stale', state: 'working' }],
+      100,
+      'orca-cur'
+    )
+    // Next poll at t=300 observes done again: MUST stay read (unread: false), NOT flip to false unread!
+    tracker.reconcilePolledStates(
+      [{ orcaSessionId: 'orca-stale', state: 'done' }],
+      300,
+      'orca-cur'
+    )
+    const afterPolls = tracker.applyToData(
+      makeData('done', { sessionId: 'orca-stale', resumeSessionId: null }),
+      'orca-cur'
+    )
+    assert.ok(afterPolls?.threadTree)
+    assert.equal(afterPolls.threadTree.current.state, 'done')
+    assert.equal(afterPolls.threadTree.current.unread, false)
+
+    // Active working/waiting event carrying stale previous-turn outcome='failure' transitions to working/waiting.
+    tracker.recordEvent(
+      { sessionId: 'orca-resumed', state: 'working', outcome: 'failure', receivedAt: 400 },
+      { sessionId: 'orca-cur' }
+    )
+    const activeData = tracker.applyToData(
+      makeData('failed', { sessionId: 'orca-resumed', resumeSessionId: null }),
+      'orca-cur'
+    )
+    assert.ok(activeData?.threadTree)
+    assert.equal(activeData.threadTree.current.state, 'working')
+  })
 })
