@@ -69,7 +69,7 @@ status: active
 
 ### 3. Tasks & Threads
 
-- **`Thread Tree` 节点与操作按钮**：始终锚定 L1 根节点完整展开；活跃节点点击 `terminal.focus` 聚焦跳转；当前页以整行底色加左侧 `2px` 竖条高亮，节点左侧以 15 px 原生当前服务商图标配右下角 8 px 彩色状态圆点展示归属与状态（无服务商信息时退回纯圆点），悬停补充显示当前模型名与最近一次切换来源；行尾悬停提供 `Resume in New Terminal`（同工作区终端恢复，依赖 `agent:launch`）与 `Resume in New Worktree`（仅 Git 项目可用，依赖 `workspace:create` 与 `agent:launch`）；已关闭子线程按页面开关态归入 `Show N closed` / `Hide closed`，深层祖先支持点击展开。
+- **`Thread Tree` 节点与操作按钮**：始终锚定 L1 根节点完整展开；活跃节点点击 `terminal.focus` 聚焦跳转并清除该节点完成未读态；当前页以整行底色加左侧 `2px` 竖条高亮，节点左侧以 15 px 原生当前服务商图标配右下角与 Orca 原生一致的状态角标（`Working` 黄色旋转圆环、`Waiting` 橙色呼吸光晕圆点、`Done` 未读翡翠绿点与已读柔和白灰点、`Failed` 红色圆点、`Unknown` 空心灰圈；无服务商信息时退回纯状态标记），悬停补充显示当前模型名与最近一次切换来源；行尾悬停提供 `Resume in New Terminal`（同工作区终端恢复，依赖 `agent:launch`）与 `Resume in New Worktree`（仅 Git 项目可用，依赖 `workspace:create` 与 `agent:launch`）；已关闭子线程按页面开关态归入 `Show N closed` / `Hide closed`，深层祖先支持点击展开。
 - **`Current Task` 标题行**：位于全宽淡化内部分割线下方且默认收起（上下留白严格垂直居中），存在进行中步骤时下方预览该条，全完成时右侧内联绿色 `All done`；点击标题行展开或收起完整步骤清单（不绑定 Orca 原生 `view.tasks` 看板按钮）。
 
 ### 4. Context
