@@ -3,7 +3,12 @@ import type {
   BlockView,
   BlockViewHelpers
 } from '../../core/block-contract.ts'
-import { createUiIcon, type UiIconName } from '../../panel/components/icons.ts'
+import {
+  createProviderIcon,
+  createUiIcon,
+  formatProviderDisplayName,
+  type UiIconName
+} from '../../panel/components/icons.ts'
 import type {
   CurrentTaskData,
   CurrentTaskStep,
@@ -60,13 +65,100 @@ function clearElement(el: HTMLElement): void {
   }
 }
 
-function renderStatusDot(doc: Document, state: SideChatState | 'unknown'): HTMLElement {
+function renderStatusDot(
+  doc: Document,
+  state: SideChatState | 'unknown',
+  options?: { readonly extraClass?: string; readonly includeTitle?: boolean }
+): HTMLElement {
   const dot = doc.createElement('span')
-  dot.className = `sc-dot sc-dot-${state}`
+  dot.className = options?.extraClass
+    ? `sc-dot sc-dot-${state} ${options.extraClass}`
+    : `sc-dot sc-dot-${state}`
   dot.setAttribute('data-state', state)
-  dot.setAttribute('title', STATE_LABELS[state])
+  if (options?.includeTitle !== false) {
+    dot.setAttribute('title', STATE_LABELS[state])
+  }
   dot.setAttribute('aria-label', STATE_LABELS[state])
   return dot
+}
+
+function buildProviderModelLine(
+  agent: string | null | undefined,
+  model: string | null | undefined
+): string | null {
+  const providerLabel = agent ? formatProviderDisplayName(agent) : ''
+  const modelLabel = typeof model === 'string' ? model.trim() : ''
+  if (providerLabel && modelLabel) {
+    return `${providerLabel} · ${modelLabel}`
+  }
+  return providerLabel || modelLabel || null
+}
+
+function buildNodeTooltip(node: {
+  readonly title: string
+  readonly state?: SideChatState | 'unknown'
+  readonly agent?: string | null
+  readonly model?: string | null
+  readonly switchedFromAgent?: string | null
+  readonly switchedFromModel?: string | null
+}): string {
+  const lines: string[] = [node.title]
+  const currentLine = buildProviderModelLine(node.agent, node.model)
+  const stateLabel = node.state ? STATE_LABELS[node.state] : null
+  if (currentLine && stateLabel) {
+    lines.push(`${currentLine} · ${stateLabel}`)
+  } else if (currentLine) {
+    lines.push(currentLine)
+  } else if (stateLabel) {
+    lines.push(stateLabel)
+  }
+  const switchedLine = buildProviderModelLine(node.switchedFromAgent, node.switchedFromModel)
+  if (switchedLine && switchedLine !== currentLine) {
+    lines.push(`Switched from ${switchedLine}`)
+  }
+  return lines.join('\n')
+}
+
+function renderTreeMarker(
+  doc: Document,
+  node: {
+    readonly state?: SideChatState | 'unknown'
+    readonly agent?: string | null
+  }
+): HTMLElement | null {
+  const agent = typeof node.agent === 'string' ? node.agent.trim() : ''
+  if (!agent) {
+    if (!node.state) {
+      return null
+    }
+    const markerSlot = doc.createElement('span')
+    markerSlot.className = 'sc-tree-marker-slot'
+    markerSlot.appendChild(renderStatusDot(doc, node.state, { includeTitle: false }))
+    return markerSlot
+  }
+
+  const markerSlot = doc.createElement('span')
+  markerSlot.className = node.state
+    ? 'sc-tree-marker-slot sc-tree-marker-badged'
+    : 'sc-tree-marker-slot'
+  const providerName = formatProviderDisplayName(agent)
+  markerSlot.setAttribute(
+    'aria-label',
+    node.state ? `${providerName} (${STATE_LABELS[node.state]})` : providerName
+  )
+
+  markerSlot.appendChild(
+    createProviderIcon(doc, agent, 15, 'sc-tree-provider-icon') as unknown as HTMLElement
+  )
+  if (node.state) {
+    markerSlot.appendChild(
+      renderStatusDot(doc, node.state, {
+        extraClass: 'sc-tree-corner-dot',
+        includeTitle: false
+      })
+    )
+  }
+  return markerSlot
 }
 
 function renderTruncatedIndicator(doc: Document, tooltip: string): HTMLElement {
@@ -381,31 +473,52 @@ function hasOpenDescendant(
   return false
 }
 
-function appendTreeTitle(
+function appendTreeMain(
   doc: Document,
   row: HTMLElement,
-  node: { readonly title: string; readonly terminalId?: string | null; readonly isCurrent?: boolean },
+  node: {
+    readonly title: string
+    readonly state?: SideChatState | 'unknown'
+    readonly terminalId?: string | null
+    readonly isCurrent?: boolean
+    readonly agent?: string | null
+    readonly model?: string | null
+    readonly switchedFromAgent?: string | null
+    readonly switchedFromModel?: string | null
+  },
   runtime: RenderRuntime
 ): void {
+  const tooltip = buildNodeTooltip(node)
+  const marker = renderTreeMarker(doc, node)
+
   if (!node.isCurrent && node.terminalId) {
     const terminalId = node.terminalId
-    const titleBtn = doc.createElement('button')
-    titleBtn.className = 'sc-tree-title-btn'
-    titleBtn.setAttribute('type', 'button')
-    titleBtn.setAttribute('data-action', 'focus-thread')
-    titleBtn.setAttribute('title', node.title)
-    titleBtn.textContent = node.title
-    titleBtn.addEventListener('click', () => {
+    const mainBtn = doc.createElement('button')
+    mainBtn.className = 'sc-tree-title-btn'
+    mainBtn.setAttribute('type', 'button')
+    mainBtn.setAttribute('data-action', 'focus-thread')
+    mainBtn.setAttribute('title', tooltip)
+    if (marker) {
+      mainBtn.appendChild(marker)
+    }
+    const titleSpan = doc.createElement('span')
+    titleSpan.className = 'sc-tree-title'
+    titleSpan.textContent = node.title
+    mainBtn.appendChild(titleSpan)
+    mainBtn.addEventListener('click', () => {
       void runtime.helpers?.focusTerminal?.(terminalId)
     })
-    row.appendChild(titleBtn)
+    row.appendChild(mainBtn)
     return
   }
 
+  row.setAttribute('title', tooltip)
+  if (marker) {
+    row.appendChild(marker)
+  }
   const titleEl = doc.createElement('span')
   titleEl.className = 'sc-tree-title'
   titleEl.textContent = node.title
-  titleEl.setAttribute('title', node.title)
   row.appendChild(titleEl)
 }
 
@@ -431,12 +544,7 @@ function renderTreeNode(
     row.setAttribute('data-feedback', feedback.status)
   }
 
-  const markerSlot = doc.createElement('span')
-  markerSlot.className = 'sc-tree-marker-slot'
-  markerSlot.appendChild(renderStatusDot(doc, node.state))
-  row.appendChild(markerSlot)
-
-  appendTreeTitle(doc, row, node, runtime)
+  appendTreeMain(doc, row, node, runtime)
 
   if (node.isFork) {
     const forkBadge = doc.createElement('span')
@@ -552,7 +660,7 @@ function renderAncestorRow(
     row.setAttribute('data-feedback', feedback.status)
   }
 
-  appendTreeTitle(doc, row, ancestor, runtime)
+  appendTreeMain(doc, row, ancestor, runtime)
 
   if (ancestor.canResume && ancestor.agent && ancestor.resumeSessionId) {
     row.appendChild(

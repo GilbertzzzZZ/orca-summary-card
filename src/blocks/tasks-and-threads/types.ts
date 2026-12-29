@@ -100,6 +100,9 @@ export interface ThreadTreeAncestor {
   readonly title: string
   readonly terminalId?: string | null
   readonly agent?: string | null
+  readonly model?: string | null
+  readonly switchedFromAgent?: string | null
+  readonly switchedFromModel?: string | null
   readonly resumeSessionId?: string | null
   readonly canResume?: boolean
 }
@@ -116,6 +119,9 @@ export interface ThreadTreeNode {
   readonly kind: 'session' | 'subagent'
   readonly terminalId?: string | null
   readonly agent?: string | null
+  readonly model?: string | null
+  readonly switchedFromAgent?: string | null
+  readonly switchedFromModel?: string | null
   readonly resumeSessionId?: string | null
   readonly canResume?: boolean
   readonly children: readonly ThreadTreeNode[]

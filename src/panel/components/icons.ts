@@ -475,26 +475,97 @@ export function createUiIcon(
   })
 }
 
+const PROVIDER_KEY_ALIASES: Readonly<Record<string, string>> = {
+  claude: 'claude',
+  'claude-code': 'claude',
+  claudeagent: 'claude',
+  anthropic: 'claude',
+  codex: 'codex',
+  openai: 'codex',
+  antigravity: 'antigravity',
+  gemini: 'gemini',
+  copilot: 'copilot',
+  'github-copilot': 'copilot',
+  cursor: 'cursor',
+  grok: 'grok',
+  xai: 'grok',
+  deepseek: 'deepseek',
+  kimi: 'kimi',
+  minimax: 'minimax',
+  'mistral-vibe': 'mistralVibe',
+  mistralvibe: 'mistralVibe',
+  opencode: 'opencodeGo',
+  opencode2: 'opencodeGo',
+  'opencode-go': 'opencodeGo',
+  opencodego: 'opencodeGo',
+  zcode: 'zcode',
+  muse: 'muse'
+}
+
+const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
+  claude: 'Claude',
+  codex: 'Codex',
+  antigravity: 'Antigravity',
+  gemini: 'Gemini',
+  copilot: 'Copilot',
+  cursor: 'Cursor',
+  grok: 'Grok',
+  deepseek: 'DeepSeek',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  mistralVibe: 'Mistral Vibe',
+  opencodeGo: 'OpenCode',
+  zcode: 'ZCode',
+  muse: 'Muse'
+}
+
+export function normalizeProviderIconKey(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return ''
+  }
+  const lower = trimmed.toLowerCase()
+  return PROVIDER_KEY_ALIASES[lower] ?? trimmed
+}
+
+export function formatProviderDisplayName(raw: string): string {
+  const normalized = normalizeProviderIconKey(raw)
+  if (!normalized) {
+    return ''
+  }
+  const known = PROVIDER_DISPLAY_NAMES[normalized]
+  if (known) {
+    return known
+  }
+  return raw
+    .trim()
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.slice(0, 1).toUpperCase() + part.slice(1))
+    .join(' ')
+}
+
 export function createProviderIcon(
   doc: Document,
   providerKey: string,
   size: number = 16,
   extraClass?: string
 ): Element {
+  const resolvedKey = normalizeProviderIconKey(providerKey) || providerKey
   const className = extraClass
-    ? `sc-icon sc-provider-icon sc-provider-${providerKey} ${extraClass}`
-    : `sc-icon sc-provider-icon sc-provider-${providerKey}`
-  const fallback = providerKey.slice(0, 1).toUpperCase() || 'P'
-  const vectorSpec = PROVIDER_VECTOR_SPECS[providerKey]
+    ? `sc-icon sc-provider-icon sc-provider-${resolvedKey} ${extraClass}`
+    : `sc-icon sc-provider-icon sc-provider-${resolvedKey}`
+  const fallback = resolvedKey.slice(0, 1).toUpperCase() || 'P'
+  const vectorSpec = PROVIDER_VECTOR_SPECS[resolvedKey]
   if (vectorSpec) {
-    return buildProviderVectorSvg(doc, vectorSpec, size, className, fallback, providerKey)
+    return buildProviderVectorSvg(doc, vectorSpec, size, className, fallback, resolvedKey)
   }
-  const rasterUri = PROVIDER_RASTER_DATA_URIS[providerKey]
+  const rasterUri = PROVIDER_RASTER_DATA_URIS[resolvedKey]
   if (rasterUri) {
-    return buildProviderRasterSvg(doc, rasterUri, size, className, fallback, providerKey)
+    return buildProviderRasterSvg(doc, rasterUri, size, className, fallback, resolvedKey)
   }
   return buildSvg(doc, UI_ICON_SPECS.bot, size, className, fallback, {
     key: 'data-provider-icon',
-    value: providerKey
+    value: resolvedKey
   })
 }

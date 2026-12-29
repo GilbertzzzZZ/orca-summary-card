@@ -2229,7 +2229,8 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.ok(currentRow)
     const currentDot = currentRow.findOne((el) => el.className.includes('sc-dot-working'))
     assert.ok(currentDot)
-    assert.equal(currentDot.getAttribute('title'), 'Working')
+    assert.equal(currentDot.getAttribute('aria-label'), 'Working')
+    assert.ok(currentRow.getAttribute('title')?.includes('Working'))
     assert.equal(container.findOne((el) => el.className.includes('sc-tree-current-arrow')), null)
     assert.equal(container.findOne((el) => el.className === 'sc-tree-state'), null)
     assert.equal(
@@ -2554,5 +2555,236 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       sdb.close()
       odb.close()
     }
+  })
+
+  it('extracts current model and last provider switch from session records and inherits parent agent on subagents', async () => {
+    const dir = makeTempDir('tt-provider-meta-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const sdb = createFullSessionDb(sessionDbPath)
+    try {
+      const wsId = 'ws-meta-1'
+      sdb
+        .prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+        .run('sess-main', wsId, 'ep-1', 5, 0)
+      sdb
+        .prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+        .run('sess-fork', wsId, 'ep-1', 3, 0)
+
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-main',
+        JSON.stringify({
+          conversationName: 'Main Review',
+          provider: 'antigravity',
+          options: { model: 'gemini-4-neon' },
+          providerSwitchDivider: {
+            fromAgent: 'codex',
+            toAgent: 'antigravity',
+            fromModel: 'gpt-6.1-sol',
+            toModel: 'gemini-4-neon',
+            fromModelLabel: 'GPT-6.1-Sol',
+            toModelLabel: 'Gemini 4 Neon'
+          },
+          location: { workspaceId: wsId }
+        })
+      )
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-fork',
+        JSON.stringify({
+          conversationName: 'Side Fork',
+          provider: 'claude',
+          options: { model: 'claude-opus-5-6' },
+          forkedFrom: { sessionId: 'sess-main', plainName: 'Main Review' },
+          location: { workspaceId: wsId }
+        })
+      )
+      sdb
+        .prepare(
+          'INSERT INTO journal_item_subagent_names (session_id, epoch, subagent_id, item_id, sequence, sequence_index, ordinal, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, 0)'
+        )
+        .run('sess-main', 'ep-1', 'sub-1', 'item-sub-1', 2, 0, 1)
+      sdb
+        .prepare(
+          'INSERT INTO journal_items (session_id, epoch, item_id, ordinal, sequence, sequence_index, hidden, root, kind, payload_json) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)'
+        )
+        .run(
+          'sess-main',
+          'ep-1',
+          'item-sub-1',
+          1,
+          2,
+          0,
+          'tool-call',
+          JSON.stringify({
+            body: {
+              blocks: [{ type: 'subagent', id: 'sub-1', title: 'Research helper', status: 'running' }]
+            }
+          })
+        )
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            {
+              terminalId: 'term-main',
+              title: 'Main Review',
+              agent: 'antigravity',
+              state: 'working',
+              stateStartedAt: 100,
+              sessionId: 'sess-main'
+            },
+            {
+              terminalId: 'term-fork',
+              title: 'Side Fork',
+              agent: 'claude',
+              state: 'done',
+              stateStartedAt: 90,
+              sessionId: 'sess-fork'
+            }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath })
+      })
+
+      const res = await collector.collect(
+        makeCtx(makeScope({ sessionId: 'sess-main', sessionTitle: 'Main Review', agent: 'antigravity' }))
+      )
+      assert.equal(res.status, 'ready')
+      const root = res.data?.threadTree?.current
+      assert.ok(root)
+      assert.equal(root.agent, 'antigravity')
+      assert.equal(root.model, 'gemini-4-neon')
+      assert.equal(root.switchedFromAgent, 'codex')
+      assert.equal(root.switchedFromModel, 'GPT-6.1-Sol')
+
+      const forkChild = root.children.find((c) => c.sessionId === 'sess-fork')
+      assert.ok(forkChild)
+      assert.equal(forkChild.agent, 'claude')
+      assert.equal(forkChild.model, 'claude-opus-5-6')
+      assert.equal(forkChild.switchedFromAgent, undefined)
+
+      const subagentChild = root.children.find((c) => c.kind === 'subagent')
+      assert.ok(subagentChild)
+      assert.equal(subagentChild.agent, 'antigravity')
+      collector.dispose?.()
+    } finally {
+      sdb.close()
+    }
+  })
+
+  it('renders fused provider icon with corner status dot and model/switch hover tooltip, with dot-only fallback when agent is absent', () => {
+    const doc = makeFakeDocument()
+    const container = doc.createElement('div') as unknown as FakeElement
+    const view = createTasksAndThreadsView(doc)
+
+    const snapshot: BlockSnapshot<TasksAndThreadsData> = {
+      blockId: 'tasks-and-threads',
+      scopeKey: 'local::ws-1::sess-root',
+      generation: 1,
+      version: 1,
+      status: 'ready',
+      updatedAt: Date.now(),
+      data: {
+        currentTask: null,
+        sideChats: null,
+        threadTree: {
+          depth: 1,
+          ancestors: [],
+          current: {
+            sessionId: 'sess-root',
+            title: 'App Market Hub',
+            state: 'working',
+            isCurrent: true,
+            isOpen: true,
+            kind: 'session',
+            agent: 'antigravity',
+            model: 'gemini-4-neon',
+            switchedFromAgent: 'codex',
+            switchedFromModel: 'GPT-6.1-Sol',
+            children: [
+              {
+                sessionId: 'sess-codex',
+                title: 'Code Review Round 2/2',
+                state: 'done',
+                isOpen: true,
+                kind: 'session',
+                terminalId: 'term-codex',
+                agent: 'codex',
+                model: 'gpt-6.3-astra',
+                children: []
+              },
+              {
+                sessionId: 'sess-opencode',
+                title: 'Alias Check',
+                state: 'waiting',
+                isOpen: true,
+                kind: 'session',
+                agent: 'opencode2',
+                children: []
+              },
+              {
+                sessionId: 'sess-unknown',
+                title: 'Legacy No Provider',
+                state: 'done',
+                isOpen: true,
+                kind: 'session',
+                agent: null,
+                children: []
+              }
+            ]
+          }
+        }
+      }
+    }
+
+    view.render(container as unknown as HTMLElement, snapshot, {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    })
+
+    const rootNode = container.findOne((el) => el.getAttribute('data-session-id') === 'sess-root')
+    assert.ok(rootNode)
+    const rootRow = rootNode.findOne((el) => el.className.includes('sc-tree-row'))
+    assert.ok(rootRow)
+    const rootSlot = rootRow.findOne((el) => el.className.includes('sc-tree-marker-badged'))
+    assert.ok(rootSlot)
+    assert.ok(rootSlot.findOne((el) => el.getAttribute('data-provider-icon') === 'antigravity'))
+    const rootCornerDot = rootSlot.findOne((el) => el.className.includes('sc-tree-corner-dot'))
+    assert.ok(rootCornerDot)
+    assert.ok(rootCornerDot.className.includes('sc-dot-working'))
+    assert.equal(rootCornerDot.getAttribute('title'), null)
+    assert.equal(
+      rootRow.getAttribute('title'),
+      'App Market Hub\nAntigravity · gemini-4-neon · Working\nSwitched from Codex · GPT-6.1-Sol'
+    )
+
+    const codexNode = container.findOne((el) => el.getAttribute('data-session-id') === 'sess-codex')
+    assert.ok(codexNode)
+    const codexBtn = codexNode.findOne((el) => el.className === 'sc-tree-title-btn')
+    assert.ok(codexBtn)
+    // Clickable row wraps BOTH provider icon and title inside the same focus-thread button
+    assert.ok(codexBtn.findOne((el) => el.getAttribute('data-provider-icon') === 'codex'))
+    assert.equal(codexBtn.findOne((el) => el.className === 'sc-tree-title')?.textContent, 'Code Review Round 2/2')
+    assert.equal(
+      codexBtn.getAttribute('title'),
+      'Code Review Round 2/2\nCodex · gpt-6.3-astra · Done'
+    )
+
+    const opencodeNode = container.findOne(
+      (el) => el.getAttribute('data-session-id') === 'sess-opencode'
+    )
+    assert.ok(opencodeNode)
+    assert.ok(opencodeNode.findOne((el) => el.getAttribute('data-provider-icon') === 'opencodeGo'))
+
+    const unknownNode = container.findOne(
+      (el) => el.getAttribute('data-session-id') === 'sess-unknown'
+    )
+    assert.ok(unknownNode)
+    assert.equal(
+      unknownNode.findOne((el) => el.className.includes('sc-tree-marker-badged')),
+      null
+    )
+    assert.ok(unknownNode.findOne((el) => el.className.includes('sc-dot-done')))
   })
 })
