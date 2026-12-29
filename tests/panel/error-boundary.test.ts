@@ -604,9 +604,11 @@ describe('PanelShell error boundary & staleness guard', () => {
         generation: 6
       }
     })
-    assert.equal(contextSection.hidden, true)
-    assert.equal(contextSection.textContent.includes('alpha-data'), false)
+    assert.equal(contextSection.hidden, false)
+    assert.equal(contextSection.getAttribute('data-stale'), 'true')
+    assert.equal(contextSection.getAttribute('inert'), '')
     assert.equal(quotaSection.hidden, false)
+    assert.equal(quotaSection.getAttribute('data-stale'), null)
     assert.match(quotaSection.textContent, /global-quota-89%/)
 
     // Worker restarts with a new runtimeId (generation resets to 1): PanelShell must reset stamps and render gen=1.

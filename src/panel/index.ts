@@ -9,9 +9,15 @@ import {
   GLOBAL_SCOPE_KEY,
   PANEL_BLOCK_IDS,
   isBlockId,
+  type ActionFocusTerminalResult,
+  type ActionResumeInWorktreeResult,
+  type ActionResumeSessionResult,
+  type ActionRunCommandResult,
   type ActiveScope,
+  type AllowedHostCommandAction,
   type BlockId,
   type BlockSnapshot,
+  type BlockStatus,
   type BlockView,
   type BlockViewHelpers
 } from '../core/block-contract.ts'
@@ -30,6 +36,7 @@ import {
 
 const DEFAULT_RETRY_BACKOFF_MS = 1_000
 const DEFAULT_MAX_RETRY_BACKOFF_MS = 10_000
+const DEFAULT_STALE_CLEAR_MS = 4_000
 const MAX_PLACEHOLDER_JSON_CHARS = 600
 const STYLESHEET_ATTR = 'data-summary-card-styles'
 
@@ -39,8 +46,61 @@ const BLOCK_TITLES: Readonly<Record<BlockId, string>> = {
   'issues-and-prs': 'Issues & PRs',
   'tasks-and-threads': 'Tasks & Threads',
   quota: 'Quota',
-  machine: 'Machine',
+  machine: 'Host',
   'status-bar': 'Status Bar'
+}
+
+const VOLATILE_SIGNATURE_KEYS = new Set(['sampledAt', 'fetchedAt', 'capturedAt', 'updatedAt'])
+
+function computeStableDataSignature(snapshot: BlockSnapshot): string {
+  try {
+    return JSON.stringify(
+      {
+        status: snapshot.status,
+        errorMessage: snapshot.errorMessage ?? null,
+        degradedReason: snapshot.degradedReason ?? null,
+        truncated: snapshot.truncated ?? false,
+        data: snapshot.data
+      },
+      (key, value) => (VOLATILE_SIGNATURE_KEYS.has(key) ? undefined : value)
+    )
+  } catch {
+    return `v:${snapshot.version}`
+  }
+}
+
+function setSectionInert(section: HTMLElement, inert: boolean): void {
+  const anyEl = section as unknown as { inert?: boolean }
+  anyEl.inert = inert
+  if (inert) {
+    section.setAttribute('inert', '')
+    section.setAttribute('aria-busy', 'true')
+  } else {
+    if (typeof section.removeAttribute === 'function') {
+      section.removeAttribute('inert')
+      section.removeAttribute('aria-busy')
+    }
+  }
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    const nav = (
+      globalThis as {
+        navigator?: {
+          clipboard?: { writeText?: (value: string) => Promise<void> | void }
+        }
+      }
+    ).navigator
+    const writeText = nav?.clipboard?.writeText
+    if (typeof writeText === 'function') {
+      await Promise.resolve(writeText.call(nav!.clipboard, text))
+      return true
+    }
+  } catch {
+    // Clipboard access may be unavailable or denied.
+  }
+  return false
 }
 
 export interface PanelDisposable {
@@ -78,6 +138,7 @@ export interface PanelShellOptions {
   readonly presenceTimeoutMs?: number
   readonly retryBackoffMs?: number
   readonly maxRetryBackoffMs?: number
+  readonly staleClearMs?: number
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>
 }
 
@@ -85,6 +146,8 @@ interface RenderedStamp {
   readonly generation: number
   readonly version: number
   readonly scopeKey: string
+  readonly status: BlockStatus
+  readonly dataSignature: string
 }
 
 interface BlockElements {
@@ -110,10 +173,12 @@ export class PanelShell {
   private readonly presenceTimeoutMs: number
   private readonly initialBackoffMs: number
   private readonly maxBackoffMs: number
+  private readonly staleClearMs: number
   private readonly sleepFn: (ms: number, signal: AbortSignal) => Promise<void>
 
   private readonly blockElements = new Map<BlockId, BlockElements>()
   private readonly lastRendered = new Map<BlockId, RenderedStamp>()
+  private readonly staleTimers = new Map<BlockId, ReturnType<typeof setTimeout>>()
   private readonly subscriptions: PanelDisposable[] = []
   private readonly helpers: BlockViewHelpers
 
@@ -142,31 +207,10 @@ export class PanelShell {
     this.presenceTimeoutMs = options.presenceTimeoutMs ?? PRESENCE_REQUEST_TIMEOUT_MS
     this.initialBackoffMs = options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS
     this.maxBackoffMs = options.maxRetryBackoffMs ?? DEFAULT_MAX_RETRY_BACKOFF_MS
+    this.staleClearMs = options.staleClearMs ?? DEFAULT_STALE_CLEAR_MS
     this.sleepFn = options.sleep ?? defaultSleep
 
-    this.helpers = {
-      // Must call openExternal synchronously inside the user-gesture stack (never via Worker).
-      openExternal: (url: string) => {
-        if (!this.openExternalFn) {
-          return Promise.resolve({ opened: false, reason: 'consent-unavailable' })
-        }
-        return this.openExternalFn(url)
-      },
-      requestRefresh: (blockId: BlockId) => this.requestBlockRefresh(blockId),
-      getStorage: async <T = unknown>(key: string): Promise<T | null> => {
-        if (!this.storage) {
-          return null
-        }
-        const value = await this.storage.get(key)
-        return value as T | null
-      },
-      setStorage: async (key: string, value: unknown): Promise<void> => {
-        if (!this.storage) {
-          return
-        }
-        await this.storage.set(key, value as JsonValue)
-      }
-    }
+    this.helpers = this.createBoundHelpers(null, null, null)
 
     this.rootElement.className = 'sc-root'
     for (const blockId of this.blockIds) {
@@ -356,11 +400,28 @@ export class PanelShell {
     }
 
     const elements = this.ensureBlockSection(blockId)
+    this.clearBlockStale(blockId, elements.section)
+
+    const prev = this.lastRendered.get(blockId)
+    const dataSignature = computeStableDataSignature(snapshot)
+    const sameScope = prev !== undefined && prev.scopeKey === snapshot.scopeKey
+    const canSkipIdentical =
+      sameScope &&
+      prev.status === snapshot.status &&
+      prev.dataSignature === dataSignature &&
+      options?.allowSameVersion !== true
+
     this.lastRendered.set(blockId, {
       generation: snapshot.generation,
       version: snapshot.version,
-      scopeKey: snapshot.scopeKey
+      scopeKey: snapshot.scopeKey,
+      status: snapshot.status,
+      dataSignature
     })
+
+    if (canSkipIdentical) {
+      return true
+    }
 
     const view = this.views[blockId]
     elements.title.textContent = view?.title ?? BLOCK_TITLES[blockId]
@@ -374,6 +435,46 @@ export class PanelShell {
 
     setSectionHidden(elements.section, false)
     elements.section.setAttribute('data-status', snapshot.status)
+
+    const boundWorkspaceId =
+      snapshot.scopeKey === GLOBAL_SCOPE_KEY
+        ? this.currentScope?.workspaceId ?? null
+        : this.currentScope?.scopeKey === snapshot.scopeKey
+          ? this.currentScope.workspaceId
+          : null
+    const boundHelpers = this.createBoundHelpers(
+      snapshot.generation,
+      snapshot.scopeKey,
+      boundWorkspaceId
+    )
+
+    // In-place DOM patch ONLY when both previous and incoming snapshots are `ready`
+    // on the same scopeKey (never reusing closures across scope switches or stale banners).
+    if (
+      view &&
+      typeof view.patch === 'function' &&
+      sameScope &&
+      prev.status === 'ready' &&
+      snapshot.status === 'ready'
+    ) {
+      try {
+        const patched = view.patch(elements.body, snapshot, boundHelpers)
+        if (patched) {
+          return true
+        }
+      } catch (err) {
+        clearChildren(elements.body)
+        elements.section.setAttribute('data-status', 'error')
+        this.renderStatusCard(
+          blockId,
+          elements.body,
+          'error',
+          `Render failed: ${safeTruncateErrorMessage(err)}`
+        )
+        return false
+      }
+    }
+
     clearChildren(elements.body)
 
     if (snapshot.status === 'error') {
@@ -406,7 +507,7 @@ export class PanelShell {
     }
 
     try {
-      view.render(elements.body, snapshot, this.helpers)
+      view.render(elements.body, snapshot, boundHelpers)
       return true
     } catch (err) {
       clearChildren(elements.body)
@@ -431,6 +532,11 @@ export class PanelShell {
       this.presenceAbort.abort()
       this.presenceAbort = null
     }
+
+    for (const timer of this.staleTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.staleTimers.clear()
 
     while (this.subscriptions.length > 0) {
       const sub = this.subscriptions.pop()
@@ -471,6 +577,164 @@ export class PanelShell {
     return 'restarted'
   }
 
+  private createBoundHelpers(
+    boundGeneration: number | null,
+    boundScopeKey: string | null,
+    boundWorkspaceId: string | null
+  ): BlockViewHelpers {
+    const isScopeStillActive = (): { ok: true; generation: number; workspaceId: string | null } | { ok: false } => {
+      if (this.disposed) {
+        return { ok: false }
+      }
+      const live = this.currentScope
+      if (boundGeneration !== null) {
+        if (!live || live.generation !== boundGeneration) {
+          return { ok: false }
+        }
+        if (boundScopeKey !== null && boundScopeKey !== GLOBAL_SCOPE_KEY && live.scopeKey !== boundScopeKey) {
+          return { ok: false }
+        }
+        return { ok: true, generation: boundGeneration, workspaceId: boundWorkspaceId }
+      }
+      if (!live) {
+        return { ok: false }
+      }
+      return { ok: true, generation: live.generation, workspaceId: live.workspaceId }
+    }
+
+    return {
+      // Must call openExternal synchronously inside the user-gesture stack (never via Worker).
+      openExternal: (url: string) => {
+        if (!this.openExternalFn) {
+          return Promise.resolve({ opened: false, reason: 'consent-unavailable' })
+        }
+        return this.openExternalFn(url)
+      },
+      requestRefresh: (blockId: BlockId) => this.requestBlockRefresh(blockId),
+      getStorage: async <T = unknown>(key: string): Promise<T | null> => {
+        if (!this.storage) {
+          return null
+        }
+        const value = await this.storage.get(key)
+        return value as T | null
+      },
+      setStorage: async (key: string, value: unknown): Promise<void> => {
+        if (!this.storage) {
+          return
+        }
+        await this.storage.set(key, value as JsonValue)
+      },
+      focusTerminal: async (terminalId: string): Promise<ActionFocusTerminalResult> => {
+        const active = isScopeStillActive()
+        if (!active.ok || !active.workspaceId) {
+          return { ok: false, error: 'Scope changed' }
+        }
+        try {
+          const res = (await this.bridge.request(IPC_METHODS.ACTION_FOCUS_TERMINAL, {
+            expectedGeneration: active.generation,
+            targetWorkspaceId: active.workspaceId,
+            terminalId
+          })) as ActionFocusTerminalResult | null
+          return res ?? { ok: false, error: 'Empty response' }
+        } catch (err) {
+          return { ok: false, error: safeTruncateErrorMessage(err) }
+        }
+      },
+      resumeSession: async (params): Promise<ActionResumeSessionResult> => {
+        const active = isScopeStillActive()
+        if (!active.ok || !active.workspaceId) {
+          return { ok: false, error: 'Scope changed' }
+        }
+        try {
+          const res = (await this.bridge.request(IPC_METHODS.ACTION_RESUME_SESSION, {
+            expectedGeneration: active.generation,
+            targetWorkspaceId: active.workspaceId,
+            agent: params.agent,
+            resumeSessionId: params.resumeSessionId
+          })) as ActionResumeSessionResult | null
+          return res ?? { ok: false, error: 'Empty response' }
+        } catch (err) {
+          return { ok: false, error: safeTruncateErrorMessage(err) }
+        }
+      },
+      resumeInNewWorktree: async (params): Promise<ActionResumeInWorktreeResult> => {
+        const active = isScopeStillActive()
+        if (!active.ok || !active.workspaceId) {
+          return { ok: false, status: 'failed', error: 'Scope changed' }
+        }
+        try {
+          const res = (await this.bridge.request(IPC_METHODS.ACTION_RESUME_IN_WORKTREE, {
+            expectedGeneration: active.generation,
+            targetWorkspaceId: active.workspaceId,
+            agent: params.agent,
+            resumeSessionId: params.resumeSessionId,
+            ...(params.title ? { title: params.title } : {})
+          })) as ActionResumeInWorktreeResult | null
+          return res ?? { ok: false, status: 'failed', error: 'Empty response' }
+        } catch (err) {
+          return { ok: false, status: 'failed', error: safeTruncateErrorMessage(err) }
+        }
+      },
+      runHostCommand: async (action: AllowedHostCommandAction): Promise<ActionRunCommandResult> => {
+        const active = isScopeStillActive()
+        if (!active.ok) {
+          return { ok: false, error: 'Scope changed' }
+        }
+        try {
+          const res = (await this.bridge.request(IPC_METHODS.ACTION_RUN_COMMAND, {
+            expectedGeneration: active.generation,
+            targetWorkspaceId: active.workspaceId,
+            action
+          })) as ActionRunCommandResult | null
+          return res ?? { ok: false, error: 'Empty response' }
+        } catch (err) {
+          return { ok: false, error: safeTruncateErrorMessage(err) }
+        }
+      },
+      copyText: (text: string) => copyTextToClipboard(text)
+    }
+  }
+
+  private clearBlockStale(blockId: BlockId, section?: HTMLElement): void {
+    const timer = this.staleTimers.get(blockId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      this.staleTimers.delete(blockId)
+    }
+    const target = section ?? this.blockElements.get(blockId)?.section
+    if (target) {
+      if (typeof target.removeAttribute === 'function') {
+        target.removeAttribute('data-stale')
+      }
+      setSectionInert(target, false)
+    }
+  }
+
+  private markBlockStale(blockId: BlockId, expectedGeneration: number): void {
+    const elements = this.blockElements.get(blockId)
+    if (!elements) {
+      return
+    }
+    elements.section.setAttribute('data-stale', 'true')
+    setSectionInert(elements.section, true)
+
+    const existing = this.staleTimers.get(blockId)
+    if (existing !== undefined) {
+      clearTimeout(existing)
+    }
+    const timer = setTimeout(() => {
+      this.staleTimers.delete(blockId)
+      if (this.disposed) {
+        return
+      }
+      const rendered = this.lastRendered.get(blockId)
+      if (rendered && rendered.generation < expectedGeneration) {
+        this.clearBlock(blockId)
+      }
+    }, this.staleClearMs)
+    this.staleTimers.set(blockId, timer)
+  }
+
   private applyScopeChange(scope: ActiveScope): void {
     if (this.currentScope && scope.generation < this.currentScope.generation) {
       return
@@ -485,13 +749,18 @@ export class PanelShell {
           rendered.scopeKey !== GLOBAL_SCOPE_KEY &&
           rendered.scopeKey !== scope.scopeKey
         ) {
-          this.clearBlock(blockId)
+          if (scope.workspaceId === null) {
+            this.clearBlock(blockId)
+          } else {
+            this.markBlockStale(blockId, scope.generation)
+          }
         }
       }
     }
   }
 
   private clearBlock(blockId: BlockId): void {
+    this.clearBlockStale(blockId)
     this.lastRendered.delete(blockId)
     const elements = this.blockElements.get(blockId)
     if (elements) {
