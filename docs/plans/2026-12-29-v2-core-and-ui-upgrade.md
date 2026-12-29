@@ -34,9 +34,9 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
 
 #### Track 1A-1 — Context Block DB Reader & Collector
 
-- `src/blocks/context/types.ts`：
+- `src/blocks/context/types.ts` & `view.ts`（阶段 1 最小空安全兼容）：
   - 新增 `ContextCategoryItem`（`id`、`name`、`tokens`、`percent`、`deferred`）、`ContextWindowUsage`（`usedTokens`、`windowTokens`、`percent`、`autoCompactAtTokens`、`inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheCreationTokens`、`durationMs`、`model`、`effort`、`categories`、`deferredCategories`、`freeSpaceTokens`、`freeSpacePercent`、`sourceKind: 'report' | 'estimate'`、`capturedAt`）。
-  - 重构 `ContextBlockData` 新增 `readonly usage: ContextWindowUsage | null`；阶段 1 暂时保留旧版展示字段（`hostLabel?`、`workspaceName?`、`branch?`、`chatTitle?`、`tabKind?`）为可选属性以确保 Batch 1B 编译与旧视图测试无缝通过，阶段 2 Batch 2B-2 替换新视图时清理。
+  - 重构 `ContextBlockData` 新增 `readonly usage: ContextWindowUsage | null`；阶段 1 暂时保留旧版展示字段（`hostLabel?`、`workspaceName?`、`branch?`、`chatTitle?`、`tabKind?`）为可选属性，且 `collector.ts` 不再发射这些已弃用字段；同步由 Worker 1A-1 给 `src/blocks/context/view.ts` 补 `data.hostLabel ?? ''`、`data.workspaceName ?? null` 等空安全回退，保证 Batch 1B 编译与单测零 TS2345 报错，待 Batch 2B-2 替换新视图时直接删除旧可选字段。
 - `src/blocks/context/context-usage-reader.ts`（新建，仅 Worker 侧）：
   - 复用 `src/core/sqlite-readonly.ts` 的 `withReadOnlyDatabase` 与 `.db` + `-wal` 双指纹缓存（`ContextUsageReader`）。
   - 严格索引读取：（1）主键查 `journal_chat_state` 取 `epoch` 与 `context_boundary`；（2）主键查 `agent_session_records` 取 `options.model`、`options.effort` 与 `provider`；（3）通过 `PRAGMA index_list(journal_items)` 验证 `journal_items_kind` 索引存在后，显式执行 `SELECT payload_json FROM journal_items INDEXED BY journal_items_kind WHERE session_id = ? AND epoch = ? AND hidden = 0 AND kind = 'turn' AND sequence > ? ORDER BY ordinal DESC LIMIT 20`（不加 `context_window = 1` 过滤，以完整覆盖 `context_window = 0` 的全部 Codex 会话并消除临时 B-Tree 排序，附加总字节 ≤ 256 KiB 预算），单次读取走 `SEARCH` 索引且严禁全表扫描。
@@ -106,8 +106,8 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
 - `src/core/context-bus.ts`：
   - 支持注入可选 `localHostname`（解析 `os.hostname().replace(/\.local$/i, '')`）与异步 `remoteEnvironmentResolver`（按 5 分钟缓存表查询 `orca environment list --json`）：仅当 `hostId` 为 `runtime:<id>`（或 `workspaceId` 携带可解析环境 ID）时映射 `environment.id` / `runtimeId` → `name`，未命中或失败时安全回退 `'remote'`（绝不猜主机名，也不再展示 `unknown`）；异步回调必须核对 `syncToken` 与 `!disposed` 后才 `commitScope`。
 - `src/worker/index.ts`：
-  - 所有交互 IPC 处理器先校验 `expectedGeneration === bus.getScope().generation` 与目标 `workspaceId`（不匹配返回 `conflict` 拒绝跨工作区误操作）。
-  - `focusTerminal` → 调 `orca.host.call('terminal.focus', { terminalId })`。
+  - 所有交互 IPC 处理器先校验 `expectedGeneration === bus.getScope().generation` 与 `targetWorkspaceId === bus.getScope().workspaceId`（不匹配返回 `conflict` 拒绝跨工作区误操作）。
+  - `focusTerminal` → 先核验 `terminalId` 归属 `targetWorkspaceId`（通过 `terminal.list({ workspaceId })` 或 `agents.list({ workspaceId })` 匹配），确认归属后再调 `orca.host.call('terminal.focus', { terminalId })`。
   - `resumeSession` → 使用原生 `resumeSessionId` 调 `orca.host.call('agent.resume', { workspaceId, agent, sessionId: resumeSessionId })`，返回 `{ terminalId, started }` 后若可用再尝试 `terminal.focus`。
   - `resumeInNewWorktree` → 前置校验：查 `workspace.list()` 确认目标工作区 `kind === 'worktree'` 且 `projectId` 非空（folder 工作区或缺失 `projectId` 直接返回明确错误）；检查 `agents.list({ workspaceId })` 若该会话已在运行则直接聚焦并返回 `already-running` 不建空 worktree；创建参数仅在 `hostId != null` 时携带 `hostId`；若 `workspace.create` 成功但随后 `agent.resume` 拒绝或 `started === false`，返回结构化部分成功结果（携带已创建的 `workspaceId` 与原因，绝不静默丢弃或重复创建）。
   - `runHostCommand` → 白名单校验后调 `orca.host.call('commands.run', { action })`。
@@ -124,9 +124,9 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
   - 新增 `updateMeterBar(rowEl, options)` 原地增量更新函数与轻量 SVG sparkline 渲染/更新函数 `renderSparkline(doc, values, tone)`。
 - `src/panel/index.ts`：
   - 标题映射更新 `machine: 'Host'`。
-  - **作用域切换零抖动与跨工作区防误操作**：`applyScopeChange` 不再立即 `clearBlock` 隐藏清空旧区块，改为给待刷新非全局区块打 `data-stale="true"`（配合 CSS `pointer-events: none` 禁用陈旧交互）并挂 4 秒兜底清理定时器（超时未收到新代次快照即清空隐藏，防止熔断区块残留旧工作区内容）。
-  - **数据指纹去重与安全原地补丁**：对同 `scopeKey` 快照计算稳定业务数据签名（过滤纯 `updatedAt` / `sampledAt` / `fetchedAt`），跨 `scopeKey` 切换绝不跳过，命中去重时必须先清除 `data-stale`、清理兜底定时器并更新 `lastRendered`；仅在 `prevStatus === 'ready' && snapshot.status === 'ready'` 时允许调用 `view.patch()`，并与 `render()` 共用同一 `try/catch` 错误边界（状态在 `degraded`/`error` 与 `ready` 间切换时走完整渲染确保横幅不残留）。
-  - 接线 5 个交互 helper 至 `orcaApi.plugin.request`（自动附带当前 `generation` 与 `workspaceId`）及剪贴板复制。
+  - **作用域切换零抖动与跨工作区防误操作**：`applyScopeChange` 不再立即 `clearBlock` 隐藏清空旧区块，改为给待刷新非全局区块同时设置 `data-stale="true"` 与原生 DOM 属性 `section.inert = true`（彻底阻断指针与键盘聚焦触发）并挂 4 秒兜底清理定时器（超时未收到新代次快照即清空隐藏，防止熔断区块残留旧工作区内容）。
+  - **数据指纹去重与安全原地补丁**：对同 `scopeKey` 快照计算稳定业务数据签名（过滤纯 `updatedAt` / `sampledAt` / `fetchedAt`），跨 `scopeKey` 切换绝不跳过且禁止跨 `scopeKey` 复用旧交互闭包，命中去重时必须先清除 `data-stale`、恢复 `section.inert = false`、清理兜底定时器并更新 `lastRendered`；仅在 `prevStatus === 'ready' && snapshot.status === 'ready'` 且 `scopeKey` 未变时允许调用 `view.patch()`，并与 `render()` 共用同一 `try/catch` 错误边界。
+  - 接线 5 个交互 helper 至 `orcaApi.plugin.request`：每次渲染/补丁构造绑定**当次快照渲染时的 `(snapshot.generation, snapshot.scopeKey, renderedWorkspaceId)`** 的独立 `helpers` 对象（绝不在点击时读取可变的 `this.currentScope`），点击瞬间先校验 `snapshot.generation === this.currentScope?.generation` 再向 Worker 发起请求，杜绝键盘或延迟点击误作用于新工作区。
 
 #### Batch 2B — Parallel Block View Upgrades (3 Disjoint Workers)
 
@@ -158,8 +158,8 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
 
 ### Batch 1A — 阶段 1 并行核心模块实施（4 路独立 Worker，零文件重叠）
 
-- **Worker 1A-1（Context DB Reader & Collector）**：
-  - 拥有文件：`src/blocks/context/types.ts`、`src/blocks/context/context-usage-reader.ts`、`src/blocks/context/collector.ts`、`tests/blocks/context.test.ts`
+- **Worker 1A-1（Context DB Reader, Collector & 过渡视图空安全兼容）**：
+  - 拥有文件：`src/blocks/context/types.ts`、`src/blocks/context/context-usage-reader.ts`、`src/blocks/context/collector.ts`、`src/blocks/context/view.ts`、`tests/blocks/context.test.ts`
 - **Worker 1A-2（Host CPU 准确度修复 + 芯片 + GPU + 内存趋势缓冲）**：
   - 拥有文件：`src/blocks/machine/types.ts`、`src/blocks/machine/local-vitals.ts`、`src/blocks/machine/collector.ts`、`tests/blocks/machine.test.ts`
 - **Worker 1A-3（Tasks & Threads Fork 修复 + 远程容错 + 原生恢复 ID 与集成单测）**：

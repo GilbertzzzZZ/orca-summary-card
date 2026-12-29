@@ -38,7 +38,7 @@ status: active
   2. **每次推送全量拆除重建 DOM**：`PanelShell.renderBlock` 每次收到快照都执行 `clearChildren(elements.body)`，哪怕只有时间戳变化也整块销毁再重建，导致进度条无法平滑过渡、滚动位置与 hover 态频繁丢失。
   3. **瞬时降级横幅撑开高度**：例如 `Host` 区块休眠唤醒后首帧因旧 CPU 基线过期返回 `CPU unavailable` 黄色横幅，8 秒后恢复正常又撤掉横幅，引发整页高度跳变。
 - **已确定优化方案**：
-  - **Stale-While-Revalidate 作用域切换**：切换 thread 时保留上一帧渲染结构与高度，同时给陈旧区块加 `data-stale="true"` 与禁用指针交互（`pointer-events: none`）并配 4 秒兜底清理定时器，且所有写操作 IPC 携带 `(expectedGeneration, targetWorkspaceId)` 由 Worker 校验通过后执行，防止跨工作区误操作或熔断区块长期残留。
+  - **Stale-While-Revalidate 作用域切换**：切换 thread 时保留上一帧渲染结构与高度，同时给陈旧区块设置 `data-stale="true"` 与原生 `inert = true`（彻底阻断指针与键盘触发）并配 4 秒兜底清理定时器；每次渲染将交互回调绑定到当次快照的 `(generation, scopeKey, workspaceId)`，由 Worker 复核代次与目标归属，严禁跨 `scopeKey` 复用旧交互闭包。
   - **数据指纹去重**：同作用域下跳过仅 `sampledAt` / `fetchedAt` 变化而展示数据完全一致的快照重绘；命中去重时仍清除 `data-stale` 并更新渲染印记，跨 `scopeKey` 切换绝不跳过。
   - **原地 DOM 增量更新**：仅在前后状态均为 `ready` 时允许走 `view.patch()`（与 `render()` 共享同一 Error Boundary），高频刷新区块复用既有 DOM 节点只增量更新文本、宽度与属性，状态在 `degraded` 与 `ready` 间切换时走完整渲染确保横幅不残留。
   - **消除可避免的瞬时横幅**：唤醒首帧沿用稳定基线或静默等待有效窗口，不在正常周期内闪现临时警告框。
