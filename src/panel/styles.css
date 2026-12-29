@@ -1,11 +1,15 @@
-/* Orca Summary Card — Orca-native typography, UI scale, light/dark tokens, and zero-jitter polish. */
+/* Orca Summary Card — Orca-native flat sidebar, true 14px typography, 68px trend chart, and unified 4-family controls. */
 
 :root {
   color-scheme: dark;
   --sc-bg: var(--orca-background, #111317);
   --sc-fg: var(--orca-foreground, #e6e8ec);
   --sc-muted-fg: var(--orca-muted-foreground, #9aa1ad);
-  --sc-card-bg: var(--orca-card, rgba(255, 255, 255, 0.03));
+  --sc-card-bg: var(--orca-card, #181a1f);
+  --sc-select-bg: #1f2229;
+  --sc-chart-bg: rgba(0, 0, 0, 0.16);
+  --sc-tooltip-bg: var(--orca-popover, #1f2229);
+  --sc-tooltip-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
   --sc-border: var(--orca-border, rgba(255, 255, 255, 0.12));
   --sc-tree-line: rgba(255, 255, 255, 0.28);
   --sc-accent: var(--orca-ring, #5ea1ff);
@@ -25,6 +29,7 @@
   --sc-danger-bg: rgba(229, 83, 75, 0.14);
   --sc-danger-border: rgba(229, 83, 75, 0.4);
   --sc-marker: rgba(255, 255, 255, 0.9);
+  --sc-select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%239aa1ad' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
   --sc-radius: var(--orca-radius, 0.375rem);
   --sc-font-sans: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
   --sc-font-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
@@ -35,7 +40,11 @@ html.light {
   --sc-bg: var(--orca-background, #ffffff);
   --sc-fg: var(--orca-foreground, #1a1d23);
   --sc-muted-fg: var(--orca-muted-foreground, #5f6672);
-  --sc-card-bg: var(--orca-card, rgba(0, 0, 0, 0.02));
+  --sc-card-bg: var(--orca-card, #f7f8fa);
+  --sc-select-bg: #ffffff;
+  --sc-chart-bg: rgba(0, 0, 0, 0.03);
+  --sc-tooltip-bg: var(--orca-popover, #ffffff);
+  --sc-tooltip-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
   --sc-border: var(--orca-border, rgba(0, 0, 0, 0.12));
   --sc-tree-line: rgba(0, 0, 0, 0.28);
   --sc-accent: var(--orca-ring, #1f6feb);
@@ -55,6 +64,7 @@ html.light {
   --sc-danger-bg: rgba(207, 34, 46, 0.09);
   --sc-danger-border: rgba(207, 34, 46, 0.3);
   --sc-marker: rgba(26, 29, 35, 0.85);
+  --sc-select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16' fill='none' stroke='%235f6672' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
 }
 
 *,
@@ -63,25 +73,31 @@ html.light {
   box-sizing: border-box;
 }
 
+/* Keep html at default 16px root so 1rem === 16px natively without double-scaling */
 html,
 body {
   margin: 0;
   padding: 0;
-  background: var(--sc-bg);
+  background: var(--sc-card-bg);
   color: var(--sc-fg);
+}
+
+body {
   font-family: var(--sc-font-sans);
-  font-size: 0.8125rem;
+  font-size: 0.875rem;
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }
 
-button {
+button,
+select {
   font-family: inherit;
   font-size: inherit;
   color: inherit;
 }
 
-button:focus-visible {
+button:focus-visible,
+select:focus-visible {
   outline: 2px solid var(--sc-focus-ring);
   outline-offset: 1px;
 }
@@ -94,9 +110,9 @@ button:focus-visible {
   vertical-align: middle;
 }
 
+/* Keep full color opacity for branded provider SVGs; currentColor brands inherit --sc-fg */
 .sc-provider-icon {
   color: var(--sc-fg);
-  opacity: 0.9;
 }
 
 @keyframes sc-spin {
@@ -112,51 +128,209 @@ button:focus-visible {
   animation: sc-spin 900ms linear infinite;
 }
 
-.sc-icon-btn {
+/* ============================================================================
+ * Unified 4-Family Interactive Control System
+ * ============================================================================ */
+
+/* Family 1: Inline fold/expand text toggles */
+.sc-inline-toggle,
+.sc-wr-toggle,
+.sc-ip-toggle,
+.sc-side-chats-toggle,
+.sc-tree-ancestors-toggle,
+.sc-tree-completed-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  align-self: flex-start;
+  padding: 0.1875rem 0.375rem;
+  margin-left: -0.375rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--sc-muted-fg);
+  background: transparent;
+  border: none;
+  border-radius: 0.25rem;
+  cursor: pointer;
+  text-align: left;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.sc-inline-toggle:hover,
+.sc-wr-toggle:hover,
+.sc-ip-toggle:hover,
+.sc-side-chats-toggle:hover,
+.sc-tree-ancestors-toggle:hover,
+.sc-tree-completed-toggle:hover {
+  color: var(--sc-fg);
+  background: var(--sc-surface-hover);
+}
+
+/* Family 3: Bordered pill/select controls */
+.sc-ctrl-btn,
+.sc-ctrl-select,
+.sc-retry-btn,
+.sc-quota-mode-btn,
+.sc-host-range-select,
+.sc-wr-pr-btn,
+.sc-ctx-compact-btn {
   appearance: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 0.1875rem;
+  gap: 0.25rem;
+  height: 1.375rem;
+  padding: 0 0.4375rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--sc-fg);
+  background: transparent;
+  border: 1px solid var(--sc-border);
+  border-radius: 0.25rem;
+  cursor: pointer;
+  flex-shrink: 0;
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.sc-ctrl-btn:hover,
+.sc-ctrl-select:hover,
+.sc-retry-btn:hover,
+.sc-quota-mode-btn:hover,
+.sc-host-range-select:hover,
+.sc-wr-pr-btn:hover,
+.sc-ctx-compact-btn:hover {
+  background: var(--sc-surface-hover);
+}
+
+.sc-ctrl-select,
+.sc-host-range-select {
+  display: inline-block;
+  padding-right: 1.25rem;
+  background-color: transparent;
+  background-image: var(--sc-select-arrow);
+  background-repeat: no-repeat;
+  background-position: right 0.3125rem center;
+  background-size: 0.75rem 0.75rem;
+  line-height: 1.25rem;
+}
+
+.sc-ctrl-select option,
+.sc-host-range-select option {
+  color: var(--sc-fg);
+  background-color: var(--sc-select-bg);
+}
+
+.sc-ctrl-select[hidden],
+.sc-host-range-select[hidden] {
+  display: none;
+}
+
+/* Family 2: Icon action buttons (placed after Family 3 so icon buttons stay borderless square even if paired) */
+.sc-icon-btn,
+.sc-ip-refresh,
+.sc-quota-refresh-btn,
+.sc-host-trends-all-btn,
+.sc-row-action-btn,
+.sc-open-tasks-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.375rem;
+  height: 1.375rem;
+  padding: 0;
   color: var(--sc-muted-fg);
   background: transparent;
   border: 1px solid transparent;
   border-radius: 0.25rem;
   cursor: pointer;
   flex-shrink: 0;
+  transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
 }
 
-.sc-icon-btn:hover {
+.sc-icon-btn:hover,
+.sc-icon-btn[aria-expanded="true"],
+.sc-ip-refresh:hover,
+.sc-quota-refresh-btn:hover,
+.sc-host-trends-all-btn:hover,
+.sc-host-trends-all-btn[aria-expanded="true"],
+.sc-row-action-btn:hover,
+.sc-open-tasks-btn:hover {
   color: var(--sc-fg);
   background: var(--sc-surface-hover);
   border-color: var(--sc-border);
 }
 
+/* Family 4: Inline copyable text controls */
+.sc-wr-chat-btn,
+.sc-wr-branch-btn,
+.sc-host-identity-btn {
+  appearance: none;
+  background: transparent;
+  border: none;
+  border-radius: 0.25rem;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.sc-wr-chat-btn:hover,
+.sc-wr-branch-btn:hover {
+  color: var(--sc-fg);
+  background: var(--sc-surface-hover);
+}
+
+.sc-host-identity-btn:hover {
+  background: var(--sc-surface-hover);
+}
+
+.sc-host-identity-btn:hover .sc-host-name {
+  color: var(--sc-accent);
+}
+
+.sc-wr-chat-btn[data-copied="true"],
+.sc-wr-branch-btn[data-copied="true"],
+.sc-host-identity-btn[data-copied="true"],
+.sc-host-identity-btn[data-copied="true"] .sc-host-name {
+  color: var(--sc-ok);
+}
+
+/* ============================================================================
+ * Orca-Native Flat Borderless Sidebar Layout
+ * ============================================================================ */
+
 .sc-root {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  padding: 0.5rem;
+  gap: 0;
+  padding: 0;
   width: 100%;
   min-width: 0;
 }
 
-/* Independent block shell with SWR stale guard */
+/* Full-bleed flat block with locked sibling divider rule */
 .sc-block {
   position: relative;
   display: flex;
   flex-direction: column;
-  gap: 0.375rem;
-  padding: 0.5rem 0.625rem;
-  background: var(--sc-card-bg);
-  border: 1px solid var(--sc-border);
-  border-radius: var(--sc-radius);
+  gap: 0.4375rem;
+  padding: 0.625rem 0.75rem;
+  background: transparent;
+  border: none;
+  border-radius: 0;
   min-width: 0;
   transition: opacity 140ms ease-out;
 }
 
 .sc-block[hidden] {
   display: none;
+}
+
+.sc-block:not([hidden]) ~ .sc-block:not([hidden]) {
+  border-top: 1px solid var(--sc-border);
 }
 
 .sc-block[data-stale="true"] {
@@ -174,11 +348,12 @@ button:focus-visible {
 
 .sc-block-title {
   margin: 0;
-  font-size: 0.6875rem;
+  font-size: 0.8125rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--sc-muted-fg);
+  line-height: 1.35;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--sc-fg);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -228,29 +403,8 @@ button:focus-visible {
   overflow-wrap: anywhere;
 }
 
-.sc-retry-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.25rem;
-  flex-shrink: 0;
-  padding: 0.125rem 0.5rem;
-  font-size: 0.75rem;
-  font-weight: 500;
-  line-height: 1.4;
-  color: var(--sc-fg);
-  background: transparent;
-  border: 1px solid var(--sc-border);
-  border-radius: 0.25rem;
-  cursor: pointer;
-}
-
-.sc-retry-btn:hover {
-  background: var(--sc-surface-hover);
-}
-
 .sc-panel-notice {
+  margin: 0.5rem 0.75rem;
   padding: 0.375rem 0.5rem;
   border-radius: 0.25rem;
   font-size: 0.75rem;
@@ -277,10 +431,10 @@ button:focus-visible {
   margin: 0;
   padding: 0.25rem 0.375rem;
   font-family: var(--sc-font-mono);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   line-height: 1.35;
   color: var(--sc-fg);
-  background: var(--sc-bg);
+  background: var(--sc-chart-bg);
   border: 1px solid var(--sc-border);
   border-radius: 0.25rem;
   white-space: pre-wrap;
@@ -289,15 +443,18 @@ button:focus-visible {
   overflow: auto;
 }
 
-/* Shared MeterBar & Sparkline (Quota, Host, Context) */
+/* ============================================================================
+ * Shared MeterBar (AI Provider, Host, Context) & Legacy Sparkline
+ * ============================================================================ */
+
 .sc-meter-row {
   display: grid;
-  grid-template-columns: minmax(3.2rem, auto) minmax(3rem, 1fr) auto;
+  grid-template-columns: minmax(3.5rem, auto) minmax(3rem, 1fr) auto;
   align-items: center;
   gap: 0.5rem;
   min-width: 0;
   width: 100%;
-  font-size: 0.75rem;
+  font-size: 0.8125rem;
 }
 
 .sc-meter-clickable {
@@ -372,10 +529,10 @@ button:focus-visible {
   text-align: right;
 }
 
-/* Quota dual fixed-width columns: pct | sep | countdown */
+/* AI Provider dual fixed-width columns: pct | sep | countdown */
 .sc-meter-value-dual {
   display: inline-grid;
-  grid-template-columns: 4.2ch 1.5ch 6.5ch;
+  grid-template-columns: 4.2ch 1.4ch 7ch;
   align-items: center;
   justify-items: end;
 }
@@ -398,7 +555,7 @@ button:focus-visible {
 /* Host spaced-slash fixed-width columns: used / total unit */
 .sc-meter-value-ratio {
   display: inline-grid;
-  grid-template-columns: 4.2ch auto 3.4ch 2.6ch;
+  grid-template-columns: 4.5ch auto 3.8ch 3ch;
   justify-content: end;
   align-items: center;
   justify-items: end;
@@ -425,14 +582,14 @@ button:focus-visible {
   white-space: pre;
 }
 
-/* Sparkline trend chart under Host metrics */
+/* Legacy sparkline fallback */
 .sc-sparkline {
   display: flex;
   align-items: center;
   gap: 0.5rem;
   padding: 0.25rem 0.375rem;
   margin: 0.125rem 0 0.25rem;
-  background: var(--sc-bg);
+  background: var(--sc-chart-bg);
   border: 1px solid var(--sc-border);
   border-radius: 0.25rem;
   min-width: 0;
@@ -477,12 +634,200 @@ button:focus-visible {
 .sc-sparkline-empty,
 .sc-sparkline-fallback {
   font-family: var(--sc-font-mono);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   white-space: nowrap;
 }
 
-/* Block 2: Workspace Repos (top block with Workspace & Chat identity, flat additional list, default green/red diffs) */
+/* ============================================================================
+ * 68px Interactive Host Trend Chart
+ * ============================================================================ */
+
+.sc-trend-chart {
+  margin: 0.25rem 0 0.5rem;
+  padding: 0.375rem 0.5rem;
+  background: var(--sc-chart-bg);
+  border: 1px solid var(--sc-border);
+  border-radius: 0.375rem;
+  min-width: 0;
+}
+
+.sc-trend-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.6875rem;
+  color: var(--sc-muted-fg);
+  margin-bottom: 0.25rem;
+  min-height: 0.875rem;
+}
+
+.sc-trend-recorded {
+  white-space: nowrap;
+}
+
+.sc-trend-peak {
+  font-family: var(--sc-font-mono);
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.sc-trend-stage {
+  position: relative;
+  width: 100%;
+  height: 68px;
+  cursor: crosshair;
+  user-select: none;
+}
+
+.sc-trend-svg {
+  display: block;
+  width: 100%;
+  height: 68px;
+  overflow: visible;
+}
+
+.sc-trend-grid {
+  stroke: var(--sc-border);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+  vector-effect: non-scaling-stroke;
+  opacity: 0.75;
+}
+
+.sc-trend-line {
+  stroke: var(--sc-accent);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.sc-trend-area {
+  fill: var(--sc-accent);
+  fill-opacity: 0.16;
+  stroke: none;
+}
+
+.sc-trend-single-dot {
+  fill: var(--sc-accent);
+}
+
+.sc-trend-crosshair {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--sc-muted-fg);
+  opacity: 0.6;
+  pointer-events: none;
+  transform: translateX(-0.5px);
+}
+
+.sc-trend-dot {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sc-accent);
+  border: 1.5px solid var(--sc-card-bg);
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+
+.sc-trend-chart.sc-tone-warning .sc-trend-line {
+  stroke: var(--sc-warning);
+}
+
+.sc-trend-chart.sc-tone-warning .sc-trend-area {
+  fill: var(--sc-warning);
+}
+
+.sc-trend-chart.sc-tone-warning .sc-trend-single-dot {
+  fill: var(--sc-warning);
+}
+
+.sc-trend-chart.sc-tone-warning .sc-trend-dot {
+  background: var(--sc-warning);
+}
+
+.sc-trend-chart.sc-tone-danger .sc-trend-line {
+  stroke: var(--sc-danger);
+}
+
+.sc-trend-chart.sc-tone-danger .sc-trend-area {
+  fill: var(--sc-danger);
+}
+
+.sc-trend-chart.sc-tone-danger .sc-trend-single-dot {
+  fill: var(--sc-danger);
+}
+
+.sc-trend-chart.sc-tone-danger .sc-trend-dot {
+  background: var(--sc-danger);
+}
+
+.sc-trend-crosshair[hidden],
+.sc-trend-dot[hidden],
+.sc-trend-tooltip[hidden] {
+  display: none;
+}
+
+.sc-trend-tooltip {
+  position: absolute;
+  top: 4px;
+  z-index: 2;
+  padding: 0.1875rem 0.4375rem;
+  font-family: var(--sc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.6875rem;
+  line-height: 1.3;
+  color: var(--sc-fg);
+  background: var(--sc-tooltip-bg);
+  border: 1px solid var(--sc-border);
+  border-radius: 0.25rem;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--sc-tooltip-shadow);
+}
+
+.sc-trend-tooltip-right {
+  transform: translateX(6px);
+}
+
+.sc-trend-tooltip-left {
+  transform: translateX(calc(-100% - 6px));
+}
+
+.sc-trend-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 68px;
+  font-size: 0.75rem;
+  color: var(--sc-muted-fg);
+}
+
+.sc-trend-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 0.25rem;
+  font-family: var(--sc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.6875rem;
+  color: var(--sc-muted-fg);
+}
+
+.sc-trend-tick {
+  white-space: nowrap;
+}
+
+/* ============================================================================
+ * Block: Workspace Repos
+ * ============================================================================ */
+
 .sc-wr-root,
 .sc-wr-body,
 .sc-wr-additional-list {
@@ -496,21 +841,22 @@ button:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 0.1875rem;
-  padding-bottom: 0.3125rem;
+  padding-bottom: 0.375rem;
   border-bottom: 1px solid var(--sc-border);
   min-width: 0;
 }
 
 .sc-wr-id-row {
   display: grid;
-  grid-template-columns: 4.5rem minmax(0, 1fr);
+  grid-template-columns: 5rem minmax(0, 1fr);
   align-items: center;
   gap: 0.375rem;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   min-width: 0;
 }
 
 .sc-wr-id-key {
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   white-space: nowrap;
 }
@@ -525,20 +871,9 @@ button:focus-visible {
 }
 
 .sc-wr-chat-btn {
-  appearance: none;
-  padding: 0;
-  background: transparent;
-  border: none;
+  padding: 0 0.1875rem;
+  margin-left: -0.1875rem;
   text-align: left;
-  cursor: pointer;
-}
-
-.sc-wr-chat-btn:hover {
-  text-decoration: underline;
-}
-
-.sc-wr-chat-btn[data-copied="true"] {
-  color: var(--sc-ok);
 }
 
 .sc-wr-remote-note {
@@ -553,7 +888,7 @@ button:focus-visible {
   min-width: 0;
 }
 
-/* Flat Additional Repos: strictly NO left indent or border */
+/* Flat Additional Repos: no left indent or border */
 .sc-wr-additional-list {
   padding-left: 0;
   margin-left: 0;
@@ -565,14 +900,14 @@ button:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 0.375rem;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   min-width: 0;
 }
 
 .sc-wr-row-bottom {
   font-family: var(--sc-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
 }
 
 .sc-wr-name,
@@ -602,7 +937,7 @@ button:focus-visible {
 .sc-wr-branch,
 .sc-wr-branch-btn {
   font-family: var(--sc-font-mono);
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   white-space: nowrap;
   overflow: hidden;
@@ -612,21 +947,7 @@ button:focus-visible {
 }
 
 .sc-wr-branch-btn {
-  appearance: none;
-  padding: 0 0.125rem;
-  background: transparent;
-  border: none;
-  border-radius: 0.1875rem;
-  cursor: pointer;
-}
-
-.sc-wr-branch-btn:hover {
-  color: var(--sc-fg);
-  background: var(--sc-surface-hover);
-}
-
-.sc-wr-branch-btn[data-copied="true"] {
-  color: var(--sc-ok);
+  padding: 0 0.1875rem;
 }
 
 .sc-wr-detached {
@@ -636,6 +957,25 @@ button:focus-visible {
 .sc-wr-sync {
   color: var(--sc-muted-fg);
   white-space: nowrap;
+}
+
+.sc-wr-ahead {
+  color: var(--sc-ok);
+  font-weight: 500;
+}
+
+.sc-wr-behind {
+  color: var(--sc-danger);
+  font-weight: 500;
+}
+
+.sc-wr-sync-zero {
+  color: var(--sc-muted-fg);
+  font-weight: 400;
+}
+
+.sc-wr-sync-sep {
+  white-space: pre;
 }
 
 .sc-wr-error {
@@ -664,44 +1004,14 @@ button:focus-visible {
 }
 
 .sc-wr-pr-btn {
-  appearance: none;
-  padding: 0 0.25rem;
   font-family: var(--sc-font-mono);
-  font-size: 0.6875rem;
   color: var(--sc-accent);
-  background: transparent;
-  border: 1px solid var(--sc-border);
-  border-radius: 0.1875rem;
-  cursor: pointer;
-  white-space: nowrap;
 }
 
-.sc-wr-pr-btn:hover {
-  background: var(--sc-surface-hover);
-}
+/* ============================================================================
+ * Block: Issues & PRs
+ * ============================================================================ */
 
-.sc-wr-toggle {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  padding: 0.125rem 0.25rem;
-  font-size: 0.75rem;
-  color: var(--sc-muted-fg);
-  background: transparent;
-  border: none;
-  border-radius: 0.25rem;
-  cursor: pointer;
-  text-align: left;
-  align-self: flex-start;
-}
-
-.sc-wr-toggle:hover {
-  color: var(--sc-fg);
-  background: var(--sc-surface-hover);
-}
-
-/* Block 3: Issues & PRs (pinned fixed-width #N BEFORE title, comment icon + count, PR CI) */
 .sc-ip-root,
 .sc-ip-group {
   display: flex;
@@ -710,40 +1020,22 @@ button:focus-visible {
   min-width: 0;
 }
 
+/* Align refresh icon vertically dead-center with the 13px block title under 0.625rem 0.75rem padding */
 .sc-ip-toolbar {
   position: absolute;
-  top: 0.3125rem;
-  right: 0.625rem;
+  top: 0.5rem;
+  right: 0.75rem;
   display: flex;
   align-items: center;
 }
 
-.sc-ip-refresh {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0.1875rem;
-  color: var(--sc-muted-fg);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 0.25rem;
-  cursor: pointer;
-}
-
-.sc-ip-refresh:hover {
-  color: var(--sc-fg);
-  background: var(--sc-surface-hover);
-  border-color: var(--sc-border);
-}
-
 .sc-ip-group-issues + .sc-ip-group-prs {
-  padding-top: 0.3125rem;
+  padding-top: 0.375rem;
   border-top: 1px solid var(--sc-border);
 }
 
 .sc-ip-offline {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-warning);
 }
 
@@ -753,17 +1045,19 @@ button:focus-visible {
   flex-direction: row;
   align-items: center;
   gap: 0.375rem;
-  width: 100%;
-  padding: 0.1875rem 0.3125rem;
+  padding: 0.25rem 0.375rem;
+  margin: 0 -0.375rem;
+  width: calc(100% + 0.75rem);
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
-  border-radius: 0.3125rem;
+  border-radius: 0.25rem;
   color: var(--sc-fg);
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   line-height: 1.35;
   cursor: pointer;
   min-width: 0;
+  transition: background 120ms ease, border-color 120ms ease;
 }
 
 .sc-ip-item:hover:not(.sc-ip-disabled) {
@@ -833,7 +1127,7 @@ button:focus-visible {
   width: var(--sc-ip-num-width, 5ch);
   font-family: var(--sc-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   text-align: right;
   white-space: nowrap;
@@ -858,7 +1152,7 @@ button:focus-visible {
   margin-left: auto;
   font-family: var(--sc-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   white-space: nowrap;
 }
 
@@ -893,25 +1187,10 @@ button:focus-visible {
   color: var(--sc-warning);
 }
 
-.sc-ip-toggle {
-  appearance: none;
-  align-self: flex-start;
-  padding: 0.125rem 0.3125rem;
-  font-size: 0.75rem;
-  color: var(--sc-muted-fg);
-  background: transparent;
-  border: none;
-  border-radius: 0.25rem;
-  cursor: pointer;
-  text-align: left;
-}
+/* ============================================================================
+ * Block: Tasks & Threads
+ * ============================================================================ */
 
-.sc-ip-toggle:hover {
-  color: var(--sc-fg);
-  background: var(--sc-surface-hover);
-}
-
-/* Block 4: Tasks & Threads (Current Task expanded + SVG icons, Side chats Fork badge, Thread Tree crisp lines + hover actions) */
 .sc-tt-root,
 .sc-tt-upper,
 .sc-tt-lower,
@@ -926,10 +1205,10 @@ button:focus-visible {
 }
 
 .sc-tt-subheading {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--sc-muted-fg);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 
 .sc-current-task-head-row {
@@ -937,6 +1216,30 @@ button:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 0.375rem;
+}
+
+.sc-current-task-header {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3125rem;
+  padding: 0.1875rem 0.375rem;
+  margin-left: -0.375rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--sc-muted-fg);
+  background: transparent;
+  border: none;
+  border-radius: 0.25rem;
+  cursor: pointer;
+  text-align: left;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.sc-current-task-header:hover {
+  color: var(--sc-fg);
+  background: var(--sc-surface-hover);
 }
 
 .sc-side-chats-header,
@@ -951,9 +1254,10 @@ button:focus-visible {
   display: flex;
   align-items: center;
   gap: 0.375rem;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   min-width: 0;
-  padding: 0.0625rem 0.1875rem;
+  padding: 0.125rem 0.25rem;
+  margin: 0 -0.25rem;
   border-radius: 0.25rem;
 }
 
@@ -1003,8 +1307,9 @@ button:focus-visible {
   flex-shrink: 0;
   padding: 0 0.3125rem;
   border-radius: 999px;
-  font-size: 0.625rem;
+  font-size: 0.6875rem;
   font-weight: 600;
+  line-height: 1.35;
   color: var(--sc-merged);
   background: var(--sc-merged-bg);
   border: 1px solid var(--sc-merged-border);
@@ -1013,7 +1318,7 @@ button:focus-visible {
 .sc-side-chat-state,
 .sc-tree-state,
 .sc-current-task-count {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   white-space: nowrap;
   flex-shrink: 0;
@@ -1040,32 +1345,6 @@ button:focus-visible {
   background: var(--sc-ok);
 }
 
-.sc-side-chats-toggle,
-.sc-current-task-header,
-.sc-tree-ancestors-toggle,
-.sc-tree-completed-toggle {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.3125rem;
-  padding: 0.125rem 0.25rem;
-  font-size: 0.75rem;
-  color: var(--sc-muted-fg);
-  background: transparent;
-  border: none;
-  border-radius: 0.25rem;
-  cursor: pointer;
-  text-align: left;
-}
-
-.sc-side-chats-toggle:hover,
-.sc-current-task-header:hover,
-.sc-tree-ancestors-toggle:hover,
-.sc-tree-completed-toggle:hover {
-  color: var(--sc-fg);
-  background: var(--sc-surface-hover);
-}
-
 .sc-divider {
   margin: 0.25rem 0;
   border: 0;
@@ -1085,7 +1364,7 @@ button:focus-visible {
   display: flex;
   align-items: center;
   gap: 0.375rem;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
 }
 
 .sc-step-marker {
@@ -1130,7 +1409,7 @@ button:focus-visible {
   display: flex;
   align-items: center;
   gap: 0.3125rem;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   color: var(--sc-muted-fg);
 }
 
@@ -1159,12 +1438,12 @@ button:focus-visible {
   background: var(--sc-tree-line);
 }
 
-/* Horizontal branch arm (├─ / └─) */
+/* Horizontal branch arm (├─ / └─) aligned to 14px row vertical center */
 .sc-tree-branch::after {
   content: "";
   position: absolute;
   left: -0.625rem;
-  top: 0.6875rem;
+  top: 0.75rem;
   width: 0.75rem;
   height: 1.5px;
   background: var(--sc-tree-line);
@@ -1173,7 +1452,7 @@ button:focus-visible {
 /* Last child terminates vertical trunk neatly at horizontal arm */
 .sc-tree-branch-last::before {
   bottom: auto;
-  height: 0.75rem;
+  height: 0.8125rem;
 }
 
 .sc-tree-current-dot {
@@ -1185,15 +1464,11 @@ button:focus-visible {
   flex-shrink: 0;
 }
 
-.sc-tree-actions,
-.sc-row-action-btn {
+.sc-tree-actions {
   display: inline-flex;
   align-items: center;
   gap: 0.125rem;
   flex-shrink: 0;
-}
-
-.sc-tree-actions {
   opacity: 0.18;
   transition: opacity 120ms ease-out;
 }
@@ -1207,29 +1482,16 @@ button:focus-visible {
   opacity: 1;
 }
 
-.sc-row-action-btn {
-  appearance: none;
-  padding: 0.125rem;
-  color: var(--sc-muted-fg);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 0.25rem;
-  cursor: pointer;
-}
-
-.sc-row-action-btn:hover {
-  color: var(--sc-fg);
-  background: var(--sc-bg);
-  border-color: var(--sc-border);
-}
-
 .sc-tree-action-feedback {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-warning);
   padding-left: 0.375rem;
 }
 
-/* Block 1: Context (Conversation Context Window & Token Usage above Quota) */
+/* ============================================================================
+ * Block: Context
+ * ============================================================================ */
+
 .sc-ctx-root {
   display: flex;
   flex-direction: column;
@@ -1257,7 +1519,7 @@ button:focus-visible {
 }
 
 .sc-ctx-model {
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   font-weight: 500;
   color: var(--sc-fg);
   white-space: nowrap;
@@ -1303,7 +1565,7 @@ button:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   min-width: 0;
 }
@@ -1316,31 +1578,22 @@ button:focus-visible {
 }
 
 .sc-ctx-compact-btn {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  padding: 0.0625rem 0.375rem;
   font-family: var(--sc-font-mono);
-  font-size: 0.6875rem;
-  font-weight: 600;
   color: var(--sc-warning);
   background: var(--sc-warning-bg);
-  border: 1px solid var(--sc-warning-border);
-  border-radius: 0.25rem;
-  cursor: pointer;
-  flex-shrink: 0;
+  border-color: var(--sc-warning-border);
 }
 
 .sc-ctx-compact-btn:hover {
-  filter: brightness(1.08);
+  background: var(--sc-warning-bg);
+  border-color: var(--sc-warning);
 }
 
 .sc-ctx-breakdown {
   display: flex;
   flex-direction: column;
   gap: 0.1875rem;
-  padding-top: 0.25rem;
+  padding-top: 0.3125rem;
   border-top: 1px solid var(--sc-border);
 }
 
@@ -1349,7 +1602,7 @@ button:focus-visible {
   align-items: baseline;
   justify-content: space-between;
   gap: 0.5rem;
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   min-width: 0;
 }
 
@@ -1368,7 +1621,7 @@ button:focus-visible {
 .sc-ctx-detail-val {
   font-family: var(--sc-font-mono);
   font-variant-numeric: tabular-nums;
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   white-space: nowrap;
   flex-shrink: 0;
@@ -1381,11 +1634,14 @@ button:focus-visible {
 }
 
 .sc-ctx-deferred-caption {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
 }
 
-/* Block 5: Quota (Provider SVG icon, full account ellipsis, 5H/7D dual fixed-width columns) */
+/* ============================================================================
+ * Block: AI Provider (formerly Quota)
+ * ============================================================================ */
+
 .sc-quota {
   display: flex;
   flex-direction: column;
@@ -1394,20 +1650,20 @@ button:focus-visible {
 }
 
 .sc-quota .sc-meter-row {
-  grid-template-columns: 6.75rem minmax(2.5rem, 1fr) auto;
+  grid-template-columns: 7rem minmax(2.5rem, 1fr) auto;
   column-gap: 0.4375rem;
 }
 
 .sc-quota-identity {
   display: flex;
   align-items: center;
-  gap: 0.3125rem;
+  gap: 0.375rem;
   min-width: 0;
   overflow: hidden;
 }
 
 .sc-quota-provider {
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   font-weight: 600;
   color: var(--sc-fg);
   white-space: nowrap;
@@ -1424,10 +1680,13 @@ button:focus-visible {
 
 .sc-quota-footnote,
 .sc-quota-reset-credits {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
 }
 
-/* Block 6: Host (formerly Machine — Host name + chip subtitle, CPU/GPU/Memory/Disk, spaced ratio & sparklines) */
+/* ============================================================================
+ * Block: Host (formerly Machine)
+ * ============================================================================ */
+
 .sc-machine,
 .sc-host {
   display: flex;
@@ -1445,27 +1704,27 @@ button:focus-visible {
   padding-bottom: 0.125rem;
 }
 
+.sc-host-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  flex-shrink: 0;
+}
+
 .sc-host-identity-btn {
-  appearance: none;
   display: inline-flex;
   align-items: baseline;
   gap: 0.25rem;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 0;
-  background: transparent;
-  border: none;
+  padding: 0.0625rem 0.25rem;
+  margin-left: -0.25rem;
   text-align: left;
-  cursor: pointer;
   overflow: hidden;
 }
 
-.sc-host-identity-btn:hover .sc-host-name {
-  color: var(--sc-accent);
-}
-
 .sc-host-name {
-  font-size: 0.75rem;
+  font-size: 0.875rem;
   font-weight: 600;
   color: var(--sc-fg);
   white-space: nowrap;
@@ -1478,7 +1737,7 @@ button:focus-visible {
 }
 
 .sc-host-chip {
-  font-size: 0.6875rem;
+  font-size: 0.75rem;
   color: var(--sc-muted-fg);
   white-space: nowrap;
   overflow: hidden;
@@ -1494,6 +1753,6 @@ button:focus-visible {
 
 .sc-machine .sc-meter-row,
 .sc-host .sc-meter-row {
-  grid-template-columns: 3.4rem minmax(3rem, 1fr) 7.2rem;
+  grid-template-columns: 3.625rem minmax(3rem, 1fr) 7.25rem;
   column-gap: 0.5rem;
 }

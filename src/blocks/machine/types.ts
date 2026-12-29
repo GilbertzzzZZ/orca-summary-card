@@ -155,16 +155,6 @@ export interface HostHistoryQueryResult {
   readonly disk: HostHistoryMetricSeries
 }
 
-/** @deprecated Transitional Batch 1 export; removed when machine/view.ts migrates to HostHistoryQueryResult in Batch 2A. */
-export interface HostTrendHistory {
-  readonly timestamps: readonly number[]
-  readonly cpu: readonly (number | null)[]
-  readonly gpu: readonly (number | null)[]
-  readonly memory: readonly (number | null)[]
-  readonly disk: readonly (number | null)[]
-  readonly windowMinutes: number
-}
-
 export interface MachineBlockData {
   readonly state: 'local' | 'remote-unavailable'
   readonly hostLabel: string
@@ -173,7 +163,7 @@ export interface MachineBlockData {
   readonly memory: MachineMetricBar
   readonly disk: MachineMetricBar
   readonly chip: HostChipInfo | null
-  readonly history: HostTrendHistory | null
+  readonly history: null
   readonly diskVolumeKey?: string | null
   readonly loadAvg: readonly [number, number, number] | null
   readonly sampledAt: number

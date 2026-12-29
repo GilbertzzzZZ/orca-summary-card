@@ -1,6 +1,7 @@
 import type { JsonValue } from 'orca/host'
 import { createContextView } from '../blocks/context/view.ts'
 import { createIssuesAndPrsView } from '../blocks/issues-and-prs/view.ts'
+import type { HostTrendRange } from '../blocks/machine/types.ts'
 import { createMachineView } from '../blocks/machine/view.ts'
 import { createQuotaView } from '../blocks/quota/view.ts'
 import { createTasksAndThreadsView } from '../blocks/tasks-and-threads/view.ts'
@@ -29,6 +30,7 @@ import {
   safeTruncateErrorMessage,
   type BlockRefreshResponse,
   type BlockUpdatedEvent,
+  type HostHistoryIpcResponse,
   type PresenceResponse,
   type ScopeChangedEvent,
   type SnapshotGetAllResponse
@@ -45,7 +47,7 @@ const BLOCK_TITLES: Readonly<Record<BlockId, string>> = {
   'workspace-repos': 'Workspace Repos',
   'issues-and-prs': 'Issues & PRs',
   'tasks-and-threads': 'Tasks & Threads',
-  quota: 'Quota',
+  quota: 'AI Provider',
   machine: 'Host',
   'status-bar': 'Status Bar'
 }
@@ -442,6 +444,14 @@ export class PanelShell {
         dataSignature,
         binding: prev.binding
       })
+      const view = this.views[blockId]
+      if (view && typeof view.onTick === 'function') {
+        try {
+          view.onTick(snapshot, this.createBoundHelpers(prev.binding))
+        } catch {
+          // Isolate view tick errors so the panel shell remains healthy.
+        }
+      }
       return true
     }
 
@@ -794,7 +804,28 @@ export class PanelShell {
           return { ok: false, error: safeTruncateErrorMessage(err) }
         }
       },
-      copyText: (text: string) => copyTextToClipboard(text)
+      copyText: (text: string) => copyTextToClipboard(text),
+      getHostHistory: async (range: HostTrendRange): Promise<HostHistoryIpcResponse | null> => {
+        if (this.disposed) {
+          return null
+        }
+        try {
+          const raw = await this.bridge.request(IPC_METHODS.HOST_GET_HISTORY, { range })
+          if (this.disposed) {
+            return null
+          }
+          const parsed = extractHostHistoryResponse(raw)
+          if (!parsed) {
+            return null
+          }
+          if (this.workerRuntimeId !== null && parsed.runtimeId !== this.workerRuntimeId) {
+            return null
+          }
+          return parsed
+        } catch {
+          return null
+        }
+      }
     }
   }
 
@@ -1328,6 +1359,65 @@ function extractBlockRefreshResponse(raw: unknown): BlockRefreshResponse | null 
     ...(typeof rec.runtimeId === 'string' && rec.runtimeId ? { runtimeId: rec.runtimeId } : {}),
     snapshot: isBlockSnapshot(rec.snapshot) ? rec.snapshot : null,
     ...(typeof rec.error === 'string' ? { error: rec.error } : {})
+  }
+}
+
+function isValidHistorySeries(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false
+  }
+  const rec = value as Record<string, unknown>
+  return Array.isArray(rec.avg) && Array.isArray(rec.max)
+}
+
+function extractHostHistoryResponse(raw: unknown): HostHistoryIpcResponse | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  if (
+    typeof rec.ok !== 'boolean' ||
+    typeof rec.runtimeId !== 'string' ||
+    !rec.runtimeId ||
+    typeof rec.scopeKey !== 'string' ||
+    typeof rec.generation !== 'number' ||
+    !Number.isFinite(rec.generation) ||
+    typeof rec.hostLabel !== 'string'
+  ) {
+    return null
+  }
+  if (rec.diskVolumeKey !== null && typeof rec.diskVolumeKey !== 'string') {
+    return null
+  }
+  if (rec.history !== null) {
+    if (typeof rec.history !== 'object' || Array.isArray(rec.history)) {
+      return null
+    }
+    const h = rec.history as Record<string, unknown>
+    if (
+      typeof h.range !== 'string' ||
+      typeof h.stepSec !== 'number' ||
+      typeof h.windowSec !== 'number' ||
+      typeof h.startMs !== 'number' ||
+      typeof h.endMs !== 'number' ||
+      typeof h.recordedSec !== 'number' ||
+      !Array.isArray(h.timestamps) ||
+      !isValidHistorySeries(h.cpu) ||
+      !isValidHistorySeries(h.gpu) ||
+      !isValidHistorySeries(h.memory) ||
+      !isValidHistorySeries(h.disk)
+    ) {
+      return null
+    }
+  }
+  return {
+    ok: rec.ok,
+    runtimeId: rec.runtimeId,
+    scopeKey: rec.scopeKey,
+    generation: rec.generation,
+    hostLabel: rec.hostLabel,
+    diskVolumeKey: rec.diskVolumeKey as string | null,
+    history: rec.history as HostHistoryIpcResponse['history']
   }
 }
 

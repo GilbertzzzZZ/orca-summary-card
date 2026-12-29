@@ -147,7 +147,7 @@ function renderResumeActions(
   }
 
   const resumeBtn = doc.createElement('button')
-  resumeBtn.className = 'sc-row-action-btn'
+  resumeBtn.className = 'sc-icon-btn sc-row-action-btn'
   resumeBtn.setAttribute('type', 'button')
   resumeBtn.setAttribute(
     'data-action',
@@ -185,7 +185,7 @@ function renderResumeActions(
 
   if (options.includeWorktree) {
     const worktreeBtn = doc.createElement('button')
-    worktreeBtn.className = 'sc-row-action-btn'
+    worktreeBtn.className = 'sc-icon-btn sc-row-action-btn'
     worktreeBtn.setAttribute('type', 'button')
     worktreeBtn.setAttribute('data-action', 'resume-worktree')
     worktreeBtn.setAttribute('title', 'Resume in new worktree')
@@ -478,7 +478,7 @@ function renderSideChatsSection(
   if (canToggle) {
     const hiddenCount = data.items.length - SIDE_CHATS_COLLAPSED_LIMIT
     const toggleBtn = doc.createElement('button')
-    toggleBtn.className = 'sc-side-chats-toggle'
+    toggleBtn.className = 'sc-inline-toggle sc-side-chats-toggle'
     toggleBtn.setAttribute('type', 'button')
     toggleBtn.setAttribute('data-action', 'toggle-side-chats')
     toggleBtn.setAttribute('aria-expanded', state.sideChatsExpanded ? 'true' : 'false')
@@ -631,7 +631,7 @@ function renderTreeNode(
       }
 
       const toggleBtn = doc.createElement('button')
-      toggleBtn.className = 'sc-tree-completed-toggle'
+      toggleBtn.className = 'sc-inline-toggle sc-tree-completed-toggle'
       toggleBtn.setAttribute('type', 'button')
       toggleBtn.setAttribute('data-action', 'toggle-completed-children')
       toggleBtn.setAttribute('data-parent-session-id', node.sessionId)
@@ -753,7 +753,7 @@ function renderThreadTreeSection(
 
       const hiddenAncestors = ancestors.length - 2
       const expandBtn = doc.createElement('button')
-      expandBtn.className = 'sc-tree-ancestors-toggle'
+      expandBtn.className = 'sc-inline-toggle sc-tree-ancestors-toggle'
       expandBtn.setAttribute('type', 'button')
       expandBtn.setAttribute('data-action', 'toggle-ancestors')
       expandBtn.setAttribute('aria-expanded', 'false')

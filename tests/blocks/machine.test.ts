@@ -18,7 +18,6 @@ import {
   MACHINE_CLOSED_POLL_INTERVAL_MS,
   MACHINE_COLLECTOR_TIMEOUT_MS,
   MACHINE_POLL_INTERVAL_MS,
-  MAX_HISTORY_POINTS,
   createMachineCollector
 } from '../../src/blocks/machine/collector.ts'
 import { HostHistoryStore } from '../../src/blocks/machine/history-store.ts'
@@ -37,18 +36,31 @@ import {
   sampleLocalVitals,
   snapshotCpuTimes
 } from '../../src/blocks/machine/local-vitals.ts'
-import type { HostChipInfo, MachineBlockData } from '../../src/blocks/machine/types.ts'
-import { createMachineView, getMachineMetricTone } from '../../src/blocks/machine/view.ts'
+import {
+  HOST_TREND_RANGES,
+  type HostChipInfo,
+  type HostHistoryQueryResult,
+  type HostTrendRange,
+  type MachineBlockData
+} from '../../src/blocks/machine/types.ts'
+import {
+  HOST_TREND_RANGE_STORAGE_KEY,
+  createMachineView,
+  getMachineMetricTone
+} from '../../src/blocks/machine/view.ts'
+import type { HostHistoryIpcResponse } from '../../src/core/ipc.ts'
 
 class FakeElement {
   readonly tagName: string
   className = ''
+  hidden = false
+  value = ''
   style: Record<string, string> = {}
   children: FakeElement[] = []
   parentNode: FakeElement | null = null
   private _textContent = ''
   private attrs = new Map<string, string>()
-  private listeners = new Map<string, Array<() => void>>()
+  private listeners = new Map<string, Array<(ev?: unknown) => void>>()
 
   constructor(tagName: string) {
     this.tagName = tagName.toUpperCase()
@@ -72,10 +84,20 @@ class FakeElement {
 
   setAttribute(name: string, value: string): void {
     this.attrs.set(name, String(value))
+    if (name === 'hidden') {
+      this.hidden = true
+    }
   }
 
   getAttribute(name: string): string | null {
     return this.attrs.get(name) ?? null
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name)
+    if (name === 'hidden') {
+      this.hidden = false
+    }
   }
 
   appendChild(child: FakeElement): FakeElement {
@@ -96,7 +118,7 @@ class FakeElement {
     return child
   }
 
-  addEventListener(event: string, listener: () => void): void {
+  addEventListener(event: string, listener: (ev?: unknown) => void): void {
     const list = this.listeners.get(event) ?? []
     list.push(listener)
     this.listeners.set(event, list)
@@ -106,6 +128,14 @@ class FakeElement {
     const list = this.listeners.get('click') ?? []
     for (const fn of list) {
       fn()
+    }
+  }
+
+  change(nextValue: string): void {
+    this.value = nextValue
+    const list = this.listeners.get('change') ?? []
+    for (const fn of list) {
+      fn({ target: this })
     }
   }
 
@@ -827,7 +857,7 @@ describe('Block 6: Machine collector & fault isolation', () => {
       })
     })
 
-    const totalSamples = MAX_HISTORY_POINTS + 20
+    const totalSamples = 260
     let lastResult = null
     for (let i = 0; i < totalSamples; i += 1) {
       currentTime += MACHINE_POLL_INTERVAL_MS
@@ -1059,13 +1089,19 @@ describe('Block 6: Host view', () => {
     assert.equal(remoteEl?.textContent, 'remote-box · Remote host vitals unavailable')
   })
 
-  it('toggles individual and all trend sparklines and patches bars + expanded sparklines in place', () => {
+  it('toggles interactive 68px trend charts, awaits range hydration, refreshes via patch/onTick/degraded render, and rejects stale/cross-volume responses', async () => {
     const { doc, createRoot } = createFakeDocument()
     const view = createMachineView({ documentRef: doc })
     const container = createRoot()
     assert.equal(typeof view.patch, 'function')
+    assert.equal(typeof view.onTick, 'function')
 
-    const makeData = (cpuPct: number, gpuPct: number, historyPts: number[]): MachineBlockData => ({
+    const makeData = (
+      cpuPct: number,
+      gpuPct: number,
+      sampledAt: number,
+      diskVolumeKey = 'dev:100'
+    ): MachineBlockData => ({
       state: 'local',
       hostLabel: 'dev-mac',
       cpu: { available: true, percent: cpuPct, valueText: `${cpuPct}%` },
@@ -1082,72 +1118,222 @@ describe('Block 6: Host view', () => {
         gpuCores: 10,
         arch: 'arm64'
       },
-      history: {
-        timestamps: historyPts.map((_, i) => 1_700_000_000_000 + i * 8_000),
-        cpu: historyPts,
-        gpu: historyPts.map((v) => Math.max(0, v - 5)),
-        memory: historyPts.map(() => 68),
-        disk: historyPts.map(() => 73),
-        windowMinutes: 32
-      },
+      history: null,
+      diskVolumeKey,
       loadAvg: [1.2, 1.1, 1.0],
-      sampledAt: 1_700_000_000_000
+      sampledAt
     })
 
-    view.render(container as unknown as HTMLElement, makeSnapshot(makeData(14, 6, [10, 14])), makeHelpers())
+    const makeHistory = (
+      range: HostTrendRange,
+      pts: number[],
+      diskVolumeKey = 'dev:100'
+    ): HostHistoryQueryResult => {
+      const endMs = 1_700_000_060_000
+      const windowSec = range === '7d' ? 604_800 : 3_600
+      return {
+        range,
+        stepSec: range === '7d' ? 7_200 : 60,
+        windowSec,
+        startMs: endMs - windowSec * 1000,
+        endMs,
+        recordedSec: 1_920,
+        diskVolumeKey,
+        memTotalBytes: 16 * 1024 ** 3,
+        diskTotalBytes: 931 * 1024 ** 3,
+        timestamps: pts.map((_, i) => endMs - (pts.length - 1 - i) * 60_000),
+        cpu: { avg: pts, max: pts },
+        gpu: { avg: pts.map((v) => Math.max(0, v - 5)), max: pts.map((v) => Math.max(0, v - 5)) },
+        memory: { avg: pts.map(() => 68), max: pts.map(() => 68) },
+        disk: { avg: pts.map(() => 73), max: pts.map(() => 73) }
+      }
+    }
 
-    // All sparklines collapsed by default
-    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 0)
-    const trendsAllBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')
-    assert.ok(trendsAllBtn)
+    let resolveStorage!: (value: unknown) => void
+    const storedWrites: Array<{ key: string; value: unknown }> = []
+    const historyCalls: Array<{
+      range: HostTrendRange
+      resolve: (res: HostHistoryIpcResponse | null) => void
+    }> = []
+    const copied: string[] = []
+
+    const helpers = makeHelpers({
+      copyText: async (text) => {
+        copied.push(text)
+        return true
+      },
+      getStorage: async <T>(key: string) => {
+        assert.equal(key, HOST_TREND_RANGE_STORAGE_KEY)
+        return new Promise<T | null>((resolve) => {
+          resolveStorage = resolve as (value: unknown) => void
+        })
+      },
+      setStorage: async (key, value) => {
+        storedWrites.push({ key, value })
+      },
+      getHostHistory: async (range) =>
+        new Promise<HostHistoryIpcResponse | null>((resolve) => {
+          historyCalls.push({ range, resolve })
+        })
+    })
+
+    view.render(container as unknown as HTMLElement, makeSnapshot(makeData(14, 6, 1_700_000_000_000)), helpers)
+
+    // Copy feedback sets data-copied="true" on Host identity button.
+    const identityBtn = container.findOne((el) => el.getAttribute('data-action') === 'copy-host')!
+    identityBtn.click()
+    await Promise.resolve()
+    assert.deepEqual(copied, ['dev-mac · Apple M4 · 10C (4P+6E) / 10G'])
+    assert.equal(identityBtn.getAttribute('data-copied'), 'true')
+    assert.equal(identityBtn.getAttribute('title'), 'Copied')
+
+    // Collapsed state: zero charts, zero history calls, hidden 10-option range select, bar-chart icon.
+    assert.equal(container.findAll((el) => el.getAttribute('data-trend-chart') === 'true').length, 0)
+    assert.equal(historyCalls.length, 0)
+
+    const rangeSelect = container.findOne((el) => el.getAttribute('data-action') === 'select-trend-range')!
+    assert.ok(rangeSelect)
+    assert.equal(rangeSelect.hidden, true)
+    assert.equal(rangeSelect.style.display, 'none')
+    assert.equal(rangeSelect.children.length, HOST_TREND_RANGES.length)
+    assert.equal(rangeSelect.children[0]?.textContent, '10 Minutes')
+    assert.equal(rangeSelect.children[9]?.textContent, '28 Days')
+
+    const trendsAllBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')!
     assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'false')
-    assert.equal(trendsAllBtn.findOne((el) => el.getAttribute('data-icon') === 'trending-up')?.tagName, 'SVG')
+    assert.equal(trendsAllBtn.findOne((el) => el.getAttribute('data-icon') === 'bar-chart')?.tagName, 'SVG')
+    assert.equal(trendsAllBtn.findOne((el) => el.getAttribute('data-icon') === 'trending-up'), null)
 
-    // Click CPU row -> only CPU sparkline expands
+    // Expanding CPU before storage hydration completes waits for host.trendRange so it never flashes 1h -> 7d.
     const cpuGroup = container.findOne((el) => el.getAttribute('data-metric') === 'cpu')!
     const cpuBar = cpuGroup.findOne((el) => el.getAttribute('data-meter-key') === 'cpu')!
     const initialFill = cpuBar.findOne((el) => el.className === 'sc-meter-fill')!
     cpuBar.click()
     assert.equal(cpuBar.getAttribute('aria-expanded'), 'true')
-    assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'false')
-    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 1)
-    const cpuSpark = cpuGroup.findOne((el) => el.getAttribute('data-sparkline') === 'true')!
-    const cpuLine = cpuSpark.findOne((el) => el.getAttribute('data-spark-part') === 'line')!
-    const initialPoints = cpuLine.getAttribute('points')
-    assert.equal(cpuSpark.findOne((el) => el.getAttribute('data-spark-part') === 'caption')?.textContent, '~32m')
+    assert.equal(rangeSelect.hidden, false)
+    assert.equal(rangeSelect.style.display, '')
+    assert.equal(container.findAll((el) => el.getAttribute('data-trend-chart') === 'true').length, 1)
+    assert.equal(historyCalls.length, 0)
 
-    // patch() updates bar width AND expanded sparkline points in place without losing expand state
+    resolveStorage('7d')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(rangeSelect.value, '7d')
+    assert.equal(historyCalls.length, 1)
+    assert.equal(historyCalls[0]?.range, '7d')
+
+    historyCalls[0]!.resolve({
+      ok: true,
+      runtimeId: 'rt-1',
+      scopeKey: 'local::/workspace/demo::workspace',
+      generation: 1,
+      hostLabel: 'dev-mac',
+      diskVolumeKey: 'dev:100',
+      history: makeHistory('7d', [10, 14, 30])
+    })
+    await new Promise((r) => setTimeout(r, 0))
+
+    const cpuChart = cpuGroup.findOne((el) => el.getAttribute('data-trend-chart') === 'true')!
+    assert.ok(!cpuChart.textContent.includes('~32m'))
+    assert.ok(cpuChart.textContent.includes('32m recorded'))
+    const cpuLine = cpuChart.findOne((el) => el.getAttribute('data-trend-part') === 'line')!
+    const initialD = cpuLine.getAttribute('d')
+
+    // Changing range persists to storage and fetches the newly selected range immediately.
+    rangeSelect.change('1h')
+    assert.deepEqual(storedWrites, [{ key: HOST_TREND_RANGE_STORAGE_KEY, value: '1h' }])
+    assert.equal(historyCalls.length, 2)
+    assert.equal(historyCalls[1]?.range, '1h')
+    historyCalls[1]!.resolve({
+      ok: true,
+      runtimeId: 'rt-1',
+      scopeKey: 'local::/workspace/demo::workspace',
+      generation: 1,
+      hostLabel: 'dev-mac',
+      diskVolumeKey: 'dev:100',
+      history: makeHistory('1h', [10, 14, 42])
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.notEqual(cpuChart.findOne((el) => el.getAttribute('data-trend-part') === 'line')?.getAttribute('d'), initialD)
+
+    // patch() updates bar width AND triggers silent history refresh when sampledAt changes.
     const patched = view.patch!(
       container as unknown as HTMLElement,
-      makeSnapshot(makeData(91, 20, [10, 14, 91]), { version: 2 }),
-      makeHelpers()
+      makeSnapshot(makeData(91, 20, 1_700_000_008_000), { version: 2 }),
+      helpers
     )
     assert.equal(patched, true)
     assert.equal(cpuGroup.findOne((el) => el.getAttribute('data-meter-key') === 'cpu'), cpuBar)
-    assert.equal(cpuBar.getAttribute('aria-expanded'), 'true')
-    assert.equal(cpuBar.getAttribute('data-tone'), 'danger')
     assert.equal(initialFill.style.width, '91%')
-    assert.equal(cpuGroup.findOne((el) => el.getAttribute('data-sparkline') === 'true'), cpuSpark)
-    assert.notEqual(cpuLine.getAttribute('points'), initialPoints)
+    assert.equal(cpuBar.getAttribute('data-tone'), 'danger')
+    assert.equal(historyCalls.length, 3)
 
-    // Expand-all toggles all 4 on, then clicking again collapses all 4
-    trendsAllBtn.click()
-    assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'true')
-    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 4)
-
-    trendsAllBtn.click()
-    assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'false')
-    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 0)
-
-    // Empty history shows "Collecting samples..." placeholder when expanded
-    view.patch!(
-      container as unknown as HTMLElement,
-      makeSnapshot({ ...makeData(12, 4, []), history: null }, { version: 3 }),
-      makeHelpers()
+    // Cross-volume response must be discarded!
+    const lineBeforeBadVol = cpuChart.findOne((el) => el.getAttribute('data-trend-part') === 'line')?.getAttribute('d')
+    historyCalls[2]!.resolve({
+      ok: true,
+      runtimeId: 'rt-1',
+      scopeKey: 'local::/workspace/demo::workspace',
+      generation: 1,
+      hostLabel: 'dev-mac',
+      diskVolumeKey: 'dev:999',
+      history: makeHistory('1h', [99, 99, 99], 'dev:999')
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(
+      cpuChart.findOne((el) => el.getAttribute('data-trend-part') === 'line')?.getAttribute('d'),
+      lineBeforeBadVol
     )
-    cpuBar.click()
-    const emptySpark = cpuGroup.findOne((el) => el.getAttribute('data-sparkline') === 'true')
-    assert.ok(emptySpark?.textContent.includes('Collecting samples...'))
+
+    // onTick() triggers refresh when expanded and sampledAt changes.
+    view.onTick!(makeSnapshot(makeData(91, 20, 1_700_000_016_000), { version: 3 }), helpers)
+    assert.equal(historyCalls.length, 4)
+
+    // Degraded full render() triggers refresh when expanded and sampledAt changes.
+    view.render(
+      container as unknown as HTMLElement,
+      makeSnapshot(makeData(50, 20, 1_700_000_024_000), { version: 4, status: 'degraded' }),
+      helpers
+    )
+    assert.equal(historyCalls.length, 5)
+
+    // Stale response (index 3) arriving after newer request (index 4) is discarded.
+    const latestChart = container.findOne((el) => el.getAttribute('data-trend-chart') === 'true')!
+    historyCalls[3]!.resolve({
+      ok: true,
+      runtimeId: 'rt-1',
+      scopeKey: 'local::/workspace/demo::workspace',
+      generation: 1,
+      hostLabel: 'dev-mac',
+      diskVolumeKey: 'dev:100',
+      history: makeHistory('1h', [5, 5, 5])
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.ok(!latestChart.textContent.includes('Peak 5%'))
+
+    historyCalls[4]!.resolve({
+      ok: true,
+      runtimeId: 'rt-1',
+      scopeKey: 'local::/workspace/demo::workspace',
+      generation: 1,
+      hostLabel: 'dev-mac',
+      diskVolumeKey: 'dev:100',
+      history: makeHistory('1h', [20, 50, 62])
+    })
+    await new Promise((r) => setTimeout(r, 0))
+    assert.ok(latestChart.textContent.includes('Peak 62%'))
+
+    // Expand-all shows all 4 charts; collapsing hides select and stops history requests.
+    const latestAllBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')!
+    latestAllBtn.click()
+    assert.equal(latestAllBtn.getAttribute('aria-expanded'), 'true')
+    assert.equal(container.findAll((el) => el.getAttribute('data-trend-chart') === 'true').length, 4)
+
+    latestAllBtn.click()
+    assert.equal(latestAllBtn.getAttribute('aria-expanded'), 'false')
+    assert.equal(container.findAll((el) => el.getAttribute('data-trend-chart') === 'true').length, 0)
+    const countWhenCollapsed = historyCalls.length
+    view.onTick!(makeSnapshot(makeData(50, 20, 1_700_000_032_000), { version: 5 }), helpers)
+    assert.equal(historyCalls.length, countWhenCollapsed)
 
     // State transition local -> remote-unavailable forces patch() to return false
     assert.equal(
@@ -1163,9 +1349,9 @@ describe('Block 6: Host view', () => {
           chip: null,
           history: null,
           loadAvg: null,
-          sampledAt: 1_700_000_016_000
-        }, { version: 4 }),
-        makeHelpers()
+          sampledAt: 1_700_000_040_000
+        }, { version: 6 }),
+        helpers
       ),
       false
     )

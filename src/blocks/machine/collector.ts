@@ -36,8 +36,6 @@ export const MACHINE_POLL_INTERVAL_MS = 8_000
 export const MACHINE_CLOSED_POLL_INTERVAL_MS = 60_000
 export const MACHINE_COLLECTOR_TIMEOUT_MS = 3_000
 export const CPU_BASELINE_MAX_AGE_MS = 90_000
-/** @deprecated Transitional Batch 1 export; removed when machine/view.ts migrates in Batch 2A. */
-export const MAX_HISTORY_POINTS = 240
 export const REMOTE_UNAVAILABLE_MESSAGE = 'Remote machine vitals unavailable'
 
 export interface MachineCollectorOptions {

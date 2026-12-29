@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { BlockCollector } from '../../src/core/block-contract.ts'
-import { IPC_METHODS, parseRunCommandRequest, type SnapshotGetAllResponse } from '../../src/core/ipc.ts'
+import { HostHistoryStore } from '../../src/blocks/machine/history-store.ts'
+import { IPC_METHODS, parseRunCommandRequest, type HostHistoryIpcResponse, type SnapshotGetAllResponse } from '../../src/core/ipc.ts'
 import { PanelShell, type PanelBridge } from '../../src/panel/index.ts'
 import { createRemoteEnvironmentResolver, createWorkerRuntime } from '../../src/worker/index.ts'
 
@@ -321,7 +322,7 @@ describe('Worker <-> Panel IPC integration', () => {
       assert.equal(runtime.scheduler.isPanelActive(), false)
     } finally {
       shell?.dispose()
-      runtime.dispose()
+      await runtime.dispose()
     }
   })
 
@@ -493,7 +494,7 @@ describe('Worker <-> Panel IPC integration', () => {
       assert.equal(folderRes.ok, false)
       assert.equal(folderRes.status, 'failed')
     } finally {
-      runtime.dispose()
+      await runtime.dispose()
     }
   })
 
@@ -685,7 +686,171 @@ describe('Worker <-> Panel IPC integration', () => {
       assert.equal(okRes.workspaceId, 'proj::/tmp/ws-new')
       assert.equal(okRes.focused, true)
     } finally {
-      runtime.dispose()
+      await runtime.dispose()
     }
+  })
+
+  it('handles host.getHistory for local/remote scopes and aborts in-flight collects before flushing dirty history on async dispose', async () => {
+    const storageMap = new Map<string, unknown>()
+    const setCalls: string[] = []
+    let isRemote = false
+    let collectAborted = false
+    let abortObservedBeforeFlush = false
+    let releaseCollect: (() => void) | null = null
+
+    const historyStore = new HostHistoryStore()
+    historyStore.record({
+      sampledAt: 1_700_000_000_000,
+      cpu: 25,
+      gpu: 10,
+      memory: 50,
+      disk: 60,
+      memTotalBytes: 16 * 1024 ** 3,
+      diskTotalBytes: 512 * 1024 ** 3,
+      diskVolumeKey: 'dev:42'
+    })
+
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown> | unknown>()
+    const eventListeners = new Map<string, Array<(payload: unknown) => void>>()
+    const mockOrca = {
+      api: { major: 1, minor: 10 },
+      log() {},
+      events: {
+        on(name: string, fn: (payload: unknown) => void) {
+          const list = eventListeners.get(name) ?? []
+          list.push(fn)
+          eventListeners.set(name, list)
+          return { dispose() {} }
+        }
+      },
+      panels: {
+        handle(name: string, fn: (input: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+          handlers.set(name, fn)
+          return { dispose: () => handlers.delete(name) }
+        },
+        post() {}
+      },
+      host: {
+        has: () => true,
+        async call(method: string, params?: unknown) {
+          if (method === 'workspace.readContext') {
+            return {
+              workspaceId: isRemote ? 'ssh::/remote/repo' : 'proj::/tmp/local-repo',
+              branch: 'main',
+              displayName: isRemote ? 'remote-repo' : 'local-repo'
+            }
+          }
+          if (method === 'workspace.list') {
+            return {
+              workspaces: [
+                {
+                  id: 'proj::/tmp/local-repo',
+                  kind: 'worktree',
+                  name: 'local-repo',
+                  path: '/tmp/local-repo',
+                  branch: 'main',
+                  hostId: 'local'
+                },
+                {
+                  id: 'ssh::/remote/repo',
+                  kind: 'worktree',
+                  name: 'remote-repo',
+                  path: '/remote/repo',
+                  branch: 'main',
+                  hostId: 'ssh:remote-host'
+                }
+              ],
+              truncated: false
+            }
+          }
+          if (method === 'storage.get') {
+            const key = (params as { key: string }).key
+            return { value: storageMap.get(key) ?? null }
+          }
+          if (method === 'storage.set') {
+            const { key, value } = params as { key: string; value: unknown }
+            if (collectAborted) {
+              abortObservedBeforeFlush = true
+            }
+            setCalls.push(key)
+            storageMap.set(key, value)
+            return { ok: true }
+          }
+          if (method === 'statusBar.update') {
+            return { ok: true }
+          }
+          return null
+        }
+      }
+    } as unknown as OrcaWorkerApi
+
+    const runtime = await createWorkerRuntime(mockOrca, {
+      historyStore,
+      collectors: [
+        {
+          id: 'machine',
+          keepAliveWhenPanelClosed: true,
+          pollIntervalMs: 60_000,
+          async collect({ signal }) {
+            return new Promise((resolve) => {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  collectAborted = true
+                  resolve({ status: 'hidden', data: null })
+                },
+                { once: true }
+              )
+              releaseCollect = () => resolve({ status: 'ready', data: {} })
+            })
+          }
+        }
+      ]
+    })
+
+    // Local scope returns history payload.
+    const localRes = (await handlers.get(IPC_METHODS.HOST_GET_HISTORY)!({ range: '1h' }, {})) as HostHistoryIpcResponse
+    assert.equal(localRes.ok, true)
+    assert.equal(localRes.runtimeId, runtime.bus.runtimeId)
+    assert.equal(localRes.diskVolumeKey, 'dev:42')
+    assert.ok(localRes.history)
+    assert.equal(localRes.history.range, '1h')
+
+    // Invalid range throws invalid_params.
+    await assert.rejects(
+      async () => handlers.get(IPC_METHODS.HOST_GET_HISTORY)!({ range: '999y' }, {}),
+      (err: { code?: string }) => err.code === 'invalid_params'
+    )
+
+    // Remote scope NEVER leaks local host history.
+    isRemote = true
+    for (const fn of eventListeners.get('workspace.changed') ?? []) {
+      fn({
+        context: {
+          workspaceId: 'ssh::/remote/repo',
+          branch: 'main',
+          displayName: 'remote-repo'
+        }
+      })
+    }
+    const remoteRes = (await handlers.get(IPC_METHODS.HOST_GET_HISTORY)!({ range: '1h' }, {})) as HostHistoryIpcResponse
+    assert.equal(remoteRes.ok, true)
+    assert.equal(remoteRes.diskVolumeKey, null)
+    assert.equal(remoteRes.history, null)
+
+    // Start an in-flight collect and verify async dispose() aborts it BEFORE flushing dirty shards.
+    const pendingCollect = runtime.isolator.collect('machine')
+    await flushMicrotasks(2)
+    await runtime.dispose()
+    await pendingCollect
+    if (releaseCollect) {
+      ;(releaseCollect as () => void)()
+    }
+
+    assert.equal(collectAborted, true)
+    assert.equal(abortObservedBeforeFlush, true)
+    assert.ok(setCalls.includes('host.history.v1.m1'))
+    assert.ok(setCalls.some((k) => k.startsWith('host.history.v1.m15.')))
+    assert.equal(historyStore.hasDirtyShards(), false)
   })
 })

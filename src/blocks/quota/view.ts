@@ -160,7 +160,7 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
     onToggle: () => void
   ): HTMLElement => {
     const btn = doc.createElement('button')
-    btn.className = 'sc-retry-btn sc-quota-mode-btn'
+    btn.className = 'sc-ctrl-btn sc-quota-mode-btn'
     btn.setAttribute('type', 'button')
     btn.setAttribute('data-quota-mode', currentMode)
     btn.setAttribute('aria-label', 'Toggle remaining or used display mode')
@@ -171,7 +171,7 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
 
   const createRefreshButton = (doc: Document): HTMLElement => {
     const btn = doc.createElement('button')
-    btn.className = 'sc-retry-btn sc-quota-refresh-btn'
+    btn.className = 'sc-icon-btn sc-quota-refresh-btn'
     btn.setAttribute('type', 'button')
     btn.setAttribute('aria-label', 'Refresh quota')
     btn.setAttribute('title', 'Refresh quota')
@@ -671,7 +671,7 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
 
   return {
     id: 'quota',
-    title: 'Quota',
+    title: 'AI Provider',
 
     render(
       container: HTMLElement,

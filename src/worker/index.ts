@@ -19,6 +19,10 @@ import {
   type IssueReadStateMap
 } from '../blocks/issues-and-prs/read-state.ts'
 import { createMachineCollector } from '../blocks/machine/collector.ts'
+import {
+  HostHistoryStore,
+  type HostHistoryStorageAdapter
+} from '../blocks/machine/history-store.ts'
 import { createQuotaCollector, type WorkspaceAgentEntry } from '../blocks/quota/collector.ts'
 import {
   createStatusBarController,
@@ -48,6 +52,7 @@ import {
   IPC_METHODS,
   parseBlockRefreshRequest,
   parseFocusTerminalRequest,
+  parseHostHistoryRequest,
   parseIssueMarkReadRequest,
   parsePresenceRequest,
   parseResumeInWorktreeRequest,
@@ -58,6 +63,7 @@ import {
   sanitizeSnapshotMapForIpc,
   type BlockRefreshResponse,
   type BlockUpdatedEvent,
+  type HostHistoryIpcResponse,
   type ScopeChangedEvent,
   type SnapshotGetAllResponse
 } from '../core/ipc.ts'
@@ -68,13 +74,33 @@ export interface WorkerRuntimeOptions {
   readonly collectors?: readonly BlockCollector[]
   readonly isolatorOptions?: FaultIsolatorOptions
   readonly schedulerOptions?: BlockSchedulerOptions
+  readonly historyStore?: HostHistoryStore
+  readonly historyStorage?: HostHistoryStorageAdapter
 }
 
 export interface WorkerRuntime {
   readonly bus: ContextBus
   readonly isolator: FaultIsolator
   readonly scheduler: BlockScheduler
-  dispose(): void
+  dispose(): Promise<void>
+}
+
+const HOST_HISTORY_FLUSH_TIMEOUT_MS = 1_500
+
+function createHostHistoryStorageAdapter(orca: OrcaWorkerApi): HostHistoryStorageAdapter {
+  return {
+    async get(key: string): Promise<unknown> {
+      try {
+        const res = (await orca.host.call('storage.get', { key })) as { value?: unknown } | null
+        return res?.value ?? null
+      } catch {
+        return null
+      }
+    },
+    async set(key: string, value: unknown): Promise<void> {
+      await orca.host.call('storage.set', { key, value: value as JsonValue })
+    }
+  }
 }
 
 function createHostAdapter(orca: OrcaWorkerApi): ContextBusHostAdapter {
@@ -259,6 +285,7 @@ export async function createWorkerRuntime(
   const scheduler = new BlockScheduler(bus, isolator, options.schedulerOptions)
 
   let disposed = false
+  let disposePromise: Promise<void> | null = null
   let sideChatsRefreshTimer: ReturnType<typeof setTimeout> | null = null
   let sideChatsEventSeq = 0
   let sideChatsTrailingRunning = false
@@ -278,6 +305,8 @@ export async function createWorkerRuntime(
   let forkIndexCache: ForkReverseIndexCache | null = null
   let expandedReposMap: ExpandedByWorkspaceMap = {}
   let issueReadStateMap: IssueReadStateMap = {}
+  const historyStore = options.historyStore ?? new HostHistoryStore()
+  const historyStorage = options.historyStorage ?? createHostHistoryStorageAdapter(orca)
 
   const triggerSideChatsRefresh = (): void => {
     if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('tasks-and-threads')) {
@@ -498,7 +527,7 @@ export async function createWorkerRuntime(
               triggerQuotaCacheCommit()
             }
           }),
-          createMachineCollector(),
+          createMachineCollector({ historyStore, historyStorage }),
           statusBarController.collector
         ]
       })()
@@ -660,6 +689,39 @@ export async function createWorkerRuntime(
         triggerGitHubCacheRefresh(null, false)
       }
       return { ok: true } as unknown as JsonValue
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle(IPC_METHODS.HOST_GET_HISTORY, (input: JsonValue | undefined) => {
+      const parsed = parseHostHistoryRequest(input)
+      if (!parsed) {
+        throw makeInvalidParamsError('Invalid host.getHistory request payload')
+      }
+      const scope = bus.getScope()
+      if (scope.isRemote || !scope.hostConfirmedLocal) {
+        const response: HostHistoryIpcResponse = {
+          ok: true,
+          runtimeId: bus.runtimeId,
+          scopeKey: scope.scopeKey,
+          generation: scope.generation,
+          hostLabel: scope.hostLabel,
+          diskVolumeKey: null,
+          history: null
+        }
+        return response as unknown as JsonValue
+      }
+      const history = historyStore.query(parsed.range)
+      const response: HostHistoryIpcResponse = {
+        ok: true,
+        runtimeId: bus.runtimeId,
+        scopeKey: scope.scopeKey,
+        generation: scope.generation,
+        hostLabel: scope.hostLabel,
+        diskVolumeKey: history.diskVolumeKey,
+        history
+      }
+      return response as unknown as JsonValue
     })
   )
 
@@ -1003,6 +1065,13 @@ export async function createWorkerRuntime(
     } catch {
       issueReadStateMap = {}
     }
+
+    // Hydrate persisted 3-tier host resource history (non-fatal if storage is unavailable).
+    try {
+      await historyStore.hydrate(historyStorage)
+    } catch {
+      // Non-fatal; start with empty in-memory history.
+    }
   }
 
   await bus.start(createHostAdapter(orca))
@@ -1029,31 +1098,51 @@ export async function createWorkerRuntime(
     bus,
     isolator,
     scheduler,
-    dispose() {
-      if (disposed) {
-        return
+    dispose(): Promise<void> {
+      if (disposePromise) {
+        return disposePromise
       }
       disposed = true
       if (sideChatsRefreshTimer !== null) {
         clearTimeout(sideChatsRefreshTimer)
         sideChatsRefreshTimer = null
       }
-      statusBarController?.dispose()
-      githubCache?.dispose()
-      contextUsageReader?.invalidate()
-      sessionDbReader?.invalidate()
-      orchestrationDbReader?.invalidate()
-      forkIndexCache?.invalidate()
+      // Abort scheduler and in-flight collectors first so no concurrent writes race the final flush.
       scheduler.dispose()
       isolator.dispose()
-      bus.dispose()
-      while (disposables.length > 0) {
+
+      disposePromise = (async () => {
+        let flushTimeout: ReturnType<typeof setTimeout> | null = null
         try {
-          disposables.pop()?.dispose()
+          await Promise.race([
+            historyStore.maybeFlush(historyStorage, true),
+            new Promise<void>((resolve) => {
+              flushTimeout = setTimeout(resolve, HOST_HISTORY_FLUSH_TIMEOUT_MS)
+            })
+          ])
         } catch {
-          // Best-effort cleanup.
+          // Swallow flush errors so worker shutdown never fails or hangs.
+        } finally {
+          if (flushTimeout !== null) {
+            clearTimeout(flushTimeout)
+          }
         }
-      }
+        statusBarController?.dispose()
+        githubCache?.dispose()
+        contextUsageReader?.invalidate()
+        sessionDbReader?.invalidate()
+        orchestrationDbReader?.invalidate()
+        forkIndexCache?.invalidate()
+        bus.dispose()
+        while (disposables.length > 0) {
+          try {
+            disposables.pop()?.dispose()
+          } catch {
+            // Best-effort cleanup.
+          }
+        }
+      })()
+      return disposePromise
     }
   }
 }
@@ -1062,16 +1151,18 @@ let activeRuntime: WorkerRuntime | null = null
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (activeRuntime) {
-    activeRuntime.dispose()
+    const previous = activeRuntime
     activeRuntime = null
+    await previous.dispose()
   }
   activeRuntime = await createWorkerRuntime(orca)
   orca.log('summary-card worker activated')
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   if (activeRuntime) {
-    activeRuntime.dispose()
+    const previous = activeRuntime
     activeRuntime = null
+    await previous.dispose()
   }
 }

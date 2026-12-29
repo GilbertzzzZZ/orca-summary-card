@@ -2290,4 +2290,86 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.ok(feedback)
     assert.equal(feedback.textContent, 'Worktree denied')
   })
+
+  it('applies unified sc-inline-toggle and sc-icon-btn classes to fold toggles and row action buttons', () => {
+    const doc = makeFakeDocument()
+    const container = new FakeElement('div')
+    const view = createTasksAndThreadsView(doc)
+    const helpers: Parameters<typeof view.render>[2] = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    }
+
+    const sideItems = Array.from({ length: 6 }, (_, i) => ({
+      id: `chat-${i}`,
+      title: `Chat ${i}`,
+      agent: 'codex',
+      state: 'done' as const,
+      stateStartedAt: i,
+      sessionId: `chat-${i}`,
+      terminalId: null,
+      canResume: true,
+      resumeSessionId: `native-chat-${i}`
+    }))
+
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'tasks-and-threads',
+        status: 'ready',
+        scopeKey: 'local::ws-1::classes',
+        generation: 1,
+        version: 1,
+        updatedAt: 1000,
+        data: {
+          currentTask: null,
+          sideChats: { items: sideItems, totalCount: 6, truncated: false },
+          threadTree: {
+            depth: 4,
+            ancestors: [
+              { sessionId: 'a1', title: 'A1' },
+              { sessionId: 'a2', title: 'A2' },
+              { sessionId: 'a3', title: 'A3' }
+            ],
+            current: {
+              sessionId: 'cur',
+              title: 'Current',
+              state: 'working',
+              kind: 'session',
+              isCurrent: true,
+              children: [
+                {
+                  sessionId: 'done-child',
+                  resumeSessionId: 'native-done-child',
+                  agent: 'codex',
+                  canResume: true,
+                  title: 'Done Child',
+                  state: 'done',
+                  kind: 'session',
+                  isCurrent: false,
+                  children: []
+                }
+              ]
+            }
+          }
+        }
+      },
+      helpers
+    )
+
+    const sideToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')!
+    const ancestorsToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-ancestors')!
+    const completedToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')!
+    assert.ok(sideToggle.className.includes('sc-inline-toggle'))
+    assert.ok(ancestorsToggle.className.includes('sc-inline-toggle'))
+    assert.ok(completedToggle.className.includes('sc-inline-toggle'))
+
+    const rowActionBtns = container.findAll((el) => el.className.includes('sc-row-action-btn'))
+    assert.ok(rowActionBtns.length > 0)
+    for (const btn of rowActionBtns) {
+      assert.ok(btn.className.includes('sc-icon-btn'))
+    }
+  })
 })

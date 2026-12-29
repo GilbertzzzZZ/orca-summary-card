@@ -517,4 +517,148 @@ describe('PanelShell zero-jitter SWR, inert stale guard, dedupe, and ready-only 
 
     shell.dispose()
   })
+
+  it('uses AI Provider title for quota, invokes onTick on deduplicated skips without render/patch, and drops mismatched runtimeId in getHostHistory', async () => {
+    const doc = makeDoc(true)
+    const root = doc.createElement('div') as unknown as FakeEl
+    let responseRuntimeId = 'rt-1'
+    const bridge: PanelBridge = {
+      async request(name) {
+        if (name === IPC_METHODS.SNAPSHOT_GET_ALL) {
+          return {
+            runtimeId: 'rt-1',
+            scope: {
+              runtimeId: 'rt-1',
+              workspaceId: 'ws-a',
+              workspaceName: 'A',
+              workspacePath: '/tmp/a',
+              branch: 'main',
+              hostId: 'local',
+              hostLabel: 'dev-mac',
+              isRemote: false,
+              hostConfirmedLocal: true,
+              sessionId: 's1',
+              sessionTitle: 'Chat 1',
+              agent: 'claude',
+              scopeKey: 'local::ws-a::s1',
+              generation: 1
+            },
+            snapshots: {}
+          }
+        }
+        if (name === IPC_METHODS.HOST_GET_HISTORY) {
+          return {
+            ok: true,
+            runtimeId: responseRuntimeId,
+            scopeKey: 'local::ws-a::s1',
+            generation: 1,
+            hostLabel: 'dev-mac',
+            diskVolumeKey: 'dev:1',
+            history: {
+              range: '1h',
+              stepSec: 60,
+              windowSec: 3600,
+              startMs: 1000,
+              endMs: 3601000,
+              recordedSec: 60,
+              diskVolumeKey: 'dev:1',
+              memTotalBytes: null,
+              diskTotalBytes: null,
+              timestamps: [3601000],
+              cpu: { avg: [20], max: [20] },
+              gpu: { avg: [null], max: [null] },
+              memory: { avg: [50], max: [50] },
+              disk: { avg: [40], max: [40] }
+            }
+          }
+        }
+        if (name === IPC_METHODS.PRESENCE) {
+          return new Promise(() => {})
+        }
+        return { ok: true }
+      },
+      on() {
+        return { dispose() {} }
+      }
+    }
+
+    let renders = 0
+    let patches = 0
+    let ticks = 0
+    let capturedHelpers: BlockViewHelpers | null = null
+    const hostView: BlockView<{ val: number; sampledAt: number }> = {
+      id: 'machine',
+      title: 'Host',
+      render(container, snap, helpers) {
+        renders += 1
+        capturedHelpers = helpers
+        const el = doc.createElement('div')
+        el.textContent = `v=${snap.data?.val}`
+        container.appendChild(el)
+      },
+      patch() {
+        patches += 1
+        return true
+      },
+      onTick(_snap, helpers) {
+        ticks += 1
+        capturedHelpers = helpers
+        throw new Error('non-fatal tick error')
+      }
+    }
+
+    const shell = new PanelShell({
+      rootElement: root as unknown as HTMLElement,
+      bridge,
+      views: { machine: hostView },
+      documentRef: doc,
+      blockIds: ['quota', 'machine']
+    })
+
+    await shell.start()
+
+    // BLOCK_TITLES.quota === 'AI Provider'
+    const quotaSection = root.children[0]!
+    const quotaTitle = quotaSection.children[0]!.children[0]!
+    assert.equal(quotaTitle.textContent, 'AI Provider')
+
+    // onTick fires on deduplicated skip without calling render or patch, and errors stay isolated.
+    const snap1: BlockSnapshot<{ val: number; sampledAt: number }> = {
+      blockId: 'machine',
+      status: 'ready',
+      scopeKey: 'local::ws-a::s1',
+      generation: 1,
+      version: 1,
+      updatedAt: 1000,
+      data: { val: 42, sampledAt: 1000 }
+    }
+    shell.renderBlock('machine', snap1)
+    assert.equal(renders, 1)
+    assert.equal(patches, 0)
+    assert.equal(ticks, 0)
+
+    const accepted = shell.renderBlock('machine', {
+      ...snap1,
+      version: 2,
+      updatedAt: 9000,
+      data: { val: 42, sampledAt: 9000 }
+    })
+    assert.equal(accepted, true)
+    assert.equal(renders, 1)
+    assert.equal(patches, 0)
+    assert.equal(ticks, 1)
+
+    // getHostHistory accepts matching runtimeId and discards mismatched runtimeId.
+    const helpers = capturedHelpers as BlockViewHelpers | null
+    assert.ok(helpers?.getHostHistory)
+    const okRes = await helpers.getHostHistory('1h')
+    assert.ok(okRes)
+    assert.equal(okRes.runtimeId, 'rt-1')
+
+    responseRuntimeId = 'rt-old'
+    const staleRes = await helpers.getHostHistory('1h')
+    assert.equal(staleRes, null)
+
+    shell.dispose()
+  })
 })

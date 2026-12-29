@@ -824,6 +824,7 @@ describe('Block 5: Quota view', () => {
     })
 
     const view = createQuotaView({ documentRef: doc, now: () => nowMs })
+    assert.equal(view.title, 'AI Provider')
     const root = createRoot()
     const parsed = parseAccountListRateLimits(createSampleAccountListPayload(nowMs), nowMs)
     const data: QuotaBlockData = {
@@ -841,6 +842,7 @@ describe('Block 5: Quota view', () => {
     const providerIcon = root.findOne((el) => el.getAttribute('data-provider-icon') === 'codex')
     assert.ok(providerIcon)
     assert.equal(providerIcon.tagName, 'SVG')
+    assert.equal(providerIcon.getAttribute('stroke'), 'none')
     const badgeEl = root.findOne((el) => el.className === 'sc-quota-provider')
     assert.equal(badgeEl?.textContent, 'Codex · ProLite')
     const accountEl = root.findOne((el) => el.className.includes('sc-quota-account'))
@@ -863,6 +865,7 @@ describe('Block 5: Quota view', () => {
     const remainingMarker = Number(marker.getAttribute('data-marker-percent'))
     const modeBtn = root.findOne((el) => el.className.includes('sc-quota-mode-btn'))
     assert.ok(modeBtn)
+    assert.ok(modeBtn.className.includes('sc-ctrl-btn'))
     assert.equal(modeBtn.textContent, 'Remaining')
 
     // Click to toggle instantaneously to Used mode in place (same node preserved)
@@ -883,6 +886,7 @@ describe('Block 5: Quota view', () => {
     // Refresh button uses Lucide SVG icon and triggers requestRefresh with debounce
     const refreshBtn = root.findOne((el) => el.className.includes('sc-quota-refresh-btn'))
     assert.ok(refreshBtn)
+    assert.ok(refreshBtn.className.includes('sc-icon-btn'))
     const refreshIcon = refreshBtn.findOne((el) => el.getAttribute('data-icon') === 'refresh')
     assert.ok(refreshIcon)
     assert.equal(refreshIcon.tagName, 'SVG')
@@ -1055,6 +1059,28 @@ describe('Block 5: Quota view', () => {
     }
 
     view.render(root as unknown as HTMLElement, makeSnapshot(data), helpers)
+    // Colored brand provider SVG (Claude uses terracotta fill with stroke="none")
+    const claudeRoot = createRoot()
+    view.render(
+      claudeRoot as unknown as HTMLElement,
+      makeSnapshot({
+        state: 'provider',
+        scopeHonestyNote: 'Local active account',
+        stale: false,
+        fetchedAt: nowMs,
+        activeProvider: {
+          ...data.activeProvider!,
+          providerKey: 'claude',
+          displayName: 'Claude'
+        }
+      }, { version: 2 }),
+      helpers
+    )
+    const claudeIcon = claudeRoot.findOne((el) => el.getAttribute('data-provider-icon') === 'claude')
+    assert.ok(claudeIcon)
+    assert.equal(claudeIcon.getAttribute('stroke'), 'none')
+    assert.ok(claudeIcon.findOne((el) => (el.getAttribute('fill') ?? '').toUpperCase() === '#D97757'))
+
     const rows = root.findAll((el) => el.className.includes('sc-meter-row'))
     assert.equal(rows.length, 3)
 
