@@ -63,9 +63,10 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
     }
     ```
 - `src/worker/index.ts`：
-  - `WorkerRuntime.dispose()` 改为返回 `Promise<void>`，`export async function deactivate(): Promise<void>` 等待 `activeRuntime.dispose()`。
-  - `dispose()` 顺序：先置 `disposed = true` 并停止 `scheduler` 与定时器，再以 1,500 ms 超时保护 `await historyStore.maybeFlush(workerStorage, true)`（吞错保底，兼容 Orca 2 s `deactivate` 上限），最后释放 `isolator`、`bus` 与订阅句柄。
+  - `WorkerRuntime.dispose()` 改为返回 `Promise<void>`，`export async function deactivate(): Promise<void>` 等待 `activeRuntime.dispose()`；`activate()` 复用启动前也 `await activeRuntime.dispose()` 避免新旧实例并发落盘。
+  - `dispose()` 顺序：先置 `disposed = true` 并停止 `scheduler` 与定时器，再调用 `isolator.dispose()` 中止全部在途采集防止写入竞态，再以 1,500 ms 超时保护 `await historyStore.maybeFlush(workerStorage, true)`（吞错保底，兼容 Orca 2 s `deactivate` 上限），最后释放 `bus` 与订阅句柄。
   - `host.getHistory` 处理器校验当前 `scope = bus.getScope()`：若 `scope.isRemote || !scope.hostConfirmedLocal`，返回 `{ ok: true, runtimeId, scopeKey, generation, hostLabel, diskVolumeKey: null, history: null }`（严禁将本机历史返回给远程作用域）；否则返回当前本机查询结果及对应 `runtimeId` / `scopeKey` / `generation` / `diskVolumeKey`。
+  - `PanelShell.getHostHistory(range)` 校验 `!this.disposed` 与 `response.runtimeId === this.workerRuntimeId`（跨 Worker 重启的旧响应直接丢弃返回 `null`），同主机切 thread 不受 `generation` 误拒。
 
 ### Contract B — Host 3-Tier History Store & 10-Range Aggregation (`src/blocks/machine/`)
 
@@ -81,13 +82,13 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
     - `7d` (`7 Days`)：window 604800s，step 7200s，tick 172800s，hover `MM-DD HH:00`
     - `14d` (`14 Days`)：window 1209600s，step 14400s，tick 345600s，hover `MM-DD HH:00`
     - `28d` (`28 Days`)：window 2419200s，step 21600s，tick 604800s，hover `MM-DD HH:00`
-  - 导出 `HostHistoryMetricSeries`（`avg: readonly (number | null)[]`、`max: readonly (number | null)[]`）与 `HostHistoryQueryResult`（含 `range`、`stepSec`、`windowSec`、`startMs`、`endMs`、`recordedSec`、`diskVolumeKey`、`memTotalBytes`、`diskTotalBytes`、`timestamps`、`cpu`、`gpu`、`memory`、`disk`）。
+  - 导出 `HostHistoryMetricSeries`（`avg: readonly (number | null)[]`、`max: readonly (number | null)[]`）与 `HostHistoryQueryResult`（含 `range`、`stepSec`、`windowSec`、`startMs`、`endMs`、`recordedSec`、`diskVolumeKey`、`memTotalBytes`、`diskTotalBytes`、`timestamps`、`cpu`、`gpu`、`memory`、`disk`）；`MachineBlockData` 新增 `readonly diskVolumeKey?: string | null` 供面板校验卷一致性。
   - **Batch 1 过渡兼容**：Batch 1A 暂保留 `HostTrendHistory` 类型导出（Batch 2A 清理旧 `machine/view.ts` 后一并移除），确保 Batch 1 门禁 `npm run typecheck` 零报错。
 - `src/blocks/machine/history-store.ts`（新建）：
   - **4 片固定周槽分片 + 每指标样本计数**：
     - `HOST_HISTORY_M1_KEY = 'host.history.v1.m1'`（12h，≤ 720 桶）。
     - `HOST_HISTORY_M15_KEYS = ['host.history.v1.m15.0', 'host.history.v1.m15.1', 'host.history.v1.m15.2', 'host.history.v1.m15.3']`（4 个固定 7 天槽，槽号 = `Math.floor(bucketStartSec / 604_800) % 4`，每片 ≤ 672 桶）。
-    - 列式落盘结构：`{ v: 1, stepSec, diskVolumeKey, memTotalBytes, diskTotalBytes, ts, cpuAvg, cpuMax, cpuCnt, gpuAvg, gpuMax, gpuCnt, memAvg, memMax, memCnt, diskAvg, diskMax, diskCnt }`（`ts` 为整秒 Unix 时间戳，`avg`/`max` 保留 1 位小数，`cnt` 为非负整数；水合时重建 `sum = avg * cnt`，保证 8 s 前台桶与 60 s 后台桶加权合并以及重启后当前未完成桶续写均精确不失真）。
+    - 列式落盘结构：`{ v: 1, stepSec, diskVolumeKey, memTotalBytes, diskTotalBytes, ts, cpuSum10, cpuMax, cpuCnt, gpuSum10, gpuMax, gpuCnt, memSum10, memMax, memCnt, diskSum10, diskMax, diskCnt }`（`ts` 为整秒 Unix 时间戳，`sum10` 为各样本十分位整数累计和 `Math.round(percent * 10)`，`max` 保留 1 位小数，`cnt` 为非负整数；水合与跨桶合并直接相加 `sum10` 与 `cnt` 再输出 `Math.round(sum10 / cnt) / 10`，重启续写零精度漂移）。
     - **按分片脏标记落盘**：`dirtyM1: boolean` 与 `dirtyM15Slots: Set<number>`；每 10 分钟节流落盘仅写入脏分片（常规仅 1 个 `m1` + 1 个当前周 `m15` 分片），无全量双片重写放大；使用串行写入锁避免并发交错写盘。
   - **写入与跨卷规则**：
     - 跨卷检测：当 `diskVolumeKey` 变化时，清空三层中旧卷的 `disk` 序列（保留 CPU/GPU/Memory），并标记受影响分片为脏。
@@ -116,7 +117,7 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
   - 导出 `renderTrendChart(doc, options)` 与 `updateTrendChart(el, options)`。
   - **严格按真实时间戳投影 X 轴**：`x = ((ts - startMs) / Math.max(1, endMs - startMs)) * 240`，彻底消除 `10m` 混合采样间隔与不足窗时横轴错位。
   - **断线与单点规则**：遇 `null` 断开 `<path>` 为独立子段（绝不连假直线）；当某段仅含 1 个有效点时，同步渲染静态圆点 `<circle class="sc-trend-single-dot">` 保证单点可见。
-  - **悬停交互与休眠空档保护**：`mousemove` / `pointermove` 按指针相对 X 换算目标时间 `hoverMs`，仅在有效非 `null` 点中搜索最近点，且限制最大吸附阈值 `Math.max(stepSec * 1.5, windowSec * 0.04) * 1000` ms（超过阈值即鼠标停在休眠空白区时隐藏准星与浮标，不误吸附远处旧点）；高亮圆点与准星使用 HTML 覆盖层定位避免 `preserveAspectRatio="none"` 拉伸变形。
+  - **悬停交互与空桶/休眠保护**：当整条序列全为 `null` 或无有效点时，悬停直接短路隐藏准星与浮标不抛错；否则 `mousemove` / `pointermove` 按指针相对 X 换算目标时间 `hoverMs`，仅在有效非 `null` 点中搜索最近点，且限制最大吸附阈值 `Math.max(stepSec * 1.5, windowSec * 0.04) * 1000` ms（超过阈值即鼠标停在休眠空白区时隐藏准星与浮标，不误吸附远处旧点）；高亮圆点与准星使用 HTML 覆盖层定位避免 `preserveAspectRatio="none"` 拉伸变形。
   - **读数格式**：顶部 `.sc-trend-head` 左侧仅当 `recordedSec < windowSec * 0.9` 时显示 `<X> recorded`（绝不出现 `~32m`），右侧显示 `Peak <X>%`；悬停浮标显示对应时间格式（按档位 `HH:MM:SS` / `HH:MM` / `MM-DD HH:MM` / `MM-DD HH:00`）、均值与峰值（当 `max !== avg` 时显示 `Avg X% · Peak Y%`），Memory 与 Disk 同步按 **二进制 GiB（`1024 ** 3`）** 换算容量（如 `18.4 / 24 GB (77%)`）。
   - **底部横轴刻度 `.sc-trend-axis`**：按档位刻度规则生成 3 至 5 个清晰时间刻度标签。
 
@@ -140,8 +141,8 @@ Design: [Summary Card Total Design](../designs/summary-card.md), [UI 呈现与�
   - `.sc-host-identity-btn` 补齐 `data-copied="true"` 绿色复制反馈与 1.5 s 恢复定时器（对齐 Chat / Branch 复制交互）。
   - `trendsAllBtn` 图标由 `'trending-up'` 换为 `'bar-chart'`，挂 `.sc-icon-btn sc-host-trends-all-btn`。
   - `.sc-host-controls` 内放原生风格 `<select class="sc-ctrl-select sc-host-range-select">`（仅当 `expandedMetrics.size > 0` 显示；首帧 `render` 启动单次 `host.trendRange` 水合，首次展开 `await` 水合完成再请求历史避免 `'1h' -> '7d'` 闪烁）。
-  - 作用域与陈旧响应隔离：`historyReqSeq` 单调递增；切到 `remote-unavailable`、全部收起、切换 `range` 或收到不匹配 `runtimeId` / `history === null` 时丢弃旧响应；实现 `onTick(snapshot, helpers)` 与 `patch()` 同步处理 8 s 展开态刷新，折叠态零请求。
-  - `PanelShell.getHostHistory` 仅检查 `!this.disposed`（同主机切 thread 不被 `generation` 误拒），并将响应原样返回由 `machine/view.ts` 校验 `runtimeId` 与本地状态。
+  - 作用域与陈旧响应隔离：`historyReqSeq` 单调递增；切到 `remote-unavailable`、全部收起、切换 `range` 或收到 `history === null` / `response.diskVolumeKey !== activeData.diskVolumeKey` 时丢弃旧响应；在 `render()`（含变化的降级态完整渲染）、`patch()` 与 `onTick()` 中均于 `expandedMetrics.size > 0` 且 `sampledAt` 变化时触发刷新，折叠态零请求。
+  - `PanelShell.getHostHistory` 校验 `!this.disposed` 与 `response.runtimeId === this.workerRuntimeId`（不按 `generation` 拒单），由 `machine/view.ts` 复核本地状态与 `diskVolumeKey`。
 - **Tasks & Threads** (`src/blocks/tasks-and-threads/view.ts`)：
   - 折叠按钮统一挂 `.sc-inline-toggle`；行尾操作按钮 `.sc-row-action-btn` 统一挂 `.sc-icon-btn sc-row-action-btn`。
 - **Orca 原生平铺 CSS 与四族控件统一样式兜底** (`src/panel/styles.css`)：

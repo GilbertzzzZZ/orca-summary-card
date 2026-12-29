@@ -49,7 +49,7 @@ status: active
 
 ```text
 +--------------------------------------------------+
-| Workspace Repos (3)                              |  区块 2：置顶，承接 Workspace 与 Chat 身份
+| Workspace Repos                                    |  区块 2：置顶，承接 Workspace 与 Chat 身份
 | Workspace  orca-summary-card                     |
 | Chat       feat: summary card layout plan        |
 | orca-summary-card               feat/card-layout |  <- 主仓库常驻展开
