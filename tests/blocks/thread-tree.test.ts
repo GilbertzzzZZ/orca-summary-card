@@ -461,7 +461,7 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       assert.equal(byId.get('sub-a')?.children[0]?.sessionId, 'sub-e')
       assert.equal(byId.get('sub-a')?.children[0]?.state, 'working')
 
-      assert.equal(byId.get('sub-b')?.state, 'done')
+      assert.equal(byId.get('sub-b')?.state, 'failed')
       assert.equal(byId.get('sub-c')?.title, 'builder')
       assert.equal(byId.get('sub-c')?.state, 'done')
       assert.equal(byId.get('sub-d')?.state, 'unknown')

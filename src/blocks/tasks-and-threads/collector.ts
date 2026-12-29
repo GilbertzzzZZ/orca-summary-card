@@ -9,6 +9,7 @@ import {
 } from '../../core/block-contract.ts'
 import { measureHostPayloadCost, safeTruncateErrorMessage } from '../../core/ipc.ts'
 import { extractCurrentTaskFromSessionDb } from './current-task-collector.ts'
+import type { LiveStateTracker, PolledThreadState } from './live-state-tracker.ts'
 import {
   hasRequiredOrchestrationIndexes,
   readParentDispatch,
@@ -65,15 +66,23 @@ export interface TasksAndThreadsSubCollectors {
   readonly collectThreadTree?: (ctx: BlockCollectContext) => Promise<ThreadTreeData | null>
 }
 
+export const REMOTE_TASKS_POLL_INTERVAL_MS = 3_000
+
 export interface TasksAndThreadsCollectorOptions extends TasksAndThreadsSubCollectors {
   readonly sideChatsHost: SideChatsHostAdapter
   readonly sessionDbReader?: SessionDbReader
   readonly orchestrationDbReader?: OrchestrationDbReader
   readonly forkIndexCache?: ForkReverseIndexCache
+  readonly liveStateTracker?: LiveStateTracker
   readonly pollIntervalMs?: number
+  readonly remotePollIntervalMs?: number
   readonly runOrcaJson?: <T>(
     args: readonly string[],
-    opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+    opts?: {
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+      readonly priority?: 'high' | 'normal'
+    }
   ) => Promise<T>
   readonly readRemoteActiveSessionId?: (
     environmentId: string,
@@ -870,16 +879,17 @@ export function createTasksAndThreadsCollector(
 
   return {
     id: 'tasks-and-threads',
-    ...(options.pollIntervalMs !== undefined
-      ? { pollIntervalMs: options.pollIntervalMs }
-      : options.sessionDbReader
-        ? { pollIntervalMs: SESSION_DB_POLL_INTERVAL_MS }
-        : {}),
+    pollIntervalMs: options.pollIntervalMs ?? SESSION_DB_POLL_INTERVAL_MS,
+    remotePollIntervalMs: options.remotePollIntervalMs ?? REMOTE_TASKS_POLL_INTERVAL_MS,
     refreshOnScopeChange: true,
     keepAliveWhenPanelClosed: false,
     timeoutMs: DEFAULT_BLOCK_TIMEOUT_MS,
     async collect(ctx: BlockCollectContext): Promise<BlockCollectResult<TasksAndThreadsData>> {
       const subErrors: Partial<Record<TasksAndThreadsSubSection, string>> = {}
+
+      // Capture poll start time right before kicking off agents.list so stale in-flight
+      // polls never clobber newer real-time `agent.status.changed` events.
+      const pollStartedAt = Date.now()
 
       // Fetch workspace agents once so both Side chats and Thread Tree share live states.
       // Remote/unindexed workspaces fall back to parameterless listAgents() and quietly hide.
@@ -1847,6 +1857,44 @@ export function createTasksAndThreadsCollector(
 
       // Side chats section removed in favor of unified root-anchored workspace Thread Tree.
       const sideChats = null
+
+      if (options.liveStateTracker) {
+        if (!subErrors.sideChats && rawAgents !== null) {
+          const polledEntries: PolledThreadState[] = []
+          for (const entry of rawAgents) {
+            const entrySid = nonEmptyString(entry.sessionId)
+            const entryTermId = nonEmptyString(entry.terminalId)
+            if (!entrySid && !entryTermId) {
+              continue
+            }
+            const matchedResolved = entrySid ? resolvedByNativeId.get(entrySid) : undefined
+            const resolvedMatch =
+              matchedResolved?.find(
+                (r) => !resolvedCurrentWorkspaceId || r.workspaceId === resolvedCurrentWorkspaceId
+              ) ?? matchedResolved?.[0]
+            polledEntries.push({
+              orcaSessionId: resolvedMatch?.orcaSessionId ?? entrySid,
+              nativeSessionId: resolvedMatch ? entrySid : null,
+              terminalId: entryTermId,
+              state: normalizeSideChatState(entry.state)
+            })
+          }
+          options.liveStateTracker.reconcilePolledStates(
+            polledEntries,
+            pollStartedAt,
+            effectiveCurrentSid
+          )
+        }
+        if (threadTree !== null) {
+          const overlaid = options.liveStateTracker.applyToData(
+            { currentTask, sideChats, threadTree },
+            effectiveCurrentSid
+          )
+          if (overlaid?.threadTree) {
+            threadTree = overlaid.threadTree
+          }
+        }
+      }
 
       // Pre-IPC sub-section budget guard: when combined data exceeds Block 4's 32 KiB / depth
       // IPC ceiling, selectively drop the offending/largest sub-section first so small healthy

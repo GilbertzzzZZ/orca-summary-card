@@ -4,7 +4,7 @@
  * and reserves clean optional slots for Batch 5 (Current Task & Thread Tree).
  */
 
-export type AgentRawState = 'working' | 'blocked' | 'waiting' | 'done'
+export type AgentRawState = 'working' | 'blocked' | 'waiting' | 'done' | 'failed'
 
 export interface AgentListEntry {
   readonly terminalId: string | null
@@ -58,7 +58,7 @@ export function isResumeSupportedAgent(
   return SUPPORTED_RESUME_AGENT_SET.has(agent.trim().toLowerCase())
 }
 
-export type SideChatState = 'working' | 'waiting' | 'done'
+export type SideChatState = 'working' | 'waiting' | 'done' | 'failed'
 
 export interface SideChatItem {
   readonly id: string
@@ -111,6 +111,8 @@ export interface ThreadTreeNode {
   readonly sessionId: string
   readonly title: string
   readonly state: SideChatState | 'unknown'
+  /** True for unread `done`, false for read `done`, omitted for non-done states. */
+  readonly unread?: boolean
   readonly isCurrent?: boolean
   readonly isOpen?: boolean
   readonly isFork?: boolean

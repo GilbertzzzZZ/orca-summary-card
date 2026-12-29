@@ -44,14 +44,13 @@ const WAITING_STATES = new Set([
   'needs_input',
   'awaiting_approval'
 ])
+const FAILED_STATES = new Set(['failed', 'error'])
 const DONE_STATES = new Set([
   'completed',
   'done',
   'succeeded',
   'finished',
-  'failed',
-  'cancelled',
-  'error'
+  'cancelled'
 ])
 
 export interface ForkedChildRef {
@@ -291,6 +290,9 @@ function normalizeSubagentState(raw: unknown): SideChatState | 'unknown' {
   }
   if (WAITING_STATES.has(normalized)) {
     return 'waiting'
+  }
+  if (FAILED_STATES.has(normalized)) {
+    return 'failed'
   }
   if (DONE_STATES.has(normalized)) {
     return 'done'

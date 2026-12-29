@@ -23,7 +23,7 @@ import {
   type SqliteDriverLoader
 } from '../../core/sqlite-readonly.ts'
 
-export const SESSION_DB_POLL_INTERVAL_MS = 2_500
+export const SESSION_DB_POLL_INTERVAL_MS = 5_000
 export const SESSION_DB_FORCE_RECHECK_MS = 30_000
 
 export interface SessionDbSchema {

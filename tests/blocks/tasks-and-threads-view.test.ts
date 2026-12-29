@@ -2787,4 +2787,123 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     )
     assert.ok(unknownNode.findOne((el) => el.className.includes('sc-dot-done')))
   })
+
+  it('renders Orca-native status classes, unread attributes, and tooltips for all Thread Tree states', () => {
+    const doc = makeFakeDocument()
+    const container = new FakeElement('div')
+    const view = createTasksAndThreadsView(doc)
+
+    const snapshot: BlockSnapshot<TasksAndThreadsData> = {
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-1::status-lang',
+      generation: 1,
+      version: 1,
+      updatedAt: 1000,
+      data: {
+        currentTask: null,
+        sideChats: null,
+        threadTree: {
+          depth: 1,
+          ancestors: [],
+          current: {
+            sessionId: 's-working',
+            title: 'Working Node',
+            state: 'working',
+            isCurrent: true,
+            isOpen: true,
+            kind: 'session',
+            agent: 'codex',
+            children: [
+              {
+                sessionId: 's-waiting',
+                title: 'Waiting Node',
+                state: 'waiting',
+                isOpen: true,
+                kind: 'session',
+                children: []
+              },
+              {
+                sessionId: 's-done-unread',
+                title: 'Unread Done Node',
+                state: 'done',
+                unread: true,
+                isOpen: true,
+                kind: 'session',
+                agent: 'claude',
+                children: []
+              },
+              {
+                sessionId: 's-done-read',
+                title: 'Read Done Node',
+                state: 'done',
+                unread: false,
+                isOpen: true,
+                kind: 'session',
+                children: []
+              },
+              {
+                sessionId: 's-failed',
+                title: 'Failed Node',
+                state: 'failed',
+                isOpen: true,
+                kind: 'session',
+                children: []
+              },
+              {
+                sessionId: 's-unknown',
+                title: 'Unknown Node',
+                state: 'unknown',
+                isOpen: true,
+                kind: 'session',
+                children: []
+              }
+            ]
+          }
+        }
+      }
+    }
+
+    view.render(container as unknown as HTMLElement, snapshot, {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    })
+
+    const getRow = (id: string) =>
+      container
+        .findOne((el) => el.getAttribute('data-session-id') === id)!
+        .findOne((el) => el.className.includes('sc-tree-row'))!
+
+    const workingDot = getRow('s-working').findOne((el) => el.className.includes('sc-dot'))!
+    assert.ok(workingDot.className.includes('sc-dot-working'))
+    assert.ok(workingDot.className.includes('sc-working-spinner'))
+    assert.ok(workingDot.className.includes('sc-tree-icon-status'))
+    assert.match(getRow('s-working').getAttribute('title') ?? '', /Working$/)
+
+    const waitingDot = getRow('s-waiting').findOne((el) => el.className.includes('sc-dot'))!
+    assert.ok(waitingDot.className.includes('sc-dot-waiting'))
+    assert.match(getRow('s-waiting').getAttribute('title') ?? '', /Waiting$/)
+
+    const unreadDot = getRow('s-done-unread').findOne((el) => el.className.includes('sc-dot'))!
+    assert.ok(unreadDot.className.includes('sc-dot-done'))
+    assert.ok(unreadDot.className.includes('sc-dot-done-unread'))
+    assert.equal(unreadDot.getAttribute('data-unread'), 'true')
+    assert.match(getRow('s-done-unread').getAttribute('title') ?? '', /Done · Unread$/)
+
+    const readDot = getRow('s-done-read').findOne((el) => el.className.includes('sc-dot'))!
+    assert.ok(readDot.className.includes('sc-dot-done'))
+    assert.ok(readDot.className.includes('sc-dot-done-read'))
+    assert.equal(readDot.getAttribute('data-unread'), 'false')
+    assert.match(getRow('s-done-read').getAttribute('title') ?? '', /\nDone$/)
+
+    const failedDot = getRow('s-failed').findOne((el) => el.className.includes('sc-dot'))!
+    assert.ok(failedDot.className.includes('sc-dot-failed'))
+    assert.match(getRow('s-failed').getAttribute('title') ?? '', /Failed$/)
+
+    const unknownDot = getRow('s-unknown').findOne((el) => el.className.includes('sc-dot'))!
+    assert.ok(unknownDot.className.includes('sc-dot-unknown'))
+    assert.match(getRow('s-unknown').getAttribute('title') ?? '', /Unknown$/)
+  })
 })

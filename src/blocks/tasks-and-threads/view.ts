@@ -26,7 +26,15 @@ const STATE_LABELS: Record<SideChatState | 'unknown', string> = {
   working: 'Working',
   waiting: 'Waiting',
   done: 'Done',
+  failed: 'Failed',
   unknown: 'Unknown'
+}
+
+function getStateLabel(state: SideChatState | 'unknown', unread?: boolean): string {
+  if (state === 'done' && unread === true) {
+    return 'Done · Unread'
+  }
+  return STATE_LABELS[state]
 }
 
 const STEP_STATUS_ICONS: Record<CurrentTaskStep['status'], UiIconName> = {
@@ -68,17 +76,32 @@ function clearElement(el: HTMLElement): void {
 function renderStatusDot(
   doc: Document,
   state: SideChatState | 'unknown',
-  options?: { readonly extraClass?: string; readonly includeTitle?: boolean }
+  options?: {
+    readonly unread?: boolean
+    readonly extraClass?: string
+    readonly includeTitle?: boolean
+  }
 ): HTMLElement {
   const dot = doc.createElement('span')
-  dot.className = options?.extraClass
-    ? `sc-dot sc-dot-${state} ${options.extraClass}`
-    : `sc-dot sc-dot-${state}`
-  dot.setAttribute('data-state', state)
-  if (options?.includeTitle !== false) {
-    dot.setAttribute('title', STATE_LABELS[state])
+  const classes = ['sc-dot', `sc-dot-${state}`]
+  if (state === 'working') {
+    classes.push('sc-working-spinner')
+  } else if (state === 'done') {
+    classes.push(options?.unread === true ? 'sc-dot-done-unread' : 'sc-dot-done-read')
   }
-  dot.setAttribute('aria-label', STATE_LABELS[state])
+  if (options?.extraClass) {
+    classes.push(options.extraClass)
+  }
+  dot.className = classes.join(' ')
+  dot.setAttribute('data-state', state)
+  if (state === 'done') {
+    dot.setAttribute('data-unread', options?.unread === true ? 'true' : 'false')
+  }
+  const label = getStateLabel(state, options?.unread)
+  if (options?.includeTitle !== false) {
+    dot.setAttribute('title', label)
+  }
+  dot.setAttribute('aria-label', label)
   return dot
 }
 
@@ -97,6 +120,7 @@ function buildProviderModelLine(
 function buildNodeTooltip(node: {
   readonly title: string
   readonly state?: SideChatState | 'unknown'
+  readonly unread?: boolean
   readonly agent?: string | null
   readonly model?: string | null
   readonly switchedFromAgent?: string | null
@@ -104,7 +128,7 @@ function buildNodeTooltip(node: {
 }): string {
   const lines: string[] = [node.title]
   const currentLine = buildProviderModelLine(node.agent, node.model)
-  const stateLabel = node.state ? STATE_LABELS[node.state] : null
+  const stateLabel = node.state ? getStateLabel(node.state, node.unread) : null
   if (currentLine && stateLabel) {
     lines.push(`${currentLine} · ${stateLabel}`)
   } else if (currentLine) {
@@ -123,6 +147,7 @@ function renderTreeMarker(
   doc: Document,
   node: {
     readonly state?: SideChatState | 'unknown'
+    readonly unread?: boolean
     readonly agent?: string | null
   }
 ): HTMLElement | null {
@@ -133,7 +158,9 @@ function renderTreeMarker(
     }
     const markerSlot = doc.createElement('span')
     markerSlot.className = 'sc-tree-marker-slot'
-    markerSlot.appendChild(renderStatusDot(doc, node.state, { includeTitle: false }))
+    markerSlot.appendChild(
+      renderStatusDot(doc, node.state, { unread: node.unread, includeTitle: false })
+    )
     return markerSlot
   }
 
@@ -144,7 +171,7 @@ function renderTreeMarker(
   const providerName = formatProviderDisplayName(agent)
   markerSlot.setAttribute(
     'aria-label',
-    node.state ? `${providerName} (${STATE_LABELS[node.state]})` : providerName
+    node.state ? `${providerName} (${getStateLabel(node.state, node.unread)})` : providerName
   )
 
   markerSlot.appendChild(
@@ -153,7 +180,8 @@ function renderTreeMarker(
   if (node.state) {
     markerSlot.appendChild(
       renderStatusDot(doc, node.state, {
-        extraClass: 'sc-tree-corner-dot',
+        unread: node.unread,
+        extraClass: 'sc-tree-corner-dot sc-tree-icon-status',
         includeTitle: false
       })
     )
@@ -479,6 +507,7 @@ function appendTreeMain(
   node: {
     readonly title: string
     readonly state?: SideChatState | 'unknown'
+    readonly unread?: boolean
     readonly terminalId?: string | null
     readonly isCurrent?: boolean
     readonly agent?: string | null
