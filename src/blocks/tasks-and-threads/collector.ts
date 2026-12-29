@@ -83,6 +83,9 @@ const SUB_COLLECTOR_TIMEOUT_MS = Math.max(500, DEFAULT_BLOCK_TIMEOUT_MS - 500)
 
 interface DbNodeResumeMeta {
   readonly agent: string | null
+  readonly model: string | null
+  readonly switchedFromAgent: string | null
+  readonly switchedFromModel: string | null
   readonly resumeSessionId: string | null
   readonly isOpenTab: boolean | null
   readonly lastActiveAt: number | null
@@ -475,6 +478,9 @@ function spliceDescendantPathsIntoTree(
     kind: 'session' | 'subagent'
     terminalId?: string | null
     agent?: string | null
+    model?: string | null
+    switchedFromAgent?: string | null
+    switchedFromModel?: string | null
     resumeSessionId?: string | null
     canResume?: boolean
     children: MutableTreeNode[]
@@ -492,6 +498,9 @@ function spliceDescendantPathsIntoTree(
     kind: node.kind,
     ...(node.terminalId !== undefined ? { terminalId: node.terminalId } : {}),
     ...(node.agent !== undefined ? { agent: node.agent } : {}),
+    ...(node.model !== undefined ? { model: node.model } : {}),
+    ...(node.switchedFromAgent !== undefined ? { switchedFromAgent: node.switchedFromAgent } : {}),
+    ...(node.switchedFromModel !== undefined ? { switchedFromModel: node.switchedFromModel } : {}),
     ...(node.resumeSessionId !== undefined ? { resumeSessionId: node.resumeSessionId } : {}),
     ...(node.canResume !== undefined ? { canResume: node.canResume } : {}),
     children: node.children.map(cloneNode)
@@ -657,8 +666,20 @@ function overlayStatesAndMetaOnNode(
   liveMetaByOrcaId: ReadonlyMap<string, LiveSessionMeta>,
   dbNodeMetaBySessionId: ReadonlyMap<string, DbNodeResumeMeta>,
   fallbackCurrentAgent: string | null,
-  sortActiveFirst: boolean
+  sortActiveFirst: boolean,
+  inheritedAgent: string | null = null
 ): ThreadTreeNode {
+  const live = node.kind === 'session' ? liveMetaByOrcaId.get(node.sessionId) : undefined
+  const dbMeta = node.kind === 'session' ? dbNodeMetaBySessionId.get(node.sessionId) : undefined
+  const resolvedAgent =
+    node.kind === 'session'
+      ? live?.agent ??
+        dbMeta?.agent ??
+        node.agent ??
+        (node.isCurrent ? fallbackCurrentAgent : null) ??
+        null
+      : node.agent ?? inheritedAgent ?? null
+
   let nextChildren = node.children.map((child) =>
     overlayStatesAndMetaOnNode(
       child,
@@ -666,7 +687,8 @@ function overlayStatesAndMetaOnNode(
       liveMetaByOrcaId,
       dbNodeMetaBySessionId,
       fallbackCurrentAgent,
-      sortActiveFirst
+      sortActiveFirst,
+      resolvedAgent
     )
   )
   if (sortActiveFirst && nextChildren.length > 1) {
@@ -690,23 +712,20 @@ function overlayStatesAndMetaOnNode(
     return {
       ...node,
       isOpen: subagentOpen,
+      ...(resolvedAgent ? { agent: resolvedAgent } : {}),
       canResume: false,
       children: nextChildren
     }
   }
 
-  const live = liveMetaByOrcaId.get(node.sessionId)
-  const dbMeta = dbNodeMetaBySessionId.get(node.sessionId)
   // Follow Orca's native agents.list state directly so Thread Tree uses the exact
   // same state language as Orca's left navigation sidebar (no synthetic waiting override).
   const nextState = sessionStates.get(node.sessionId) ?? node.state
   const terminalId = live?.terminalId ?? node.terminalId ?? null
-  const agent =
-    live?.agent ??
-    dbMeta?.agent ??
-    node.agent ??
-    (node.isCurrent ? fallbackCurrentAgent : null) ??
-    null
+  const agent = resolvedAgent
+  const model = dbMeta?.model ?? node.model ?? null
+  const switchedFromAgent = dbMeta?.switchedFromAgent ?? node.switchedFromAgent ?? null
+  const switchedFromModel = dbMeta?.switchedFromModel ?? node.switchedFromModel ?? null
   const resumeSessionId = dbMeta?.resumeSessionId ?? live?.nativeId ?? node.resumeSessionId ?? null
   const canResume = Boolean(resumeSessionId) && isResumeSupportedAgent(agent)
   const isOpen = node.isCurrent
@@ -727,6 +746,9 @@ function overlayStatesAndMetaOnNode(
     lastActiveAt,
     terminalId,
     agent,
+    ...(model ? { model } : {}),
+    ...(switchedFromAgent ? { switchedFromAgent } : {}),
+    ...(switchedFromModel ? { switchedFromModel } : {}),
     resumeSessionId,
     canResume,
     children: nextChildren
@@ -750,6 +772,9 @@ function applyLiveStatesAndBudgetOnTree(
     const dbMeta = dbNodeMetaBySessionId.get(ancestor.sessionId)
     const terminalId = live?.terminalId ?? ancestor.terminalId ?? null
     const agent = live?.agent ?? dbMeta?.agent ?? ancestor.agent ?? null
+    const model = dbMeta?.model ?? ancestor.model ?? null
+    const switchedFromAgent = dbMeta?.switchedFromAgent ?? ancestor.switchedFromAgent ?? null
+    const switchedFromModel = dbMeta?.switchedFromModel ?? ancestor.switchedFromModel ?? null
     const resumeSessionId =
       dbMeta?.resumeSessionId ?? live?.nativeId ?? ancestor.resumeSessionId ?? null
     const canResume = Boolean(resumeSessionId) && isResumeSupportedAgent(agent)
@@ -757,6 +782,9 @@ function applyLiveStatesAndBudgetOnTree(
       ...ancestor,
       terminalId,
       agent,
+      ...(model ? { model } : {}),
+      ...(switchedFromAgent ? { switchedFromAgent } : {}),
+      ...(switchedFromModel ? { switchedFromModel } : {}),
       resumeSessionId,
       canResume
     }
@@ -1329,6 +1357,9 @@ export function createTasksAndThreadsCollector(
                         sid,
                         {
                           agent: rec?.agent ?? null,
+                          model: rec?.model ?? null,
+                          switchedFromAgent: rec?.switchedFromAgent ?? null,
+                          switchedFromModel: rec?.switchedFromModel ?? null,
                           resumeSessionId: rec?.resumeSessionId ?? null,
                           isOpenTab: openTabIds !== null ? openTabIds.has(sid) : null,
                           lastActiveAt: lastActivityBySid?.get(sid) ?? null
@@ -1416,6 +1447,9 @@ export function createTasksAndThreadsCollector(
                           {
                             title: rec?.title ?? bestMatch.title,
                             agent: rec?.agent ?? bestMatch.agent ?? null,
+                            model: rec?.model ?? null,
+                            switchedFromAgent: rec?.switchedFromAgent ?? null,
+                            switchedFromModel: rec?.switchedFromModel ?? null,
                             resumeSessionId: rec?.resumeSessionId ?? bestMatch.nativeId,
                             ...(forkInfo.isFork
                               ? { isFork: true, forkedFromTitle: forkInfo.forkedFromTitle }
@@ -1444,6 +1478,9 @@ export function createTasksAndThreadsCollector(
                           {
                             title: rec.title,
                             agent: rec.agent,
+                            model: rec.model,
+                            switchedFromAgent: rec.switchedFromAgent,
+                            switchedFromModel: rec.switchedFromModel,
                             // Never leak Orca internal `session_id` into `resumeSessionId`.
                             resumeSessionId: rec.resumeSessionId,
                             ...(forkInfo.isFork
@@ -1641,6 +1678,13 @@ export function createTasksAndThreadsCollector(
             nonEmptyString(entry.task?.title) ??
             canonicalOrcaId
           const agent = nonEmptyString(live?.agent ?? scMeta?.agent ?? dbMeta?.agent ?? entry.agent)
+          const model = nonEmptyString(scMeta?.model ?? dbMeta?.model)
+          const switchedFromAgent = nonEmptyString(
+            scMeta?.switchedFromAgent ?? dbMeta?.switchedFromAgent
+          )
+          const switchedFromModel = nonEmptyString(
+            scMeta?.switchedFromModel ?? dbMeta?.switchedFromModel
+          )
           const resumeSessionId = nonEmptyString(
             dbMeta?.resumeSessionId ?? scMeta?.resumeSessionId ?? live?.nativeId
           )
@@ -1659,6 +1703,9 @@ export function createTasksAndThreadsCollector(
             kind: 'session',
             terminalId: entryTermId ?? live?.terminalId ?? null,
             agent,
+            ...(model ? { model } : {}),
+            ...(switchedFromAgent ? { switchedFromAgent } : {}),
+            ...(switchedFromModel ? { switchedFromModel } : {}),
             resumeSessionId,
             canResume: Boolean(resumeSessionId) && isResumeSupportedAgent(agent),
             children: []
@@ -1682,6 +1729,15 @@ export function createTasksAndThreadsCollector(
                     kind: 'session',
                     terminalId: liveMetaByOrcaId.get(currentSid)?.terminalId ?? null,
                     agent: nonEmptyString(ctx.scope.agent) ?? liveMetaByOrcaId.get(currentSid)?.agent ?? null,
+                    ...(dbNodeMetaBySessionId.get(currentSid)?.model
+                      ? { model: dbNodeMetaBySessionId.get(currentSid)!.model }
+                      : {}),
+                    ...(dbNodeMetaBySessionId.get(currentSid)?.switchedFromAgent
+                      ? { switchedFromAgent: dbNodeMetaBySessionId.get(currentSid)!.switchedFromAgent }
+                      : {}),
+                    ...(dbNodeMetaBySessionId.get(currentSid)?.switchedFromModel
+                      ? { switchedFromModel: dbNodeMetaBySessionId.get(currentSid)!.switchedFromModel }
+                      : {}),
                     resumeSessionId:
                       dbNodeMetaBySessionId.get(currentSid)?.resumeSessionId ??
                       liveMetaByOrcaId.get(currentSid)?.nativeId ??

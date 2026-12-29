@@ -712,7 +712,8 @@ describe('createTasksAndThreadsView', () => {
     assert.equal(container.findOne((el) => el.tagName === 'B'), null)
     const titleEl = container.findOne((el) => el.className === 'sc-tree-title')
     assert.equal(titleEl?.textContent, xssTitle)
-    assert.equal(titleEl?.getAttribute('title'), xssTitle)
+    const rowEl = container.findOne((el) => el.className.includes('sc-tree-row'))
+    assert.ok(rowEl?.getAttribute('title')?.startsWith(xssTitle))
 
     const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')
     toggle?.click()

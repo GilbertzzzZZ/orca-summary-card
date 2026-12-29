@@ -284,6 +284,13 @@ select:focus-visible {
   border-color: var(--sc-border);
 }
 
+.sc-icon-btn:disabled,
+.sc-row-action-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+
 /* Family 4: Inline copyable text controls */
 .sc-wr-chat-btn,
 .sc-wr-branch-btn,
@@ -1559,13 +1566,13 @@ select:focus-visible {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 0.375rem;
+  gap: 0.4375rem;
   font-size: 0.8125rem;
   height: 1.75rem;
   min-height: 1.75rem;
   min-width: 0;
-  padding: 0.125rem 0.25rem;
-  margin: 0 -0.25rem;
+  padding: 0.125rem 0.25rem 0.125rem 0.375rem;
+  margin: 0 -0.25rem 0 -0.375rem;
   border-radius: 0.25rem;
 }
 
@@ -1603,26 +1610,20 @@ select:focus-visible {
   appearance: none;
   display: inline-flex;
   align-items: center;
-  gap: 0.3125rem;
+  gap: 0.4375rem;
   flex: 1 1 auto;
   min-width: 0;
   padding: 0;
   background: transparent;
   border: none;
+  border-radius: 0.1875rem;
   color: var(--sc-fg);
   text-align: left;
   cursor: pointer;
 }
 
-.sc-tree-title-btn {
-  display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .sc-side-chat-main:hover .sc-side-chat-title,
-.sc-tree-title-btn:hover {
+.sc-tree-title-btn:hover .sc-tree-title {
   color: var(--sc-accent);
   text-decoration: underline;
 }
@@ -1765,7 +1766,7 @@ select:focus-visible {
 .sc-tree-ancestors::before {
   content: "";
   position: absolute;
-  left: calc(0.4375rem - 0.75px);
+  left: calc(0.5rem - 0.75px);
   width: 1.5px;
   top: 0;
   bottom: -0.75rem;
@@ -1782,18 +1783,48 @@ select:focus-visible {
 }
 
 .sc-tree-marker-slot {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 0.875rem;
-  height: 0.875rem;
+  width: 1rem;
+  height: 1rem;
   flex-shrink: 0;
+}
+
+.sc-tree-provider-icon {
+  width: 0.9375rem;
+  height: 0.9375rem;
+  flex-shrink: 0;
+  color: var(--sc-fg);
+}
+
+.sc-tree-corner-dot {
+  position: absolute;
+  right: -0.125rem;
+  bottom: -0.125rem;
+  width: 0.5rem;
+  height: 0.5rem;
+  border: 1.5px solid var(--sc-card-bg);
+  box-shadow: none;
+}
+
+.sc-tree-row:hover .sc-tree-corner-dot {
+  border-color: color-mix(in srgb, var(--sc-fg) 8%, var(--sc-card-bg));
+}
+
+.sc-tree-row.sc-tree-current .sc-tree-corner-dot {
+  border-color: color-mix(in srgb, var(--sc-fg) 8%, var(--sc-card-bg));
+}
+
+.sc-tree-row.sc-tree-current:hover .sc-tree-corner-dot {
+  border-color: color-mix(in srgb, var(--sc-fg) 11%, var(--sc-card-bg));
 }
 
 .sc-tree-children {
   display: flex;
   flex-direction: column;
-  padding-left: 1.125rem;
+  padding-left: 1.375rem;
   margin-left: 0;
 }
 
@@ -1802,29 +1833,29 @@ select:focus-visible {
   padding: 0;
 }
 
-/* Vertical trunk centered on parent's 14px marker slot (center x = 7px -> left = -11px - 0.75px) */
+/* Vertical trunk centered on parent's 16px marker slot (center x = 8px -> left = -14px - 0.75px) */
 .sc-tree-branch::before {
   content: "";
   position: absolute;
-  left: calc(-0.6875rem - 0.75px);
+  left: calc(-0.875rem - 0.75px);
   top: 0;
   bottom: 0;
   width: 1.5px;
   background: var(--sc-tree-line);
 }
 
-/* Extend first child's trunk upward to close the breathing gap right below parent's dot/arrow */
+/* Extend first child's trunk upward to close the breathing gap right below parent's 16px marker */
 .sc-tree-row + .sc-tree-children > .sc-tree-branch:first-child::before {
-  top: -0.5rem;
+  top: -0.25rem;
 }
 
-/* Horizontal arm joins right edge of vertical trunk cleanly (zero corner alpha overlap), centered at y = 14px */
+/* Horizontal arm joins right edge of vertical trunk cleanly and stops flush at child row's -6px edge */
 .sc-tree-branch::after {
   content: "";
   position: absolute;
-  left: calc(-0.6875rem + 0.75px);
+  left: calc(-0.875rem + 0.75px);
   top: calc(0.875rem - 0.75px);
-  width: calc(0.75rem - 0.75px);
+  width: calc(0.5rem - 0.75px);
   height: 1.5px;
   background: var(--sc-tree-line);
 }
@@ -1840,8 +1871,8 @@ select:focus-visible {
   height: 1.75rem;
   min-height: 1.75rem;
   max-width: 100%;
-  margin-left: 0;
-  padding-left: 0.25rem;
+  margin-left: -0.375rem;
+  padding-left: 0.375rem;
   white-space: nowrap;
   overflow: hidden;
 }

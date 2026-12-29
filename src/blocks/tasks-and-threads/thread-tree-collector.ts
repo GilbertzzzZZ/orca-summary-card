@@ -107,6 +107,9 @@ export interface ParsedSessionRecord {
   readonly nativeIds: readonly string[]
   readonly resumeSessionId: string | null
   readonly agent: string | null
+  readonly model: string | null
+  readonly switchedFromAgent: string | null
+  readonly switchedFromModel: string | null
   readonly workspaceId: string | null
 }
 
@@ -223,7 +226,11 @@ function parseSessionRecord(raw: unknown): ParsedSessionRecord | null {
         continue
       }
       if (!lastHandleProvider) {
-        lastHandleProvider = asNonEmptyString(link.provider)
+        lastHandleProvider =
+          asNonEmptyString(link.provider) ??
+          (isRecord(link.handle)
+            ? asNonEmptyString(link.handle.agent) ?? asNonEmptyString(link.handle.provider)
+            : null)
       }
       if (!resumeSessionId && isRecord(link.handle)) {
         resumeSessionId =
@@ -241,11 +248,21 @@ function parseSessionRecord(raw: unknown): ParsedSessionRecord | null {
   }
 
   const optionsObj = isRecord(obj.options) ? obj.options : null
+  const switchDivider = isRecord(obj.providerSwitchDivider) ? obj.providerSwitchDivider : null
   const agent =
     asNonEmptyString(obj.provider) ??
     asNonEmptyString(obj.agent) ??
     (optionsObj ? asNonEmptyString(optionsObj.provider) ?? asNonEmptyString(optionsObj.agent) : null) ??
     lastHandleProvider
+  const model =
+    (optionsObj ? asNonEmptyString(optionsObj.model) : null) ??
+    (switchDivider
+      ? asNonEmptyString(switchDivider.toModelLabel) ?? asNonEmptyString(switchDivider.toModel)
+      : null)
+  const switchedFromAgent = switchDivider ? asNonEmptyString(switchDivider.fromAgent) : null
+  const switchedFromModel = switchDivider
+    ? asNonEmptyString(switchDivider.fromModelLabel) ?? asNonEmptyString(switchDivider.fromModel)
+    : null
 
   const workspaceId = isRecord(obj.location) ? asNonEmptyString(obj.location.workspaceId) : null
 
@@ -256,6 +273,9 @@ function parseSessionRecord(raw: unknown): ParsedSessionRecord | null {
     nativeIds: Array.from(nativeSet),
     resumeSessionId,
     agent,
+    model,
+    switchedFromAgent,
+    switchedFromModel,
     workspaceId
   }
 }
