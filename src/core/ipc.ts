@@ -12,6 +12,11 @@ import {
   type BlockSnapshot
 } from './block-contract.ts'
 import { isResumeSupportedAgent } from '../blocks/tasks-and-threads/types.ts'
+import {
+  HOST_TREND_RANGES,
+  type HostHistoryQueryResult,
+  type HostTrendRange
+} from '../blocks/machine/types.ts'
 
 export const IPC_METHODS = {
   /** Panel long-poll presence probe (15-20s normal return + immediate renewal, < 30s default Orca timeout). */
@@ -31,7 +36,9 @@ export const IPC_METHODS = {
   /** Creates a new Git worktree for the current project and resumes a provider session there. */
   ACTION_RESUME_IN_WORKTREE: 'action.resumeInNewWorktree',
   /** Runs an allowlisted built-in Orca desktop command (e.g. view.tasks, sourceControl). */
-  ACTION_RUN_COMMAND: 'action.runCommand'
+  ACTION_RUN_COMMAND: 'action.runCommand',
+  /** On-demand query for persisted host resource trend history. */
+  HOST_GET_HISTORY: 'host.getHistory'
 } as const
 
 export const ALLOWED_HOST_COMMAND_ACTIONS: readonly AllowedHostCommandAction[] = [
@@ -175,6 +182,20 @@ export interface WorkspaceReposToggleRequest {
 export interface IssueMarkReadRequest {
   readonly readKey: string
   readonly commentCount: number
+}
+
+export interface HostHistoryRequest {
+  readonly range: HostTrendRange
+}
+
+export interface HostHistoryIpcResponse {
+  readonly ok: boolean
+  readonly runtimeId: string
+  readonly scopeKey: string
+  readonly generation: number
+  readonly hostLabel: string
+  readonly diskVolumeKey: string | null
+  readonly history: HostHistoryQueryResult | null
 }
 
 export interface ActionFocusTerminalRequest {
@@ -351,6 +372,17 @@ export function parseIssueMarkReadRequest(raw: unknown): IssueMarkReadRequest | 
     readKey: rec.readKey.trim(),
     commentCount: rec.commentCount
   }
+}
+
+export function parseHostHistoryRequest(raw: unknown): HostHistoryRequest | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const range = (raw as Record<string, unknown>).range
+  if (typeof range !== 'string' || !(HOST_TREND_RANGES as readonly string[]).includes(range)) {
+    return null
+  }
+  return { range: range as HostTrendRange }
 }
 
 /**

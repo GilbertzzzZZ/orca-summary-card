@@ -439,4 +439,135 @@ describe('BlockScheduler', () => {
     await activeP
     scheduler.dispose()
   })
+
+  it('uses closedPollIntervalMs when panel is closed and keeps Host 60s ticks intact when Quota enters idle at 300s', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator, {
+      idleThresholdMs: 300_000
+    })
+
+    const hostTicks: number[] = []
+    const startNow = Date.now()
+    let quotaPolls = 0
+
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 8_000,
+      closedPollIntervalMs: 60_000,
+      keepAliveWhenPanelClosed: true,
+      refreshOnScopeChange: false,
+      async collect() {
+        const at = Math.round((Date.now() - startNow) / 1000)
+        hostTicks.push(at)
+        return { status: 'ready', data: { sampledAt: Date.now() } }
+      }
+    })
+    scheduler.register({
+      id: 'quota',
+      pollIntervalMs: 60_000,
+      idlePollIntervalMs: 10 * 60_000,
+      keepAliveWhenPanelClosed: true,
+      refreshOnScopeChange: false,
+      async collect() {
+        quotaPolls += 1
+        return { status: 'ready', data: { quotaPolls } }
+      }
+    })
+
+    scheduler.start()
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('machine'), 60_000)
+    assert.equal(scheduler.getBlockPollInterval('quota'), 60_000)
+
+    // Advance 360s in 1s steps so timers fire at exact boundaries.
+    for (let sec = 1; sec <= 360; sec += 1) {
+      t.mock.timers.tick(1_000)
+      await flushMicrotasks()
+    }
+
+    // Quota backed off at 300s without resetting Host's 60s timer.
+    assert.equal(scheduler.getBlockPollInterval('quota'), 10 * 60_000)
+    assert.equal(scheduler.getBlockPollInterval('machine'), 60_000)
+    assert.deepEqual(hostTicks, [0, 60, 120, 180, 240, 300, 360])
+
+    scheduler.dispose()
+  })
+
+  it('uses data.sampledAt on onPanelWake and onPanelSleep to decide immediate catch-up vs remaining cadence', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+    const bus = new ContextBus()
+    const isolator = new FaultIsolator(bus)
+    const scheduler = new BlockScheduler(bus, isolator)
+
+    let hostPolls = 0
+    scheduler.register({
+      id: 'machine',
+      pollIntervalMs: 8_000,
+      closedPollIntervalMs: 60_000,
+      keepAliveWhenPanelClosed: true,
+      refreshOnScopeChange: false,
+      async collect() {
+        hostPolls += 1
+        // Simulate sampledAt being 3s earlier than updatedAt on the first sample,
+        // and equal to Date.now() thereafter.
+        const sampledAt = hostPolls === 1 ? Date.now() - 3_000 : Date.now()
+        return { status: 'ready', data: { sampledAt, hostPolls } }
+      }
+    })
+
+    scheduler.start()
+    await flushMicrotasks()
+    assert.equal(hostPolls, 1)
+
+    // Advance 3s: updatedAt elapsed is 3s (< 8s), sampledAt elapsed is 6s (< 8s).
+    // Wake must reuse snapshot and schedule next tick in 2s (8s - 6s), NOT 5s!
+    t.mock.timers.tick(3_000)
+    await flushMicrotasks()
+    const ac1 = new AbortController()
+    const p1 = scheduler.handlePresence(
+      { clientId: 'panel-wake', leaseGeneration: 1, pollMs: PRESENCE_POLL_MS },
+      'panel-wake',
+      ac1.signal
+    )
+    await flushMicrotasks()
+    assert.equal(hostPolls, 1)
+
+    t.mock.timers.tick(1_999)
+    await flushMicrotasks()
+    assert.equal(hostPolls, 1)
+    t.mock.timers.tick(1)
+    await flushMicrotasks()
+    assert.equal(hostPolls, 2)
+
+    // Close panel right after poll #2 (sampledAt = now): sleep cadence preserves full 60s.
+    ac1.abort()
+    await p1
+    await flushMicrotasks()
+    assert.equal(scheduler.getBlockPollInterval('machine'), 60_000)
+
+    // Advance 9s (>= 8s since sampledAt): waking must immediately catch up!
+    t.mock.timers.tick(9_000)
+    await flushMicrotasks()
+    assert.equal(hostPolls, 2)
+
+    const ac2 = new AbortController()
+    const p2 = scheduler.handlePresence(
+      { clientId: 'panel-wake', leaseGeneration: 2, pollMs: PRESENCE_POLL_MS },
+      'panel-wake',
+      ac2.signal
+    )
+    await flushMicrotasks()
+    assert.equal(hostPolls, 3)
+
+    // Next active tick runs 8s later.
+    t.mock.timers.tick(8_000)
+    await flushMicrotasks()
+    assert.equal(hostPolls, 4)
+
+    ac2.abort()
+    await p2
+    scheduler.dispose()
+  })
 })

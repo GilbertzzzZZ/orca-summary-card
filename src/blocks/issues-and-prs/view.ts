@@ -479,7 +479,9 @@ export function createIssuesAndPrsView(
         toolbar.className = 'sc-ip-toolbar'
 
         const refreshBtn = doc.createElement('button')
-        refreshBtn.className = data.refreshing ? 'sc-ip-refresh sc-spinning' : 'sc-ip-refresh'
+        refreshBtn.className = data.refreshing
+          ? 'sc-icon-btn sc-ip-refresh sc-spinning'
+          : 'sc-icon-btn sc-ip-refresh'
         refreshBtn.setAttribute('type', 'button')
         refreshBtn.setAttribute('data-action', 'refresh')
         refreshBtn.setAttribute('title', 'Refresh Issues & PRs')
@@ -523,25 +525,32 @@ export function createIssuesAndPrsView(
           const openIssues = data.issues.filter(isOpenIssue)
           const closedIssues = data.issues.filter((issue) => !isOpenIssue(issue))
           const expanded = issuesExpandedByScope.get(scopeKey) ?? false
+          const fallbackToLatestClosed = openIssues.length === 0 && closedIssues.length > 0
+          const visibleIssues = fallbackToLatestClosed ? [closedIssues[0]!] : openIssues
+          const collapsibleIssues = fallbackToLatestClosed ? closedIssues.slice(1) : closedIssues
 
-          for (const issue of openIssues) {
+          for (const issue of visibleIssues) {
             issuesGroup.appendChild(renderIssueRow(doc, issue, helpers))
           }
           if (expanded) {
-            for (const issue of closedIssues) {
+            for (const issue of collapsibleIssues) {
               issuesGroup.appendChild(renderIssueRow(doc, issue, helpers))
             }
           }
 
-          if (closedIssues.length > 0) {
+          if (collapsibleIssues.length > 0) {
             const toggleBtn = doc.createElement('button')
-            toggleBtn.className = 'sc-ip-toggle'
+            toggleBtn.className = 'sc-inline-toggle sc-ip-toggle'
             toggleBtn.setAttribute('type', 'button')
             toggleBtn.setAttribute('data-action', 'toggle-issues')
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+            const count = collapsibleIssues.length
+            const noun = count === 1 ? 'issue' : 'issues'
             toggleBtn.textContent = expanded
               ? 'Hide closed issues'
-              : `Show ${closedIssues.length} closed ${closedIssues.length === 1 ? 'issue' : 'issues'}`
+              : fallbackToLatestClosed
+                ? `Show ${count} more closed ${noun}`
+                : `Show ${count} closed ${noun}`
             toggleBtn.addEventListener('click', () => {
               touchBoundedMap(issuesExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()
@@ -561,25 +570,32 @@ export function createIssuesAndPrsView(
           const openPrs = data.prs.filter(isOpenPr)
           const closedPrs = data.prs.filter((pr) => !isOpenPr(pr))
           const expanded = prsExpandedByScope.get(scopeKey) ?? false
+          const fallbackToLatestClosed = openPrs.length === 0 && closedPrs.length > 0
+          const visiblePrs = fallbackToLatestClosed ? [closedPrs[0]!] : openPrs
+          const collapsiblePrs = fallbackToLatestClosed ? closedPrs.slice(1) : closedPrs
 
-          for (const pr of openPrs) {
+          for (const pr of visiblePrs) {
             prsGroup.appendChild(renderPrRow(doc, pr, helpers))
           }
           if (expanded) {
-            for (const pr of closedPrs) {
+            for (const pr of collapsiblePrs) {
               prsGroup.appendChild(renderPrRow(doc, pr, helpers))
             }
           }
 
-          if (closedPrs.length > 0) {
+          if (collapsiblePrs.length > 0) {
             const toggleBtn = doc.createElement('button')
-            toggleBtn.className = 'sc-ip-toggle'
+            toggleBtn.className = 'sc-inline-toggle sc-ip-toggle'
             toggleBtn.setAttribute('type', 'button')
             toggleBtn.setAttribute('data-action', 'toggle-prs')
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+            const count = collapsiblePrs.length
+            const noun = count === 1 ? 'PR' : 'PRs'
             toggleBtn.textContent = expanded
               ? 'Hide closed PRs'
-              : `Show ${closedPrs.length} closed ${closedPrs.length === 1 ? 'PR' : 'PRs'}`
+              : fallbackToLatestClosed
+                ? `Show ${count} more closed ${noun}`
+                : `Show ${count} closed ${noun}`
             toggleBtn.addEventListener('click', () => {
               touchBoundedMap(prsExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()

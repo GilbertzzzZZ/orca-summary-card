@@ -287,7 +287,14 @@ function parseTurnContextUsage(
     return null
   }
 
-  const durationMs = finitePositive(body.durationMs)
+  let durationMs = finitePositive(body.durationMs)
+  if (durationMs === null) {
+    const completedAt = finitePositive(body.completedAt)
+    const start = finitePositive(body.startedAt) ?? finitePositive(body.requestedAt)
+    if (completedAt !== null && start !== null && completedAt > start) {
+      durationMs = completedAt - start
+    }
+  }
   const model = normalizeModel(used.model) ?? recordMeta.model
   const effort = recordMeta.effort
   const capturedAt = extractCapturedAt(payload, body, contextUsage, used)

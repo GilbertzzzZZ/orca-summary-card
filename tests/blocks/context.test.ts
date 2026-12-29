@@ -1186,9 +1186,11 @@ describe('Block 1: Context', () => {
     const updatedRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
     assert.equal(updatedRows[0]?.textContent, 'Free space18%')
 
-    // /compact button is now visible and copies '/compact' via helpers.copyText.
+    // /compact button is now visible with unified .sc-ctrl-btn class and copies '/compact' via helpers.copyText.
     const compactBtn = fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact')[0]
     assert.ok(compactBtn)
+    assert.ok(compactBtn.className.split(/\s+/).includes('sc-ctrl-btn'))
+    assert.ok(compactBtn.className.split(/\s+/).includes('sc-ctx-compact-btn'))
     assert.equal(compactBtn.children[0]?.getAttribute('data-icon'), 'copy')
     compactBtn.click()
     await Promise.resolve()
@@ -1230,7 +1232,13 @@ describe('Block 1: Context', () => {
     assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-model')[0]?.textContent, 'codex · Medium')
     assert.equal(
       fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
-      'Free 84.5% · Duration 2.4s'
+      'Used 62k · Free 84.5% · Duration 2.4s'
+    )
+    fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
+    const codexRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
+    assert.deepEqual(
+      codexRows.map((r) => r.getAttribute('data-metric-key')),
+      ['used', 'free-space', 'duration']
     )
 
     const agData: ContextBlockData = {
@@ -1356,5 +1364,166 @@ describe('Block 1: Context', () => {
 
     collector.dispose?.()
     bus.dispose()
+  })
+
+  it('hides zero split tokens across report and estimate, keeps non-zero splits, and computes durationMs fallback', async () => {
+    const dir = makeTempDir('ctx-duration-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const db = createSessionDomainDb(dbPath)
+
+    // Session 1: completedAt - startedAt fallback (no durationMs).
+    db.prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)').run(
+      'sess-dur-started',
+      'ep-1',
+      0
+    )
+    seedTurnRow(db, {
+      sessionId: 'sess-dur-started',
+      epoch: 'ep-1',
+      itemId: 'turn-1',
+      ordinal: 1,
+      sequence: 1,
+      payload: {
+        body: {
+          startedAt: 1_700_000_010_000,
+          requestedAt: 1_700_000_001_000,
+          completedAt: 1_700_000_014_500,
+          contextUsage: {
+            used: {
+              kind: 'estimate',
+              usage: { inputTokens: 80_000, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }
+            },
+            window: { tokens: 200_000 }
+          }
+        }
+      }
+    })
+
+    // Session 2: completedAt - requestedAt fallback when startedAt absent.
+    db.prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)').run(
+      'sess-dur-req',
+      'ep-2',
+      0
+    )
+    seedTurnRow(db, {
+      sessionId: 'sess-dur-req',
+      epoch: 'ep-2',
+      itemId: 'turn-2',
+      ordinal: 1,
+      sequence: 1,
+      payload: {
+        body: {
+          requestedAt: 1_700_000_020_000,
+          completedAt: 1_700_000_023_200,
+          contextUsage: {
+            used: {
+              kind: 'report',
+              usedTokens: 50_000,
+              windowTokens: 200_000,
+              percentage: 25,
+              categories: [],
+              usage: { inputTokens: 50_000, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 0 }
+            }
+          }
+        }
+      }
+    })
+    db.close()
+
+    const reader = new ContextUsageReader({ dbPath })
+    const startedUsage = await reader.read('sess-dur-started')
+    assert.ok(startedUsage)
+    assert.equal(startedUsage.durationMs, 4_500)
+    assert.equal(startedUsage.outputTokens, 0)
+
+    const reqUsage = await reader.read('sess-dur-req')
+    assert.ok(reqUsage)
+    assert.equal(reqUsage.durationMs, 3_200)
+    assert.equal(reqUsage.outputTokens, 0)
+
+    const doc = makeFakeDocument()
+    const helpers = makeViewHelpers()
+    const container = doc.createElement('div') as unknown as HTMLElement
+    const fakeContainer = container as unknown as FakeElement
+    const view = createContextView(doc)
+
+    // Antigravity estimate with outputTokens: 0 hides all zero split fields.
+    view.render(
+      container,
+      {
+        ...makeSnapshot({ mode: 'thread', sessionId: 'sess-dur-started', agent: 'antigravity', usage: startedUsage }),
+        scopeKey: 'local::ws::ag-zero',
+        version: 1
+      },
+      helpers
+    )
+    const agZeroSummary = fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent ?? ''
+    assert.equal(agZeroSummary, 'Used 80k · Free 60% · Duration 4.5s')
+    assert.doesNotMatch(agZeroSummary, /Output 0|Cache 0/)
+    fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
+    const agZeroRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
+    assert.deepEqual(
+      agZeroRows.map((r) => r.getAttribute('data-metric-key')),
+      ['used', 'free-space', 'duration']
+    )
+
+    // Codex report with empty categories and outputTokens: 0 also hides zero fields.
+    view.render(
+      container,
+      {
+        ...makeSnapshot({ mode: 'thread', sessionId: 'sess-dur-req', agent: 'codex', usage: reqUsage }),
+        scopeKey: 'local::ws::codex-zero',
+        version: 2
+      },
+      helpers
+    )
+    const codexZeroSummary = fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent ?? ''
+    assert.equal(codexZeroSummary, 'Used 50k · Free 75% · Duration 3.2s')
+    assert.doesNotMatch(codexZeroSummary, /Output 0|Cache 0/)
+    fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
+    assert.deepEqual(
+      fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row')).map((r) => r.getAttribute('data-metric-key')),
+      ['used', 'free-space', 'duration']
+    )
+
+    // Partial non-zero split (output > 0, cache === 0) displays Output and hides zero Cache rows.
+    const partialSplit: ContextBlockData = {
+      mode: 'thread',
+      sessionId: 'sess-partial',
+      agent: 'codex',
+      usage: {
+        usedTokens: 42_000,
+        windowTokens: 200_000,
+        percent: 21,
+        autoCompactAtTokens: null,
+        inputTokens: 40_000,
+        outputTokens: 2_000,
+        cacheReadTokens: 0,
+        cacheCreationTokens: 0,
+        durationMs: 1_500,
+        model: 'codex-model',
+        effort: null,
+        categories: [],
+        deferredCategories: [],
+        freeSpaceTokens: 158_000,
+        freeSpacePercent: 79,
+        sourceKind: 'report',
+        capturedAt: 1_700_000_030_000
+      }
+    }
+    view.render(
+      container,
+      { ...makeSnapshot(partialSplit), scopeKey: 'local::ws::partial', version: 3 },
+      helpers
+    )
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
+      'Input 40k · Output 2k · Duration 1.5s'
+    )
+    fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
+    assert.deepEqual(
+      fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row')).map((r) => r.getAttribute('data-metric-key')),
+      ['input', 'output', 'free-space', 'duration']
+    )
   })
 })

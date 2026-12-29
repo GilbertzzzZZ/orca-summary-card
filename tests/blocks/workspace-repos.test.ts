@@ -1145,8 +1145,12 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.deepEqual(copiedTexts, ['Build workspace view', 'feat/safe-full'])
     assert.equal(branchBtn.getAttribute('data-copied'), 'true')
 
-    assert.equal(container.findByClass('sc-wr-sync')?.textContent, '↑2 ↓1')
-    assert.equal(container.findByClass('sc-wr-sync')?.getAttribute('title'), 'vs origin/main')
+    const syncEl = container.findByClass('sc-wr-sync')
+    assert.equal(syncEl?.textContent, '↑2 ↓1')
+    assert.equal(syncEl?.getAttribute('title'), 'vs origin/main')
+    assert.equal(syncEl?.findByClass('sc-wr-ahead')?.textContent, '↑2')
+    assert.equal(syncEl?.findByClass('sc-wr-behind')?.textContent, '↓1')
+    assert.equal(syncEl?.findByClass('sc-wr-sync-zero'), null)
 
     // Semantic green/red diff spans split +N and -M.
     const diffEl = container.findByClass('sc-wr-diff')
@@ -1155,18 +1159,20 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(diffEl?.findByClass('sc-wr-del')?.textContent, '-24')
     assert.equal(diffEl?.getAttribute('title'), '4 files changed (vs origin/main)')
 
-    // PR button invokes openExternal synchronously inside click handler.
+    // PR button invokes openExternal synchronously inside click handler and uses unified .sc-ctrl-btn class.
     const prBtn = container.findByClass('sc-wr-pr-btn')
     assert.ok(prBtn)
+    assert.ok(prBtn.className.split(/\s+/).includes('sc-ctrl-btn'))
     assert.equal(prBtn.textContent, '[PR #12]')
     prBtn.click()
     assert.deepEqual(openedUrls, ['https://github.com/acme/app/pull/12'])
 
-    // Toggle uses SVG chevron icon (no raw '>'/'v') and expands flat additional list.
+    // Toggle renders plain text with unified .sc-inline-toggle class (no chevron SVG) and expands flat additional list.
     const toggleBtn = container.findByClass('sc-wr-toggle')
     assert.ok(toggleBtn)
-    assert.equal(toggleBtn.children[0]?.tagName, 'SVG')
-    assert.equal(toggleBtn.children[0]?.getAttribute('data-icon'), 'chevron-right')
+    assert.ok(toggleBtn.className.split(/\s+/).includes('sc-inline-toggle'))
+    assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false')
+    assert.equal(toggleBtn.queryAll((el) => el.tagName === 'SVG').length, 0)
     assert.equal(toggleBtn.findByClass('sc-wr-toggle-label')?.textContent, 'Additional Repos (1)')
     toggleBtn.click()
 
@@ -1175,11 +1181,12 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.deepEqual(refreshedBlocks, ['workspace-repos'])
     assert.deepEqual(storage.get(ADDITIONAL_EXPANDED_STORAGE_KEY), { 'ws-view-1': true })
     const expandedToggle = container.findByClass('sc-wr-toggle')
-    assert.equal(expandedToggle?.children[0]?.getAttribute('data-icon'), 'chevron-down')
+    assert.equal(expandedToggle?.getAttribute('aria-expanded'), 'true')
+    assert.equal(expandedToggle?.queryAll((el) => el.tagName === 'SVG').length, 0)
     assert.equal(expandedToggle?.findByClass('sc-wr-toggle-label')?.textContent, 'Additional Repos (1)')
     assert.ok(container.findByClass('sc-wr-additional-list'))
 
-    // Zero diff still emits both green .sc-wr-add (+0) and red .sc-wr-del (-0) spans.
+    // Zero ahead/behind uses .sc-wr-sync-zero and zero diff still emits both .sc-wr-add (+0) and .sc-wr-del (-0) spans.
     const zeroDiffContainer = new FakeElement('div')
     createWorkspaceReposView({ documentRef: doc }).render(
       zeroDiffContainer as unknown as HTMLElement,
@@ -1191,6 +1198,8 @@ describe('Block 2: workspace-repos collector & view', () => {
           ...data,
           primary: {
             ...data.primary!,
+            ahead: 0,
+            behind: 0,
             additions: 0,
             deletions: 0,
             changedFiles: 0,
@@ -1203,6 +1212,51 @@ describe('Block 2: workspace-repos collector & view', () => {
     )
     assert.equal(zeroDiffContainer.findByClass('sc-wr-add')?.textContent, '+0')
     assert.equal(zeroDiffContainer.findByClass('sc-wr-del')?.textContent, '-0')
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-ahead'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-behind'), null)
+    assert.deepEqual(
+      zeroDiffContainer.findAllByClass('sc-wr-sync-zero').map((el) => el.textContent),
+      ['↑0', '↓0']
+    )
+
+    // Mixed ahead/behind marks only the non-zero side semantically.
+    const mixedSyncContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      mixedSyncContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          primary: { ...data.primary!, ahead: 3, behind: 0 },
+          additional: []
+        }
+      },
+      helpers
+    )
+    assert.equal(mixedSyncContainer.findByClass('sc-wr-ahead')?.textContent, '↑3')
+    assert.equal(mixedSyncContainer.findByClass('sc-wr-behind'), null)
+    assert.equal(mixedSyncContainer.findByClass('sc-wr-sync-zero')?.textContent, '↓0')
+
+    const behindOnlyContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      behindOnlyContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          primary: { ...data.primary!, ahead: 0, behind: 4 },
+          additional: []
+        }
+      },
+      helpers
+    )
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-ahead'), null)
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-behind')?.textContent, '↓4')
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-sync-zero')?.textContent, '↑0')
 
     // Partial diff failure (ahead/behind succeeded, diff failed) surfaces error on row 2.
     const partialErrView = createWorkspaceReposView({ documentRef: doc })
@@ -1294,8 +1348,12 @@ describe('Block 2: workspace-repos collector & view', () => {
     rollbackContainer.findByClass('sc-wr-toggle')?.click()
     await new Promise((resolve) => setTimeout(resolve, 20))
     assert.equal(
-      rollbackContainer.findByClass('sc-wr-toggle')?.children[0]?.getAttribute('data-icon'),
-      'chevron-right'
+      rollbackContainer.findByClass('sc-wr-toggle')?.getAttribute('aria-expanded'),
+      'false'
+    )
+    assert.equal(
+      rollbackContainer.findByClass('sc-wr-toggle')?.queryAll((el) => el.tagName === 'SVG').length,
+      0
     )
     assert.equal(
       rollbackContainer.findByClass('sc-wr-toggle')?.findByClass('sc-wr-toggle-label')?.textContent,

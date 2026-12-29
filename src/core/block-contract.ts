@@ -3,6 +3,9 @@
  * and all 7 modular summary-card blocks.
  */
 
+import type { HostTrendRange } from '../blocks/machine/types.ts'
+import type { HostHistoryIpcResponse } from './ipc.ts'
+
 export const BLOCK_IDS = [
   'context',
   'workspace-repos',
@@ -139,6 +142,8 @@ export interface BlockCollector<T = unknown> {
   readonly pollIntervalMs?: number
   /** Whether this block continues running on a slow/idle schedule when panel is closed. */
   readonly keepAliveWhenPanelClosed?: boolean
+  /** Optional polling interval used immediately when panel is closed (before idle backoff). */
+  readonly closedPollIntervalMs?: number
   /** Optional idle polling interval when panel is closed and no recent events fired. */
   readonly idlePollIntervalMs?: number
   /** Whether a scope change should trigger immediate collection. */
@@ -201,6 +206,7 @@ export interface BlockViewHelpers {
   }) => Promise<ActionResumeInWorktreeResult>
   readonly runHostCommand?: (action: AllowedHostCommandAction) => Promise<ActionRunCommandResult>
   readonly copyText?: (text: string) => Promise<boolean>
+  readonly getHostHistory?: (range: HostTrendRange) => Promise<HostHistoryIpcResponse | null>
 }
 
 export interface BlockView<T = unknown> {
@@ -213,6 +219,12 @@ export interface BlockView<T = unknown> {
    * preserves existing DOM nodes and avoids rebuild flicker.
    */
   patch?(container: HTMLElement, snapshot: BlockSnapshot<T>, helpers: BlockViewHelpers): boolean
+  /**
+   * Optional lightweight tick hook invoked by PanelShell when an incoming snapshot
+   * is deduplicated as visually identical so views with active async sub-queries
+   * (such as expanded trend charts) can refresh without forcing a full DOM rebuild.
+   */
+  onTick?(snapshot: BlockSnapshot<T>, helpers: BlockViewHelpers): void
 }
 
 export function isBlockId(value: unknown): value is BlockId {

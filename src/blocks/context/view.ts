@@ -191,28 +191,36 @@ function formatHeaderUsageText(usage: ContextWindowUsage, percent: number): stri
   return '--'
 }
 
+function hasNonZeroSplitTokens(usage: ContextWindowUsage): boolean {
+  return (
+    (usage.outputTokens ?? 0) > 0 ||
+    (usage.cacheReadTokens ?? 0) > 0 ||
+    (usage.cacheCreationTokens ?? 0) > 0
+  )
+}
+
 function formatSummaryText(usage: ContextWindowUsage): string {
   const parts: string[] = []
-  if (
-    usage.sourceKind === 'estimate' &&
-    (usage.inputTokens !== null || usage.outputTokens !== null)
-  ) {
-    if (usage.inputTokens !== null) {
+  if (usage.categories.length === 0 && hasNonZeroSplitTokens(usage)) {
+    if (usage.inputTokens !== null && usage.inputTokens > 0) {
       parts.push(`Input ${formatCompactTokens(usage.inputTokens)}`)
     }
-    if (usage.outputTokens !== null) {
+    if (usage.outputTokens !== null && usage.outputTokens > 0) {
       parts.push(`Output ${formatCompactTokens(usage.outputTokens)}`)
     }
     const cacheTotal = (usage.cacheReadTokens ?? 0) + (usage.cacheCreationTokens ?? 0)
     if (cacheTotal > 0) {
       parts.push(`Cache ${formatCompactTokens(cacheTotal)}`)
     }
-    if (usage.durationMs !== null) {
+    if (usage.durationMs !== null && Number.isFinite(usage.durationMs)) {
       parts.push(`Duration ${formatDuration(usage.durationMs)}`)
     }
     return parts.join(' · ')
   }
 
+  if (usage.categories.length === 0 && usage.usedTokens !== null && Number.isFinite(usage.usedTokens)) {
+    parts.push(`Used ${formatCompactTokens(usage.usedTokens)}`)
+  }
   if (usage.freeSpacePercent !== null && Number.isFinite(usage.freeSpacePercent)) {
     parts.push(`Free ${formatPercentDetail(usage.freeSpacePercent)}%`)
   }
@@ -318,28 +326,34 @@ function populateBreakdown(
     return
   }
 
-  if (usage.inputTokens !== null) {
-    appendDetailRow(doc, breakdownEl, 'Input', formatCompactTokens(usage.inputTokens), {
-      metricKey: 'input'
-    })
-  }
-  if (usage.cacheReadTokens !== null) {
-    appendDetailRow(doc, breakdownEl, 'Cache read', formatCompactTokens(usage.cacheReadTokens), {
-      metricKey: 'cache-read'
-    })
-  }
-  if (usage.cacheCreationTokens !== null) {
-    appendDetailRow(
-      doc,
-      breakdownEl,
-      'Cache write',
-      formatCompactTokens(usage.cacheCreationTokens),
-      { metricKey: 'cache-write' }
-    )
-  }
-  if (usage.outputTokens !== null) {
-    appendDetailRow(doc, breakdownEl, 'Output', formatCompactTokens(usage.outputTokens), {
-      metricKey: 'output'
+  if (hasNonZeroSplitTokens(usage)) {
+    if (usage.inputTokens !== null && usage.inputTokens > 0) {
+      appendDetailRow(doc, breakdownEl, 'Input', formatCompactTokens(usage.inputTokens), {
+        metricKey: 'input'
+      })
+    }
+    if (usage.cacheReadTokens !== null && usage.cacheReadTokens > 0) {
+      appendDetailRow(doc, breakdownEl, 'Cache read', formatCompactTokens(usage.cacheReadTokens), {
+        metricKey: 'cache-read'
+      })
+    }
+    if (usage.cacheCreationTokens !== null && usage.cacheCreationTokens > 0) {
+      appendDetailRow(
+        doc,
+        breakdownEl,
+        'Cache write',
+        formatCompactTokens(usage.cacheCreationTokens),
+        { metricKey: 'cache-write' }
+      )
+    }
+    if (usage.outputTokens !== null && usage.outputTokens > 0) {
+      appendDetailRow(doc, breakdownEl, 'Output', formatCompactTokens(usage.outputTokens), {
+        metricKey: 'output'
+      })
+    }
+  } else if (usage.usedTokens !== null && Number.isFinite(usage.usedTokens)) {
+    appendDetailRow(doc, breakdownEl, 'Used', formatCompactTokens(usage.usedTokens), {
+      metricKey: 'used'
     })
   }
   if (usage.freeSpaceTokens !== null) {
@@ -372,7 +386,7 @@ function renderCompactButton(
   onCopy: () => void
 ): HTMLElement {
   const btn = doc.createElement('button')
-  btn.className = 'sc-ctx-compact-btn'
+  btn.className = 'sc-ctrl-btn sc-ctx-compact-btn'
   btn.setAttribute('type', 'button')
   btn.setAttribute('data-action', 'copy-compact')
   btn.setAttribute('title', 'Copy /compact command')

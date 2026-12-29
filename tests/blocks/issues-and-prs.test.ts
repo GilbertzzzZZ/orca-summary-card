@@ -1647,8 +1647,125 @@ describe('issues-and-prs view', () => {
     )
     const refreshBtn = container.findByAttr('data-action', 'refresh')
     assert.ok(refreshBtn)
+    assert.ok(refreshBtn.className.split(/\s+/).includes('sc-icon-btn'))
     refreshBtn.click()
     await Promise.resolve()
     assert.deepEqual(refreshed, ['issues-and-prs'])
+  })
+
+  it('shows latest 1 closed item when a group has zero open items and applies unified control classes', () => {
+    const doc = makeFakeDocumentWithNs()
+    const helpers: BlockViewHelpers = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    }
+
+    const mkIssue = (id: string, num: number) => ({
+      id,
+      readKey: `acme/app#${num}`,
+      number: num,
+      label: `#${num}`,
+      provider: 'github',
+      title: `Closed issue ${num}`,
+      state: 'CLOSED' as const,
+      url: `https://github.com/acme/app/issues/${num}`,
+      assignees: [] as const,
+      commentCount: 0,
+      unreadCount: 0,
+      createdAt: null,
+      updatedAt: null,
+      inCurrentThread: false,
+      githubEnriched: true
+    })
+
+    const mkPr = (id: string, num: number, state: 'CLOSED' | 'MERGED') => ({
+      id,
+      number: num,
+      label: `#${num}`,
+      provider: 'github',
+      title: `${state} PR ${num}`,
+      state,
+      ciStatus: null,
+      commentCount: null,
+      url: `https://github.com/acme/app/pull/${num}`,
+      createdAt: null,
+      updatedAt: null,
+      inCurrentThread: false,
+      githubEnriched: true
+    })
+
+    // Multiple closed issues & multiple closed/merged PRs with zero open items.
+    const multiContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      multiContainer as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-zero::multi',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          issues: [mkIssue('i-3', 3), mkIssue('i-2', 2), mkIssue('i-1', 1)],
+          prs: [mkPr('p-2', 20, 'MERGED'), mkPr('p-1', 10, 'CLOSED')]
+        }
+      },
+      helpers
+    )
+
+    const refreshBtn = multiContainer.findByAttr('data-action', 'refresh')
+    assert.ok(refreshBtn?.className.split(/\s+/).includes('sc-icon-btn'))
+
+    assert.equal(multiContainer.findAllByClass('sc-ip-issue').length, 1)
+    assert.equal(multiContainer.findAllByClass('sc-ip-issue')[0]?.getAttribute('data-issue-id'), 'i-3')
+    const issueToggle = multiContainer.findByAttr('data-action', 'toggle-issues')
+    assert.ok(issueToggle?.className.split(/\s+/).includes('sc-inline-toggle'))
+    assert.equal(issueToggle?.textContent, 'Show 2 more closed issues')
+
+    assert.equal(multiContainer.findAllByClass('sc-ip-pr').length, 1)
+    assert.equal(multiContainer.findAllByClass('sc-ip-pr')[0]?.getAttribute('data-pr-id'), 'p-2')
+    const prToggle = multiContainer.findByAttr('data-action', 'toggle-prs')
+    assert.ok(prToggle?.className.split(/\s+/).includes('sc-inline-toggle'))
+    assert.equal(prToggle?.textContent, 'Show 1 more closed PR')
+
+    // Expanding shows the remaining items and updates labels to Hide closed ...
+    issueToggle?.click()
+    assert.equal(multiContainer.findAllByClass('sc-ip-issue').length, 3)
+    assert.equal(multiContainer.findByAttr('data-action', 'toggle-issues')?.textContent, 'Hide closed issues')
+    prToggle?.click()
+    assert.equal(multiContainer.findAllByClass('sc-ip-pr').length, 2)
+    assert.equal(multiContainer.findByAttr('data-action', 'toggle-prs')?.textContent, 'Hide closed PRs')
+
+    // Only 1 closed issue and 1 merged PR: show both directly with NO toggle buttons.
+    const singleContainer = new FakeElement('div')
+    createIssuesAndPrsView({ documentRef: doc }).render(
+      singleContainer as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-zero::single',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          issues: [mkIssue('i-only', 99)],
+          prs: [mkPr('p-only', 88, 'MERGED')]
+        }
+      },
+      helpers
+    )
+
+    assert.equal(singleContainer.findAllByClass('sc-ip-issue').length, 1)
+    assert.equal(singleContainer.findByAttr('data-action', 'toggle-issues'), null)
+    assert.equal(singleContainer.findAllByClass('sc-ip-pr').length, 1)
+    assert.equal(singleContainer.findByAttr('data-action', 'toggle-prs'), null)
   })
 })

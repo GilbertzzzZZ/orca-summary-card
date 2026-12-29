@@ -1,10 +1,11 @@
 /**
  * Block 6 (Host) collector.
- * Samples local CPU / GPU / Memory / Disk every 8 s while the panel is active and sleeps
- * immediately when closed. Reuses the cached snapshot on same-host same-volume scope
- * changes within pollIntervalMs so thread switches never trigger CPU micro-windows or
- * push duplicate history points. Remote or unconfirmed hosts return a quiet ready
- * remote-unavailable state in 0 ms without running any local commands.
+ * Samples local CPU / GPU / Memory / Disk every 8 s while the panel is active and drops
+ * immediately to 60 s background sampling when closed (recording into the 3-tier history store
+ * without pushing snapshots to closed panels). Reuses the cached snapshot on same-host
+ * same-volume scope changes within pollIntervalMs so thread switches never trigger CPU
+ * micro-windows or push duplicate history points. Remote or unconfirmed hosts return a quiet
+ * ready remote-unavailable state in 0 ms without running any local commands.
  */
 
 import os from 'node:os'
@@ -14,6 +15,7 @@ import type {
   BlockCollectResult,
   BlockCollector
 } from '../../core/block-contract.ts'
+import { HostHistoryStore, type HostHistoryStorageAdapter } from './history-store.ts'
 import {
   DEFAULT_MIN_CPU_ELAPSED_MS,
   DEFAULT_VITAL_COMMAND_TIMEOUT_MS,
@@ -28,22 +30,27 @@ import {
   type MachineMetricKind,
   type SampleLocalVitalsOptions
 } from './local-vitals.ts'
-import type { HostChipInfo, HostTrendHistory, MachineBlockData, MachineMetricBar } from './types.ts'
+import type { HostChipInfo, MachineBlockData, MachineMetricBar } from './types.ts'
 
 export const MACHINE_POLL_INTERVAL_MS = 8_000
+export const MACHINE_CLOSED_POLL_INTERVAL_MS = 60_000
 export const MACHINE_COLLECTOR_TIMEOUT_MS = 3_000
-export const CPU_BASELINE_MAX_AGE_MS = 30_000
+export const CPU_BASELINE_MAX_AGE_MS = 90_000
+/** @deprecated Transitional Batch 1 export; removed when machine/view.ts migrates in Batch 2A. */
 export const MAX_HISTORY_POINTS = 240
 export const REMOTE_UNAVAILABLE_MESSAGE = 'Remote machine vitals unavailable'
 
 export interface MachineCollectorOptions {
   readonly pollIntervalMs?: number
+  readonly closedPollIntervalMs?: number
   readonly timeoutMs?: number
   readonly commandTimeoutMs?: number
   readonly minCpuElapsedMs?: number
   readonly deps?: LocalVitalsDeps
   readonly sampleVitals?: (options: SampleLocalVitalsOptions) => Promise<LocalVitalsSample>
   readonly readChipInfo?: () => Promise<HostChipInfo | null>
+  readonly historyStore?: HostHistoryStore
+  readonly historyStorage?: HostHistoryStorageAdapter
   readonly now?: () => number
 }
 
@@ -76,6 +83,7 @@ export function createMachineCollector(
   options: MachineCollectorOptions = {}
 ): BlockCollector<MachineBlockData> {
   const pollIntervalMs = options.pollIntervalMs ?? MACHINE_POLL_INTERVAL_MS
+  const closedPollIntervalMs = options.closedPollIntervalMs ?? MACHINE_CLOSED_POLL_INTERVAL_MS
   const sampleVitals = options.sampleVitals ?? sampleLocalVitals
   const now = options.now ?? options.deps?.now ?? Date.now
   const effectiveDeps: LocalVitalsDeps | undefined =
@@ -86,7 +94,8 @@ export function createMachineCollector(
   const minCpuElapsedMs = options.minCpuElapsedMs ?? DEFAULT_MIN_CPU_ELAPSED_MS
   const homedirFn = options.deps?.homedir ?? os.homedir
   const statDevFn = options.deps?.statDev ?? defaultStatDev
-  const windowMinutes = Math.max(1, Math.round((MAX_HISTORY_POINTS * pollIntervalMs) / 60_000))
+  const historyStore = options.historyStore ?? new HostHistoryStore()
+  const historyStorage = options.historyStorage
 
   let prevCpuSample: CpuTimesSample | null = null
   let prevCpuSampledAt: number | null = null
@@ -102,44 +111,6 @@ export function createMachineCollector(
   let cachedHostIdentityKey: string | null = null
   let cachedVolumeKey: string | null = null
   let lastSeenHostIdentityKey: string | null = null
-  let lastHistoryVolumeKey: string | null = null
-
-  const historyTimestamps: number[] = []
-  const historyCpu: Array<number | null> = []
-  const historyGpu: Array<number | null> = []
-  const historyMemory: Array<number | null> = []
-  const historyDisk: Array<number | null> = []
-
-  const pushHistoryPoint = (data: MachineBlockData, volumeKey: string): void => {
-    if (lastHistoryVolumeKey !== null && lastHistoryVolumeKey !== volumeKey) {
-      for (let i = 0; i < historyDisk.length; i += 1) {
-        historyDisk[i] = null
-      }
-    }
-    lastHistoryVolumeKey = volumeKey
-
-    historyTimestamps.push(data.sampledAt)
-    historyCpu.push(data.cpu.available ? data.cpu.percent : null)
-    historyGpu.push(data.gpu.available ? data.gpu.percent : null)
-    historyMemory.push(data.memory.available ? data.memory.percent : null)
-    historyDisk.push(data.disk.available ? data.disk.percent : null)
-    while (historyTimestamps.length > MAX_HISTORY_POINTS) {
-      historyTimestamps.shift()
-      historyCpu.shift()
-      historyGpu.shift()
-      historyMemory.shift()
-      historyDisk.shift()
-    }
-  }
-
-  const snapshotHistory = (): HostTrendHistory => ({
-    timestamps: historyTimestamps.slice(),
-    cpu: historyCpu.slice(),
-    gpu: historyGpu.slice(),
-    memory: historyMemory.slice(),
-    disk: historyDisk.slice(),
-    windowMinutes
-  })
 
   // Decoupled from per-collect AbortSignal so rapid scope switches during startup
   // cannot abort sysctl/ioreg and permanently poison the static chip info cache.
@@ -208,7 +179,8 @@ export function createMachineCollector(
   return {
     id: 'machine',
     pollIntervalMs,
-    keepAliveWhenPanelClosed: false,
+    closedPollIntervalMs,
+    keepAliveWhenPanelClosed: true,
     refreshOnScopeChange: true,
     timeoutMs: options.timeoutMs ?? MACHINE_COLLECTOR_TIMEOUT_MS,
 
@@ -229,6 +201,7 @@ export function createMachineCollector(
             disk: UNAVAILABLE_METRIC,
             chip: null,
             history: null,
+            diskVolumeKey: null,
             loadAvg: null,
             sampledAt: currentTime
           }
@@ -300,7 +273,22 @@ export function createMachineCollector(
         resolvedCpu = lastValidCpuMetric ?? UNAVAILABLE_METRIC
       }
 
-      const baseData: MachineBlockData = {
+      // Never record stale pre-sleep lastValidCpuMetric into history buckets.
+      historyStore.record({
+        sampledAt: sample.sampledAt,
+        cpu: sample.cpu.available && !sample.cpuTooShort ? sample.cpu.percent : null,
+        gpu: sample.gpu.available ? sample.gpu.percent : null,
+        memory: sample.memory.available ? sample.memory.percent : null,
+        disk: sample.disk.available ? sample.disk.percent : null,
+        memTotalBytes: sample.memory.totalBytes ?? null,
+        diskTotalBytes: sample.disk.totalBytes ?? null,
+        diskVolumeKey: volumeKey
+      })
+      if (historyStorage) {
+        void historyStore.maybeFlush(historyStorage, false, sample.sampledAt)
+      }
+
+      const data: MachineBlockData = {
         state: 'local',
         hostLabel: ctx.scope.hostLabel,
         cpu: resolvedCpu,
@@ -309,14 +297,9 @@ export function createMachineCollector(
         disk: sample.disk,
         chip,
         history: null,
+        diskVolumeKey: volumeKey,
         loadAvg: sample.loadAvg,
         sampledAt: sample.sampledAt
-      }
-
-      pushHistoryPoint(baseData, volumeKey)
-      const dataWithHistory: MachineBlockData = {
-        ...baseData,
-        history: snapshotHistory()
       }
 
       const reportableFailures = sample.failedMetrics.filter((kind) => {
@@ -334,7 +317,7 @@ export function createMachineCollector(
         result = {
           status: 'error',
           data: {
-            ...dataWithHistory,
+            ...data,
             degradedNote: 'All local machine vitals unavailable'
           },
           errorMessage: 'Unable to collect local machine vitals'
@@ -344,7 +327,7 @@ export function createMachineCollector(
         result = {
           status: 'degraded',
           data: {
-            ...dataWithHistory,
+            ...data,
             degradedNote
           },
           degradedReason: degradedNote
@@ -352,7 +335,7 @@ export function createMachineCollector(
       } else {
         result = {
           status: 'ready',
-          data: dataWithHistory
+          data
         }
       }
 
@@ -379,12 +362,6 @@ export function createMachineCollector(
       cachedHostIdentityKey = null
       cachedVolumeKey = null
       lastSeenHostIdentityKey = null
-      lastHistoryVolumeKey = null
-      historyTimestamps.length = 0
-      historyCpu.length = 0
-      historyGpu.length = 0
-      historyMemory.length = 0
-      historyDisk.length = 0
     }
   }
 }

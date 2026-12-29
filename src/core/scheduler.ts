@@ -1,4 +1,4 @@
-import type { BlockCollector, BlockId, Unsubscribe } from './block-contract.ts'
+import type { BlockCollector, BlockId, BlockSnapshot, Unsubscribe } from './block-contract.ts'
 import type { ContextBus } from './context-bus.ts'
 import type { FaultIsolator } from './fault-isolator.ts'
 import {
@@ -292,6 +292,16 @@ export class BlockScheduler {
     }
   }
 
+  private getLastSampledAt(existing: BlockSnapshot): number {
+    if (typeof existing.data === 'object' && existing.data !== null) {
+      const sampledAt = (existing.data as { sampledAt?: unknown }).sampledAt
+      if (typeof sampledAt === 'number' && Number.isFinite(sampledAt)) {
+        return sampledAt
+      }
+    }
+    return existing.updatedAt
+  }
+
   private onPanelWake(): void {
     const now = this.now()
     this.lastActivityAt = now
@@ -303,7 +313,8 @@ export class BlockScheduler {
       if (collector.keepAliveWhenPanelClosed === true) {
         const existing = this.isolator.getSnapshot(collector.id)
         const interval = collector.pollIntervalMs
-        const elapsed = existing !== null ? now - existing.updatedAt : Number.POSITIVE_INFINITY
+        const elapsed =
+          existing !== null ? now - this.getLastSampledAt(existing) : Number.POSITIVE_INFINITY
         const isFresh =
           existing !== null &&
           existing.status !== 'error' &&
@@ -331,7 +342,7 @@ export class BlockScheduler {
         const intervalMs = this.resolvePollInterval(collector)
         const existing = this.isolator.getSnapshot(collector.id)
         if (intervalMs !== null && existing !== null) {
-          const elapsed = Math.max(0, now - existing.updatedAt)
+          const elapsed = Math.max(0, now - this.getLastSampledAt(existing))
           this.syncBlockTimer(collector, Math.max(1, intervalMs - elapsed))
           continue
         }
@@ -357,6 +368,10 @@ export class BlockScheduler {
       if (this.now() - this.lastActivityAt >= this.idleThresholdMs) {
         return idleInterval
       }
+    }
+    const closedInterval = collector.closedPollIntervalMs
+    if (closedInterval !== undefined && closedInterval > 0) {
+      return closedInterval
     }
     return activeInterval
   }
@@ -420,7 +435,10 @@ export class BlockScheduler {
         return
       }
       for (const collector of this.isolator.getCollectors()) {
-        if (collector.keepAliveWhenPanelClosed === true) {
+        if (
+          collector.keepAliveWhenPanelClosed === true &&
+          this.blockIntervals.get(collector.id) !== this.resolvePollInterval(collector)
+        ) {
           this.syncBlockTimer(collector)
         }
       }

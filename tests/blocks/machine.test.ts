@@ -15,11 +15,13 @@ import { ContextBus } from '../../src/core/context-bus.ts'
 import { measureHostPayloadCost } from '../../src/core/ipc.ts'
 import {
   CPU_BASELINE_MAX_AGE_MS,
+  MACHINE_CLOSED_POLL_INTERVAL_MS,
   MACHINE_COLLECTOR_TIMEOUT_MS,
   MACHINE_POLL_INTERVAL_MS,
   MAX_HISTORY_POINTS,
   createMachineCollector
 } from '../../src/blocks/machine/collector.ts'
+import { HostHistoryStore } from '../../src/blocks/machine/history-store.ts'
 import {
   UNAVAILABLE_METRIC,
   computeCpuDelta,
@@ -526,9 +528,12 @@ describe('Block 6: Machine collector & fault isolation', () => {
 
     assert.equal(collector.id, 'machine')
     assert.equal(collector.pollIntervalMs, MACHINE_POLL_INTERVAL_MS)
-    assert.equal(collector.keepAliveWhenPanelClosed, false)
+    assert.equal(collector.closedPollIntervalMs, MACHINE_CLOSED_POLL_INTERVAL_MS)
+    assert.equal(collector.closedPollIntervalMs, 60_000)
+    assert.equal(collector.keepAliveWhenPanelClosed, true)
     assert.equal(collector.refreshOnScopeChange, true)
     assert.equal(collector.timeoutMs, MACHINE_COLLECTOR_TIMEOUT_MS)
+    assert.equal(CPU_BASELINE_MAX_AGE_MS, 90_000)
 
     // First collect establishes CPU baseline (must not fabricate % or flash CPU unavailable).
     const warmup = await collector.collect({
@@ -638,8 +643,10 @@ describe('Block 6: Machine collector & fault isolation', () => {
       ['/Volumes/External/gamma', 200]
     ])
 
+    const historyStore = new HostHistoryStore()
     const collector = createMachineCollector({
       now: () => currentTime,
+      historyStore,
       deps: {
         platform: 'darwin',
         statDev: (filePath) => devByPath.get(filePath) ?? null,
@@ -674,7 +681,7 @@ describe('Block 6: Machine collector & fault isolation', () => {
       }
     })
 
-    // Initial warmup returns status: 'ready' (no yellow CPU unavailable banner).
+    // Initial warmup returns status: 'ready' (no yellow CPU unavailable banner) with history: null.
     const first = await collector.collect({
       scope: makeScope({ workspacePath: '/workspace/alpha', sessionId: 's1' }),
       signal: new AbortController().signal,
@@ -682,7 +689,9 @@ describe('Block 6: Machine collector & fault isolation', () => {
       manual: false
     })
     assert.equal(first.status, 'ready')
-    assert.equal(first.data?.history?.timestamps.length, 1)
+    assert.equal(first.data?.history, null)
+    assert.equal(first.data?.diskVolumeKey, 'dev:100')
+    assert.equal(historyStore.query('10m', currentTime).timestamps.length, 1)
     const callsAfterFirst = commandCalls
 
     // Same-host same-volume thread switch within 8 s: 0 subprocess calls, 0 duplicate history points.
@@ -695,7 +704,9 @@ describe('Block 6: Machine collector & fault isolation', () => {
     })
     assert.equal(cached.status, 'ready')
     assert.equal(commandCalls, callsAfterFirst)
-    assert.equal(cached.data?.history?.timestamps.length, 1)
+    assert.equal(cached.data?.history, null)
+    assert.equal(cached.data?.sampledAt, first.data?.sampledAt)
+    assert.equal(historyStore.query('10m', currentTime).timestamps.length, 1)
 
     // Advance past pollIntervalMs to record a valid CPU reading (12.5%).
     currentTime += MACHINE_POLL_INTERVAL_MS
@@ -710,10 +721,12 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(second.data?.cpu.percent, 12.5)
     assert.equal(second.data?.gpu.available, true)
     assert.equal(second.data?.gpu.percent, 12)
-    assert.equal(second.data?.history?.timestamps.length, 2)
+    assert.equal(second.data?.history, null)
+    assert.equal(historyStore.query('10m', currentTime).timestamps.length, 2)
     const callsAfterSecond = commandCalls
 
-    // Manual refresh inside micro-window bypasses cache, preserves last valid CPU, and does not overwrite baseline.
+    // Manual refresh inside micro-window bypasses cache, preserves last valid CPU for live bar,
+    // does not overwrite baseline, and MUST NOT pollute historyStore with stale CPU.
     currentTime += 150
     const manual = await collector.collect({
       scope: makeScope({ workspacePath: '/workspace/beta', sessionId: 's2' }),
@@ -724,7 +737,9 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.ok(commandCalls > callsAfterSecond)
     assert.equal(manual.status, 'ready')
     assert.equal(manual.data?.cpu.percent, 12.5)
-    assert.equal(manual.data?.history?.timestamps.length, 3)
+    assert.equal(manual.data?.history, null)
+    assert.equal(historyStore.query('10m', currentTime).timestamps.length, 3)
+    assert.equal(historyStore.query('10m', currentTime).cpu.avg[2], null)
     const callsAfterManual = commandCalls
 
     // Different mounted volume dev triggers a fresh sample even within pollIntervalMs.
@@ -737,9 +752,11 @@ describe('Block 6: Machine collector & fault isolation', () => {
     })
     assert.ok(commandCalls > callsAfterManual)
     assert.equal(diffVol.status, 'ready')
-    assert.equal(diffVol.data?.history?.timestamps.length, 4)
+    assert.equal(diffVol.data?.diskVolumeKey, 'dev:200')
+    assert.equal(historyStore.query('10m', currentTime).timestamps.length, 4)
 
-    // Sleep/wake baseline expiry (> 30s) returns status: 'ready' silently without flashing degraded.
+    // Sleep/wake baseline expiry (> 90s) returns status: 'ready' silently without flashing degraded,
+    // keeps lastValidCpuMetric on the live bar, and records null CPU in historyStore.
     currentTime += CPU_BASELINE_MAX_AGE_MS + 10_000
     const postWake = await collector.collect({
       scope: makeScope({ workspacePath: '/Volumes/External/gamma', sessionId: 's3' }),
@@ -751,17 +768,22 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(postWake.degradedReason, undefined)
     assert.equal(postWake.data?.cpu.available, true)
     assert.equal(postWake.data?.cpu.percent, 12.5)
-    assert.equal(postWake.data?.history?.timestamps.length, 5)
+    assert.equal(postWake.data?.history, null)
+    const afterWakeHistory = historyStore.query('10m', currentTime)
+    assert.equal(afterWakeHistory.cpu.avg[afterWakeHistory.cpu.avg.length - 1], null)
+    assert.ok(afterWakeHistory.disk.avg[afterWakeHistory.disk.avg.length - 1] !== null)
     collector.dispose?.()
   })
 
-  it('evicts oldest points beyond 240 in the trend ring buffer and stays well under host payload caps', async () => {
+  it('keeps inline snapshots history-free and delegates multi-tier history to HostHistoryStore', async () => {
     const bus = new ContextBus('rt-test')
+    const historyStore = new HostHistoryStore()
     let currentTime = 1_700_000_000_000
     let seq = 0
 
     const collector = createMachineCollector({
       now: () => currentTime,
+      historyStore,
       sampleVitals: async (opts) => {
         seq += 1
         return {
@@ -817,17 +839,12 @@ describe('Block 6: Machine collector & fault isolation', () => {
       })
     }
 
-    assert.ok(lastResult?.data?.history)
-    const history = lastResult.data.history
-    assert.equal(history.timestamps.length, MAX_HISTORY_POINTS)
-    assert.equal(history.cpu.length, MAX_HISTORY_POINTS)
-    assert.equal(history.gpu.length, MAX_HISTORY_POINTS)
-    assert.equal(history.memory.length, MAX_HISTORY_POINTS)
-    assert.equal(history.disk.length, MAX_HISTORY_POINTS)
-    assert.equal(history.windowMinutes, 32)
-    // Oldest 20 points evicted; first timestamp matches sample #21.
-    assert.equal(history.timestamps[0], 1_700_000_000_000 + 21 * MACHINE_POLL_INTERVAL_MS)
-    assert.equal(history.timestamps[MAX_HISTORY_POINTS - 1], currentTime)
+    assert.ok(lastResult?.data)
+    assert.equal(lastResult.data.history, null)
+    const history1h = historyStore.query('1h', currentTime)
+    assert.equal(history1h.timestamps.length, 60)
+    assert.equal(history1h.memTotalBytes, 16 * 1024 ** 3)
+    assert.equal(history1h.diskTotalBytes, 931 * 1024 ** 3)
 
     const snapshot = makeSnapshot(lastResult.data)
     const jsonBytes = new TextEncoder().encode(JSON.stringify(snapshot)).byteLength
@@ -1168,8 +1185,10 @@ describe('Block 6: Host view', () => {
     let chipAttempts = 0
     let releaseFirstVitals: (() => void) | null = null
 
+    const historyStore = new HostHistoryStore()
     const collector = createMachineCollector({
       now: () => now,
+      historyStore,
       deps: {
         statDev: () => devId,
         runCommand: async () => ({ stdout: '' })
@@ -1249,8 +1268,9 @@ describe('Block 6: Host view', () => {
     assert.equal(secondRes.status, 'ready')
     assert.equal(secondRes.data?.chip?.summary, 'Apple M4 · 10C (4P+6E) / 10G')
     assert.equal(chipAttempts, 1)
-    assert.deepEqual(secondRes.data?.history?.cpu, [15])
-    assert.deepEqual(secondRes.data?.history?.disk, [40])
+    assert.equal(secondRes.data?.history, null)
+    assert.deepEqual(historyStore.query('10m', now).cpu.avg, [15])
+    assert.deepEqual(historyStore.query('10m', now).disk.avg, [40])
 
     // Switching mount volume clears prior disk points to null while preserving CPU/GPU/Memory trends.
     devId = 2002
@@ -1262,8 +1282,10 @@ describe('Block 6: Host view', () => {
       manual: false
     })
     assert.equal(thirdRes.status, 'ready')
-    assert.deepEqual(thirdRes.data?.history?.cpu, [15, 15])
-    assert.deepEqual(thirdRes.data?.history?.disk, [null, 80])
+    assert.equal(thirdRes.data?.history, null)
+    assert.equal(thirdRes.data?.diskVolumeKey, 'dev:2002')
+    assert.deepEqual(historyStore.query('10m', now).cpu.avg, [15, 15])
+    assert.deepEqual(historyStore.query('10m', now).disk.avg, [null, 80])
 
     // Live sampleLocalVitals abort must NOT advance prevCpuSample before abort check.
     let liveNow = 2_000_000_000_000

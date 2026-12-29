@@ -7,7 +7,6 @@
  */
 
 import type { BlockSnapshot, BlockView, BlockViewHelpers } from '../../core/block-contract.ts'
-import { createUiIcon } from '../../panel/components/icons.ts'
 import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   MAX_EXPANDED_LRU_ENTRIES,
@@ -225,7 +224,23 @@ function renderRepoEntry(
   const syncEl = doc.createElement('span')
   if (repo.ahead !== null && repo.behind !== null) {
     syncEl.className = 'sc-wr-sync'
-    syncEl.textContent = `↑${repo.ahead} ↓${repo.behind}`
+
+    const aheadEl = doc.createElement('span')
+    aheadEl.className = repo.ahead > 0 ? 'sc-wr-ahead' : 'sc-wr-sync-zero'
+    aheadEl.textContent = `↑${repo.ahead}`
+
+    const sepEl = doc.createElement('span')
+    sepEl.className = 'sc-wr-sync-sep'
+    sepEl.setAttribute('aria-hidden', 'true')
+    sepEl.textContent = ' '
+
+    const behindEl = doc.createElement('span')
+    behindEl.className = repo.behind > 0 ? 'sc-wr-behind' : 'sc-wr-sync-zero'
+    behindEl.textContent = `↓${repo.behind}`
+
+    syncEl.appendChild(aheadEl)
+    syncEl.appendChild(sepEl)
+    syncEl.appendChild(behindEl)
     syncEl.setAttribute(
       'title',
       repo.baseRef ? `vs ${repo.baseRef}` : repo.errorMessage ?? 'base unknown'
@@ -241,7 +256,7 @@ function renderRepoEntry(
   if (repo.branchPr) {
     const pr = repo.branchPr
     const prBtn = doc.createElement('button')
-    prBtn.className = 'sc-wr-pr-btn'
+    prBtn.className = 'sc-ctrl-btn sc-wr-pr-btn'
     prBtn.setAttribute('type', 'button')
     prBtn.setAttribute('data-action', 'open-branch-pr')
     prBtn.setAttribute('data-pr-number', String(pr.number))
@@ -350,18 +365,10 @@ export function createWorkspaceReposView(
 
         if (data.additional.length > 0) {
           const toggleBtn = doc.createElement('button')
-          toggleBtn.className = 'sc-wr-toggle'
+          toggleBtn.className = 'sc-inline-toggle sc-wr-toggle'
           toggleBtn.setAttribute('type', 'button')
           toggleBtn.setAttribute('data-action', 'toggle-additional')
           toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
-          toggleBtn.appendChild(
-            createUiIcon(
-              doc,
-              expanded ? 'chevron-down' : 'chevron-right',
-              12,
-              'sc-wr-toggle-icon'
-            ) as unknown as HTMLElement
-          )
           const labelEl = doc.createElement('span')
           labelEl.className = 'sc-wr-toggle-label'
           labelEl.textContent = `Additional Repos (${data.additional.length})`
