@@ -21,7 +21,7 @@ status: active
 - **排序与折叠策略（Issue 与 PR 统一）**：
   - **创建时间倒序**：默认按 `createdAt` 降序排列（最新创建的在最上面；缺少 `createdAt` 时回退 `updatedAt` 降序，再回退编号降序）。
   - **未关闭常驻展开、全关闭至少展示最新 1 条**：所有未关闭项（Issue 的 `OPEN` 及离线未知态；PR 的 `OPEN` / `DRAFT` 及离线未知态）默认全部展开显示；当某一组（Issue 或 PR）不存在任何未关闭项时，默认展示该组最新创建的 1 条已关闭/已合并项，其余项收起在每组底部的纯文字折叠按钮中（如 `Show N more closed issues` / `Show N closed issues` / `Hide closed issues`，不使用箭头字符），点击原地展开或收起。
-- **顶部操作对齐**：手动刷新按钮 `↻` 与区块标题 `ISSUES & PRS` 齐平右对齐，不额外占用空白工具行。
+- **顶部操作对齐**：手动刷新按钮 `↻` 与区块标题 `Issues & PRs` 齐平右对齐，不额外占用空白工具行。
 - **交互设计**：
   - 外部链接点击一律在 Panel 的用户 `click` 事件同步链路内直接调用 `window.orca.shell.openExternal(url)`（绝不经 Worker 转发，满足 Orca transient user activation 与 surface 权限限制）。
   - 点击 Issue 时，仅在 `shell.openExternal` 返回 `{ opened: true }` 后才更新该 Issue 的已读评论数基线（用户取消弹窗时不误清未读提醒）。
@@ -56,7 +56,7 @@ status: active
 ```text
 # 常规态（编号前置定宽、右侧矢量评论图标与 CI、未关闭常驻展开、已关闭底部折叠）
 +--------------------------------------------------+
-| ISSUES & PRS                                 <↻> |
+| Issues & PRs                                   <↻> |
 | [<i-open> Open]  #11  refine layout   <msg> 8+2* |
 | [<i-open> Open]  #7   compact quota   <msg> 2    |
 |   Show 2 closed                                  |
@@ -67,7 +67,7 @@ status: active
 
 # GitHub 离线降级态（仅用 Orca 原生关联数据）
 +--------------------------------------------------+
-| ISSUES & PRS                    [GitHub offline] |
+| Issues & PRs                      [GitHub offline] |
 | [Issue]   #11                                    |
 | [PR]      #12                                    |
 +--------------------------------------------------+

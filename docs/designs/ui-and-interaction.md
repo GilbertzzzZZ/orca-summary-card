@@ -22,7 +22,7 @@ status: active
   - **画布与分区**：页面底色改为 `var(--orca-card)` 与 Orca 原生侧栏顶栏无缝融合；取消 6 个区块外层圆角边框盒子与四周外留白，改为通栏平铺布局，相邻可见区块之间使用 `1px solid var(--orca-border)` 水平分隔线。
   - **字体与原生字号**：正文字体一律使用 `var(--orca-font-sans, system-ui, sans-serif)`，数字与等宽字段一律使用 `var(--orca-font-mono, ui-monospace, monospace)`；字号拉齐 Orca 原生侧栏，正文与列表项基准 `0.875rem`（14px），次要元信息与等宽辅值 `0.75rem`（12px），状态徽章与微标 `0.6875rem`（11px）；区块标题取消全大写与字距，改为正常大小写 `0.8125rem`（13px）半粗体。
   - **同类交互控件统一样式兜底**：
-    - **纯文字折叠/展开按钮族**（`Additional Repos (N)`、`Show N closed ...`、`Hide closed ...`、`Show N more`、`Show N completed`、`Show N earlier`）：共用同一套弱化纯文字按钮样式，无多余折叠箭头字符，统一字号、内边距、圆角与悬停底色。
+    - **纯文字折叠/展开按钮族**（`Additional Repos (N)`、`Show N closed ...`、`Hide closed ...`、`Show N more`、`Show N completed`、`... (N ancestors, click to expand)`）：共用同一套弱化纯文字按钮样式，无多余折叠箭头字符，统一字号、内边距、圆角与悬停底色。
     - **图标按钮族**（刷新、Host 图表一键展开、打开原生 Tasks 面板、行尾 Resume / Resume in new worktree）：统一尺寸（`1.375rem` 方形热区）、圆角、默认透明边框与悬停态。
     - **边框控件族**（`Remaining`/`Used`、Host 时间范围下拉菜单、`[PR #N]`、`/compact` 复制、`Retry`）：统一紧凑高度（`1.375rem`）、`1px solid var(--sc-border)` 边框、`0.25rem` 圆角与悬停反馈。
     - **行内点击复制控件族**（Chat 标题、分支名、Host 名称行）：统一悬停高亮与 `data-copied="true"` 绿色反馈态。

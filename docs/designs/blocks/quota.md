@@ -56,8 +56,8 @@ status: active
 ```text
 # Antigravity（剩余模式，多模型分组桶，5H 在上 7D 在下，定宽对齐）
 +--------------------------------------------------+
-| QUOTA                                            |
-| <Icon> Antigravity  alice@example.com  [Rem]   ↻ |
+| AI Provider                                        |
+| <ColorIcon> Antigravity  alice@example.com [Rem]↻|
 | Gemini 5H  [==============|-]   95% ·  3H 54m    |
 | Gemini 7D  [===========|----]   78% ·  3D 18H    |
 | 3P 5H      [================]  100%              |
@@ -66,16 +66,16 @@ status: active
 
 # Claude（剩余模式，完整邮箱、5H/7D 大写、定宽垂直对齐）
 +--------------------------------------------------+
-| QUOTA                                            |
-| <Icon> Claude · Pro  bob@example.com   [Rem]   ↻ |
+| AI Provider                                        |
+| <ColorIcon> Claude · Pro bob@example.com   [Rem]↻|
 | 5H         [================]  100%              |
 | 7D         [=======|--------]   46% ·  1D 17H    |
 +--------------------------------------------------+
 
 # Codex（含手动重置券只读提示）
 +--------------------------------------------------+
-| QUOTA                                            |
-| <Icon> Codex · Pro   carol@example.com [Rem]   ↻ |
+| AI Provider                                        |
+| <ColorIcon> Codex · Pro  carol@example.com [Rem]↻|
 | 7D         [===============|-]  97% ·  6D 14H    |
 | Reset credits: 1 available (expires in 12D)      |
 +--------------------------------------------------+

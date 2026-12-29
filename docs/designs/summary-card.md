@@ -49,7 +49,7 @@ status: active
 
 ```text
 +--------------------------------------------------+
-| WORKSPACE REPOS (3)                              |  区块 2：置顶，承接 Workspace 与 Chat 身份
+| Workspace Repos (3)                              |  区块 2：置顶，承接 Workspace 与 Chat 身份
 | Workspace  orca-summary-card                     |
 | Chat       feat: summary card layout plan        |
 | orca-summary-card               feat/card-layout |  <- 主仓库常驻展开
@@ -60,13 +60,13 @@ status: active
 | obsidian-material-icon              HEAD@19d54c3 |
 |   ↑0 ↓1                            +0(绿)  -0(红) |
 +--------------------------------------------------+
-| ISSUES & PRS                                 <↻> |  区块 3：编号前置定宽 + 右侧矢量评论图标与 CI
+| Issues & PRs                                   <↻> |  区块 3：编号前置定宽 + 右侧矢量评论图标与 CI
 | [<i-open> Open]  #11  refine layout   <msg> 8+2* |  <- 状态图标 + 定宽 #N + 截断标题 + 评论图标与数量
 |   Show 2 closed                                  |
 | [<p-open> Open]  #12  draft v1 plan <msg> 3 FAIL |  <- PR 右侧显示评论数 + 精简 CI 状态
 |   Show 3 closed                                  |
 +--------------------------------------------------+
-| TASKS & THREADS                                  |  区块 4：Current Task 默认展开 + SVG 图标 + 清晰树线
+| Tasks & Threads                                    |  区块 4：Current Task 默认展开 + SVG 图标 + 清晰树线
 | Current Task                               2/4 ▾ |  <- 默认展开
 |   <check> Align quota bar layout                 |  <- SVG 图标替代 [x] / [ ]
 |   <play>  Refine thread tree lines               |
@@ -81,7 +81,7 @@ status: active
 | │       ├─ (*) check-quota-schema       Working  |  <- 活跃点击聚焦，悬停提供 Resume / Resume in worktree
 | │       └─ (!) check-git-diff           Waiting  |
 +--------------------------------------------------+
-| CONTEXT                      145.6k / 700k (21%) |  区块 1：移至 Quota 上方，纯复用 Orca DB 上下文与明细
+| Context                        145.6k / 700k (21%) |  区块 1：移至 AI Provider 上方，纯复用 Orca DB 上下文与明细
 | [===|------------------------------------------] |  <- 进度条 + 自动压缩阈值线，点击展开原生分类占比
 | Opus 5.6 · High                  Free 74.5%   ▾  |
 +--------------------------------------------------+

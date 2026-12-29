@@ -13,7 +13,7 @@ status: active
 ## 呈现内容与交互设计
 
 - **区块头与工作区身份（2026-12-29 全部确认）**：
-  - 区块头为 `WORKSPACE REPOS (<总数>)`，无 Git 仓库的纯文件夹工作区仍可展示工作区与对话身份行（若无任何工作区则自动隐藏）。
+  - 区块头为 `Workspace Repos`（正常大小写），无 Git 仓库的纯文件夹工作区仍可展示工作区与对话身份行（若无任何工作区则自动隐藏）。
   - **承接原顶部 `Workspace` 与 `Chat` 信息**：在仓库列表上方紧凑展示当前工作区名称与当前跟随的 thread 标题（过长单行省略、悬停显示完整名称与 Agent 类型，点击 `Chat` 可复制标题或会话标识）；远程工作区保持安静单行降级提示，不弹警告横幅与无效 `Retry` 按钮。
 - **主仓库常驻展开**：永远固定在第一条，不折叠。
 - **附加仓库平级展开与统一样式（2026-12-29 调整）**：
@@ -53,28 +53,28 @@ status: active
 ## 状态示意
 
 ```text
-# 展开态（含工作区与对话身份、绿/红默认增删色与平级附加仓库）
+# 展开态（含工作区与对话身份、绿/红领先落后与增删色、无箭头平级附加仓库）
 +--------------------------------------------------+
-| WORKSPACE REPOS (3)                              |
+| Workspace Repos                                  |
 | Workspace  orca-summary-card                     |
 | Chat       feat: summary card layout plan        |
 | orca-summary-card               feat/card-layout |
-|   ↑2 ↓0   [PR #12]               +148(绿) -24(红) |
-| v Additional Repos (2)                           |
+|   ↑2(绿) ↓0   [PR #12]           +148(绿) -24(红) |
+| Additional Repos (2)                             |
 | obsidian-mosaic                             main |
 |   ↑0 ↓0                            +0(绿)  -0(红) |
 | obsidian-material-icon              HEAD@19d54c3 |
-|   ↑0 ↓1                            +0(绿)  -0(红) |
+|   ↑0 ↓1(红)                        +0(绿)  -0(红) |
 +--------------------------------------------------+
 
 # 附加仓库收起态
 +--------------------------------------------------+
-| WORKSPACE REPOS (3)                              |
+| Workspace Repos                                  |
 | Workspace  orca-summary-card                     |
 | Chat       feat: summary card layout plan        |
 | orca-summary-card               feat/card-layout |
-|   ↑2 ↓0   [PR #12]               +148(绿) -24(红) |
-| > Additional Repos (2)                           |
+|   ↑2(绿) ↓0   [PR #12]           +148(绿) -24(红) |
+| Additional Repos (2)                             |
 +--------------------------------------------------+
 ```
 
