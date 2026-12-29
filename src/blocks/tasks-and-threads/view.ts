@@ -287,34 +287,10 @@ function renderCurrentTaskSection(
   })
   headRow.appendChild(headerBtn)
 
-  const openTasksBtn = doc.createElement('button')
-  openTasksBtn.className = 'sc-icon-btn sc-open-tasks-btn'
-  openTasksBtn.setAttribute('type', 'button')
-  openTasksBtn.setAttribute('data-action', 'open-native-tasks')
-  openTasksBtn.setAttribute('title', 'Open Tasks view')
-  openTasksBtn.setAttribute('aria-label', 'Open Tasks view')
-  if (runtime.state.inFlightKeys.has('cmd:view.tasks')) {
-    openTasksBtn.setAttribute('disabled', 'true')
-  }
-  openTasksBtn.appendChild(createUiIcon(doc, 'list-todo', 12) as unknown as HTMLElement)
-  openTasksBtn.addEventListener('click', () => {
-    runGuardedAction(runtime, 'cmd:view.tasks', async () => {
-      const fn = runtime.helpers?.runHostCommand
-      if (typeof fn !== 'function') {
-        return null
-      }
-      await fn('view.tasks')
-      return null
-    })
-  })
-  headRow.appendChild(openTasksBtn)
-
-  section.appendChild(headRow)
-
-  // Only show the concise subtitle when collapsed (or when there are no step items to display).
+  // Only show the concise subtitle inline on the right of the header row when collapsed (or empty).
   const showSubtitle = !state.currentTaskExpanded || data.steps.length === 0
   if (showSubtitle) {
-    const subtitle = doc.createElement('div')
+    const subtitle = doc.createElement('span')
     subtitle.className = 'sc-current-task-subtitle'
     const subtitleText =
       data.currentStepTitle ??
@@ -325,8 +301,10 @@ function renderCurrentTaskSection(
           : 'No active step')
     subtitle.textContent = subtitleText
     subtitle.setAttribute('title', subtitleText)
-    section.appendChild(subtitle)
+    headRow.appendChild(subtitle)
   }
+
+  section.appendChild(headRow)
 
   if (state.currentTaskExpanded && data.steps.length > 0) {
     const list = doc.createElement('ul')

@@ -20,8 +20,8 @@ export type BlockId = (typeof BLOCK_IDS)[number]
 
 export const PANEL_BLOCK_IDS: readonly BlockId[] = [
   'workspace-repos',
-  'issues-and-prs',
   'tasks-and-threads',
+  'issues-and-prs',
   'context',
   'quota',
   'machine'

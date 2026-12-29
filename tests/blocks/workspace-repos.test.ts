@@ -1135,6 +1135,15 @@ describe('Block 2: workspace-repos collector & view', () => {
     nameBtn.click()
     assert.deepEqual(hostCommands, ['sidebar.sourceControl.toggle'])
 
+    // Row 1 holds repo name + always-colored ahead/behind with vector arrow icons; Row 2 holds branch + PR + diff.
+    const topRow = container.findByClass('sc-wr-row-top')
+    const bottomRow = container.findByClass('sc-wr-row-bottom')
+    assert.ok(topRow?.findByClass('sc-wr-name-btn'))
+    assert.ok(topRow?.findByClass('sc-wr-sync'))
+    assert.equal(topRow?.findByClass('sc-wr-branch-btn'), null)
+    assert.ok(bottomRow?.findByClass('sc-wr-branch-btn'))
+    assert.ok(bottomRow?.findByClass('sc-wr-diff'))
+
     const branchBtn = container.findByClass('sc-wr-branch-btn')
     assert.ok(branchBtn)
     assert.equal(branchBtn.textContent, 'feat/safe')
@@ -1146,11 +1155,13 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(branchBtn.getAttribute('data-copied'), 'true')
 
     const syncEl = container.findByClass('sc-wr-sync')
-    assert.equal(syncEl?.textContent, '↑2 ↓1')
     assert.equal(syncEl?.getAttribute('title'), 'vs origin/main')
-    assert.equal(syncEl?.findByClass('sc-wr-ahead')?.textContent, '↑2')
-    assert.equal(syncEl?.findByClass('sc-wr-behind')?.textContent, '↓1')
-    assert.equal(syncEl?.findByClass('sc-wr-sync-zero'), null)
+    const aheadEl = syncEl?.findByClass('sc-wr-ahead')
+    const behindEl = syncEl?.findByClass('sc-wr-behind')
+    assert.equal(aheadEl?.findByClass('sc-wr-sync-num')?.textContent, '2')
+    assert.equal(behindEl?.findByClass('sc-wr-sync-num')?.textContent, '1')
+    assert.equal(aheadEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-up').length, 1)
+    assert.equal(behindEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-down').length, 1)
 
     // Semantic green/red diff spans split +N and -M.
     const diffEl = container.findByClass('sc-wr-diff')
@@ -1167,13 +1178,13 @@ describe('Block 2: workspace-repos collector & view', () => {
     prBtn.click()
     assert.deepEqual(openedUrls, ['https://github.com/acme/app/pull/12'])
 
-    // Toggle renders plain text with unified .sc-inline-toggle class (no chevron SVG) and expands flat additional list.
+    // Toggle renders plain text with unified .sc-inline-toggle class (no chevron SVG) and moves BELOW expanded list.
     const toggleBtn = container.findByClass('sc-wr-toggle')
     assert.ok(toggleBtn)
     assert.ok(toggleBtn.className.split(/\s+/).includes('sc-inline-toggle'))
     assert.equal(toggleBtn.getAttribute('aria-expanded'), 'false')
     assert.equal(toggleBtn.queryAll((el) => el.tagName === 'SVG').length, 0)
-    assert.equal(toggleBtn.findByClass('sc-wr-toggle-label')?.textContent, 'Additional Repos (1)')
+    assert.equal(toggleBtn.findByClass('sc-wr-toggle-label')?.textContent, 'Show 1 additional repo')
     toggleBtn.click()
 
     await new Promise((resolve) => setTimeout(resolve, 20))
@@ -1183,10 +1194,16 @@ describe('Block 2: workspace-repos collector & view', () => {
     const expandedToggle = container.findByClass('sc-wr-toggle')
     assert.equal(expandedToggle?.getAttribute('aria-expanded'), 'true')
     assert.equal(expandedToggle?.queryAll((el) => el.tagName === 'SVG').length, 0)
-    assert.equal(expandedToggle?.findByClass('sc-wr-toggle-label')?.textContent, 'Additional Repos (1)')
-    assert.ok(container.findByClass('sc-wr-additional-list'))
+    assert.equal(expandedToggle?.findByClass('sc-wr-toggle-label')?.textContent, 'Hide additional repos')
+    const additionalList = container.findByClass('sc-wr-additional-list')
+    assert.ok(additionalList)
+    const bodyEl = container.findByClass('sc-wr-body')!
+    assert.ok(
+      bodyEl.children.indexOf(additionalList) < bodyEl.children.indexOf(expandedToggle!),
+      'Hide additional repos button must appear BELOW the expanded additional repos list'
+    )
 
-    // Zero ahead/behind uses .sc-wr-sync-zero and zero diff still emits both .sc-wr-add (+0) and .sc-wr-del (-0) spans.
+    // Zero ahead/behind STILL uses .sc-wr-ahead (green) and .sc-wr-behind (red) with vector icons, matching +0 -0.
     const zeroDiffContainer = new FakeElement('div')
     createWorkspaceReposView({ documentRef: doc }).render(
       zeroDiffContainer as unknown as HTMLElement,
@@ -1212,51 +1229,16 @@ describe('Block 2: workspace-repos collector & view', () => {
     )
     assert.equal(zeroDiffContainer.findByClass('sc-wr-add')?.textContent, '+0')
     assert.equal(zeroDiffContainer.findByClass('sc-wr-del')?.textContent, '-0')
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-ahead'), null)
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-behind'), null)
-    assert.deepEqual(
-      zeroDiffContainer.findAllByClass('sc-wr-sync-zero').map((el) => el.textContent),
-      ['↑0', '↓0']
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-ahead')?.findByClass('sc-wr-sync-num')?.textContent, '0')
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '0')
+    assert.equal(
+      zeroDiffContainer.findByClass('sc-wr-ahead')?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-up').length,
+      1
     )
-
-    // Mixed ahead/behind marks only the non-zero side semantically.
-    const mixedSyncContainer = new FakeElement('div')
-    createWorkspaceReposView({ documentRef: doc }).render(
-      mixedSyncContainer as unknown as HTMLElement,
-      {
-        ...snapshot,
-        status: 'ready',
-        degradedReason: undefined,
-        data: {
-          ...data,
-          primary: { ...data.primary!, ahead: 3, behind: 0 },
-          additional: []
-        }
-      },
-      helpers
+    assert.equal(
+      zeroDiffContainer.findByClass('sc-wr-behind')?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-down').length,
+      1
     )
-    assert.equal(mixedSyncContainer.findByClass('sc-wr-ahead')?.textContent, '↑3')
-    assert.equal(mixedSyncContainer.findByClass('sc-wr-behind'), null)
-    assert.equal(mixedSyncContainer.findByClass('sc-wr-sync-zero')?.textContent, '↓0')
-
-    const behindOnlyContainer = new FakeElement('div')
-    createWorkspaceReposView({ documentRef: doc }).render(
-      behindOnlyContainer as unknown as HTMLElement,
-      {
-        ...snapshot,
-        status: 'ready',
-        degradedReason: undefined,
-        data: {
-          ...data,
-          primary: { ...data.primary!, ahead: 0, behind: 4 },
-          additional: []
-        }
-      },
-      helpers
-    )
-    assert.equal(behindOnlyContainer.findByClass('sc-wr-ahead'), null)
-    assert.equal(behindOnlyContainer.findByClass('sc-wr-behind')?.textContent, '↓4')
-    assert.equal(behindOnlyContainer.findByClass('sc-wr-sync-zero')?.textContent, '↑0')
 
     // Partial diff failure (ahead/behind succeeded, diff failed) surfaces error on row 2.
     const partialErrView = createWorkspaceReposView({ documentRef: doc })
@@ -1279,7 +1261,8 @@ describe('Block 2: workspace-repos collector & view', () => {
       },
       helpers
     )
-    assert.equal(partialContainer.findByClass('sc-wr-sync')?.textContent, '↑2 ↓1')
+    assert.equal(partialContainer.findByClass('sc-wr-ahead')?.findByClass('sc-wr-sync-num')?.textContent, '2')
+    assert.equal(partialContainer.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '1')
     assert.equal(partialContainer.findByClass('sc-wr-diff')?.textContent, 'git timeout')
 
     // Quiet remote workspace note without retry button or error banner.
@@ -1357,7 +1340,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     )
     assert.equal(
       rollbackContainer.findByClass('sc-wr-toggle')?.findByClass('sc-wr-toggle-label')?.textContent,
-      'Additional Repos (1)'
+      'Show 1 additional repo'
     )
   })
 
@@ -1612,7 +1595,8 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(container.findByClass('sc-wr-pr-btn'), null)
     assert.equal(container.findByClass('sc-wr-name')?.textContent, 'acme-app')
     assert.equal(container.findByClass('sc-wr-branch')?.textContent, 'feat/offline')
-    assert.equal(container.findByClass('sc-wr-sync')?.textContent, '↑3 ↓1')
+    assert.equal(container.findByClass('sc-wr-ahead')?.findByClass('sc-wr-sync-num')?.textContent, '3')
+    assert.equal(container.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '1')
     assert.equal(container.findByClass('sc-wr-diff')?.textContent, '+24 -6')
   })
 })

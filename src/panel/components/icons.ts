@@ -34,6 +34,8 @@ export type UiIconName =
   | 'bot'
   | 'trending-up'
   | 'bar-chart'
+  | 'arrow-up'
+  | 'arrow-down'
   | 'check-circle'
   | 'x-circle'
   | 'clock'
@@ -195,6 +197,14 @@ const UI_ICON_SPECS: Readonly<Record<UiIconName, readonly SvgNodeSpec[]>> = {
   clock: [
     { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.8' } },
     { tag: 'polyline', attrs: { points: '8 4.8 8 8.2 10.4 9.6' } }
+  ],
+  'arrow-up': [
+    { tag: 'line', attrs: { x1: '8', y1: '13', x2: '8', y2: '3.2' } },
+    { tag: 'polyline', attrs: { points: '4.2 6.8 8 3 11.8 6.8' } }
+  ],
+  'arrow-down': [
+    { tag: 'line', attrs: { x1: '8', y1: '3', x2: '8', y2: '12.8' } },
+    { tag: 'polyline', attrs: { points: '4.2 9.2 8 13 11.8 9.2' } }
   ]
 }
 
@@ -227,6 +237,8 @@ const UI_ICON_FALLBACK: Readonly<Record<UiIconName, string>> = {
   bot: 'A',
   'trending-up': '^',
   'bar-chart': '=',
+  'arrow-up': '↑',
+  'arrow-down': '↓',
   'check-circle': '✓',
   'x-circle': '×',
   clock: 't'

@@ -2128,13 +2128,16 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       .map((el) => el.children[0]?.getAttribute('data-icon'))
     assert.deepEqual(stepIcons, ['check', 'play', 'circle', 'minus', 'alert'])
 
-    // Open native Tasks view button calls helpers.runHostCommand('view.tasks').
+    // Unrelated Orca native Tasks launcher button is removed; collapsed subtitle sits inline on the right of the header row.
     const openTasksBtn = container.findOne((el) => el.getAttribute('data-action') === 'open-native-tasks')
-    assert.ok(openTasksBtn)
-    assert.equal(openTasksBtn.children[0]?.getAttribute('data-icon'), 'list-todo')
-    openTasksBtn.click()
-    await Promise.resolve()
-    assert.deepEqual(commands, ['view.tasks'])
+    assert.equal(openTasksBtn, null)
+    const toggleCurrentTaskBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
+    assert.ok(toggleCurrentTaskBtn)
+    toggleCurrentTaskBtn.click()
+    const headRow = container.findOne((el) => el.className === 'sc-current-task-head-row')
+    assert.ok(headRow?.findOne((el) => el.className === 'sc-current-task-subtitle'))
+    toggleCurrentTaskBtn.click()
+    assert.deepEqual(commands, [])
 
     // Side chat Fork badge displays git-fork SVG + Fork label + source tooltip.
     const forkBadge = container.findOne((el) => el.className === 'sc-fork-badge')

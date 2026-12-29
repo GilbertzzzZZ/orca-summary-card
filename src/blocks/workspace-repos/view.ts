@@ -7,6 +7,7 @@
  */
 
 import type { BlockSnapshot, BlockView, BlockViewHelpers } from '../../core/block-contract.ts'
+import { createUiIcon } from '../../panel/components/icons.ts'
 import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   MAX_EXPANDED_LRU_ENTRIES,
@@ -186,7 +187,7 @@ function renderRepoEntry(
     return item
   }
 
-  // Row 1: left = clickable repo name (Source Control), right = clickable branch label (copy)
+  // Row 1: left = clickable repo name (Source Control), right = always-colored ahead/behind with vector arrow icons
   const topRow = doc.createElement('div')
   topRow.className = 'sc-wr-row sc-wr-row-top'
 
@@ -201,6 +202,45 @@ function renderRepoEntry(
   })
   topRow.appendChild(nameBtn)
 
+  const syncEl = doc.createElement('span')
+  if (repo.ahead !== null && repo.behind !== null) {
+    syncEl.className = 'sc-wr-sync'
+
+    const aheadEl = doc.createElement('span')
+    aheadEl.className = 'sc-wr-ahead'
+    aheadEl.appendChild(createUiIcon(doc, 'arrow-up', 12, 'sc-wr-sync-icon') as unknown as HTMLElement)
+    const aheadCount = doc.createElement('span')
+    aheadCount.className = 'sc-wr-sync-num'
+    aheadCount.textContent = String(repo.ahead)
+    aheadEl.appendChild(aheadCount)
+
+    const behindEl = doc.createElement('span')
+    behindEl.className = 'sc-wr-behind'
+    behindEl.appendChild(createUiIcon(doc, 'arrow-down', 12, 'sc-wr-sync-icon') as unknown as HTMLElement)
+    const behindCount = doc.createElement('span')
+    behindCount.className = 'sc-wr-sync-num'
+    behindCount.textContent = String(repo.behind)
+    behindEl.appendChild(behindCount)
+
+    syncEl.appendChild(aheadEl)
+    syncEl.appendChild(behindEl)
+    syncEl.setAttribute(
+      'title',
+      repo.baseRef ? `vs ${repo.baseRef}` : repo.errorMessage ?? 'base unknown'
+    )
+  } else {
+    syncEl.className = repo.errorMessage ? 'sc-wr-sync sc-wr-error' : 'sc-wr-sync sc-muted'
+    const fallbackLabel = repo.errorMessage ?? 'base unknown'
+    syncEl.textContent = fallbackLabel
+    syncEl.setAttribute('title', fallbackLabel)
+  }
+  topRow.appendChild(syncEl)
+  item.appendChild(topRow)
+
+  // Row 2: left = clickable branch label (copy) + optional [PR #N], right = +add -del or diff error
+  const bottomRow = doc.createElement('div')
+  bottomRow.className = 'sc-wr-row sc-wr-row-bottom'
+
   const branchValue = repo.branchFull || repo.branchLabel
   const branchTooltip = branchValue
     ? `${branchValue} — click to copy`
@@ -214,44 +254,7 @@ function renderRepoEntry(
   branchBtn.setAttribute('title', branchTooltip)
   branchBtn.textContent = repo.branchLabel
   attachCopyFeedback(branchBtn, branchValue, branchTooltip, helpers)
-  topRow.appendChild(branchBtn)
-  item.appendChild(topRow)
-
-  // Row 2: left = ahead/behind or degraded label, middle = optional [PR #N], right = +add -del or diff error
-  const bottomRow = doc.createElement('div')
-  bottomRow.className = 'sc-wr-row sc-wr-row-bottom'
-
-  const syncEl = doc.createElement('span')
-  if (repo.ahead !== null && repo.behind !== null) {
-    syncEl.className = 'sc-wr-sync'
-
-    const aheadEl = doc.createElement('span')
-    aheadEl.className = repo.ahead > 0 ? 'sc-wr-ahead' : 'sc-wr-sync-zero'
-    aheadEl.textContent = `↑${repo.ahead}`
-
-    const sepEl = doc.createElement('span')
-    sepEl.className = 'sc-wr-sync-sep'
-    sepEl.setAttribute('aria-hidden', 'true')
-    sepEl.textContent = ' '
-
-    const behindEl = doc.createElement('span')
-    behindEl.className = repo.behind > 0 ? 'sc-wr-behind' : 'sc-wr-sync-zero'
-    behindEl.textContent = `↓${repo.behind}`
-
-    syncEl.appendChild(aheadEl)
-    syncEl.appendChild(sepEl)
-    syncEl.appendChild(behindEl)
-    syncEl.setAttribute(
-      'title',
-      repo.baseRef ? `vs ${repo.baseRef}` : repo.errorMessage ?? 'base unknown'
-    )
-  } else {
-    syncEl.className = repo.errorMessage ? 'sc-wr-sync sc-wr-error' : 'sc-wr-sync sc-muted'
-    const fallbackLabel = repo.errorMessage ?? 'base unknown'
-    syncEl.textContent = fallbackLabel
-    syncEl.setAttribute('title', fallbackLabel)
-  }
-  bottomRow.appendChild(syncEl)
+  bottomRow.appendChild(branchBtn)
 
   if (repo.branchPr) {
     const pr = repo.branchPr
@@ -364,6 +367,16 @@ export function createWorkspaceReposView(
         }
 
         if (data.additional.length > 0) {
+          if (expanded) {
+            const additionalWrap = doc.createElement('div')
+            additionalWrap.className = 'sc-wr-additional-list'
+            additionalWrap.setAttribute('data-section', 'additional-repos')
+            for (const repo of data.additional) {
+              additionalWrap.appendChild(renderRepoEntry(doc, repo, helpers))
+            }
+            bodyContainer.appendChild(additionalWrap)
+          }
+
           const toggleBtn = doc.createElement('button')
           toggleBtn.className = 'sc-inline-toggle sc-wr-toggle'
           toggleBtn.setAttribute('type', 'button')
@@ -371,7 +384,10 @@ export function createWorkspaceReposView(
           toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
           const labelEl = doc.createElement('span')
           labelEl.className = 'sc-wr-toggle-label'
-          labelEl.textContent = `Additional Repos (${data.additional.length})`
+          const count = data.additional.length
+          labelEl.textContent = expanded
+            ? 'Hide additional repos'
+            : `Show ${count} additional ${count === 1 ? 'repo' : 'repos'}`
           toggleBtn.appendChild(labelEl)
           toggleBtn.addEventListener('click', () => {
             const wsId = data.workspaceId
@@ -442,16 +458,6 @@ export function createWorkspaceReposView(
             toggleChainByWorkspace.set(wsId, nextChain)
           })
           bodyContainer.appendChild(toggleBtn)
-
-          if (expanded) {
-            const additionalWrap = doc.createElement('div')
-            additionalWrap.className = 'sc-wr-additional-list'
-            additionalWrap.setAttribute('data-section', 'additional-repos')
-            for (const repo of data.additional) {
-              additionalWrap.appendChild(renderRepoEntry(doc, repo, helpers))
-            }
-            bodyContainer.appendChild(additionalWrap)
-          }
         }
       }
 

@@ -66,7 +66,7 @@ status: active
 
 ### 3. Tasks & Threads
 
-- **`Current Task` 标题行与原生视图按钮**：默认展开，点击标题行收起或重新展开步骤清单；行尾提供轻量 SVG 图标按钮，点击调用 `commands.run('view.tasks')` 打开 Orca 原生 Tasks 面板（复用已声明的 `workspace:write` 权限）。
+- **`Current Task` 标题行**：默认展开，点击标题行收起或重新展开步骤清单；收起时在同头行右侧展示 `All done` 或当前步骤摘要（不绑定 Orca 原生 `view.tasks` 看板按钮）。
 - **`Side chats` 列表行**：与 `Thread Tree` 体验统一，存在活跃 `terminalId` 时点击直接 `terminal.focus` 跳转过去，已关闭对话行尾悬停提供 `Resume`。
 - **`Thread Tree` 节点与操作按钮**：活跃节点点击 `terminal.focus` 聚焦跳转；行尾悬停提供 `Resume`（同工作区恢复，依赖 `agent:launch`）与 `Resume in new worktree`（仅 Git 项目可用，依赖 `workspace:create` 与 `agent:launch`）；已完成子线程与中间祖先支持点击展开/收起。
 
