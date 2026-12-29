@@ -15,21 +15,25 @@ status: active
 
 ## 已确定的 UI 基础规范
 
-### 1. 字体、字号与 UI 缩放跟随 Orca
+### 1. Orca 原生平铺侧栏、字号与界面融为一体
 
-- **现状问题**：当前样式表硬编码了系统字体栈与固定像素字号（`10px`、`11px`、`12px`），没有消费 Orca 注入面板的字体变量，导致与 Orca 的 Interface font 及字号/缩放设置脱节。
-- **已实测平台事实**：Orca 在加载插件 HTML 面板时会自动把宿主 22 个设计令牌注入 `:root`（前缀 `--orca-*`），包含 `--orca-font-sans`（Interface font）与 `--orca-font-mono`（等宽字体），Electron 窗口 UI 缩放同步作用于插件帧。
+- **已实测平台事实**：Orca 在加载插件 HTML 面板时会自动把宿主设计令牌注入 `:root`（前缀 `--orca-*`），包含 `--orca-font-sans`（Interface font）、`--orca-font-mono`、`--orca-card` 与 `--orca-border`，但不会向 HTML 沙箱转发应用内自定义字号设置；Orca 原生侧栏（如 Workers 与 Agent Session History）直接铺在与顶部图标栏同色的 `--orca-card` 平面底色上，使用通栏细横线分区，正文约 `14px`、副文字约 `12px`、区块标题约 `13px` 正常大小写。
 - **已确定规则**：
-  - 正文字体一律使用 `var(--orca-font-sans, system-ui, sans-serif)`，数字与等宽字段一律使用 `var(--orca-font-mono, ui-monospace, monospace)`。
-  - 取消写死的孤立像素字号体系，改为继承宿主根字号并以相对比例（`rem` / `em`）区分正文、次要信息与区块标题，使字号与 UI 缩放完全跟随 Orca 统一变化。
-  - 圆角、边框、前景色、次要前景色、卡片底色与悬停态统一复用 `--orca-*` 令牌，深浅双主题零割裂。
+  - **画布与分区**：页面底色改为 `var(--orca-card)` 与 Orca 原生侧栏顶栏无缝融合；取消 6 个区块外层圆角边框盒子与四周外留白，改为通栏平铺布局，相邻可见区块之间使用 `1px solid var(--orca-border)` 水平分隔线。
+  - **字体与原生字号**：正文字体一律使用 `var(--orca-font-sans, system-ui, sans-serif)`，数字与等宽字段一律使用 `var(--orca-font-mono, ui-monospace, monospace)`；字号拉齐 Orca 原生侧栏，正文与列表项基准 `0.875rem`（14px），次要元信息与等宽辅值 `0.75rem`（12px），状态徽章与微标 `0.6875rem`（11px）；区块标题取消全大写与字距，改为正常大小写 `0.8125rem`（13px）半粗体。
+  - **同类交互控件统一样式兜底**：
+    - **纯文字折叠/展开按钮族**（`Additional Repos (N)`、`Show N closed ...`、`Hide closed ...`、`Show N more`、`Show N completed`、`Show N earlier`）：共用同一套弱化纯文字按钮样式，无多余折叠箭头字符，统一字号、内边距、圆角与悬停底色。
+    - **图标按钮族**（刷新、Host 图表一键展开、打开原生 Tasks 面板、行尾 Resume / Resume in new worktree）：统一尺寸（`1.375rem` 方形热区）、圆角、默认透明边框与悬停态。
+    - **边框控件族**（`Remaining`/`Used`、Host 时间范围下拉菜单、`[PR #N]`、`/compact` 复制、`Retry`）：统一紧凑高度（`1.375rem`）、`1px solid var(--sc-border)` 边框、`0.25rem` 圆角与悬停反馈。
+    - **行内点击复制控件族**（Chat 标题、分支名、Host 名称行）：统一悬停高亮与 `data-copied="true"` 绿色反馈态。
+  - 圆角、边框、前景色、次要前景色与悬停态统一复用 `--orca-*` 令牌，深浅双主题零割裂。
 
-### 2. 轻量矢量图标体系（禁用 Emoji）
+### 2. 轻量矢量图标体系与彩色 Provider Logo（禁用 Emoji）
 
 - **已确定规则**：卡片内所有状态标记、评论计数、折叠指示、按钮图标与 Provider 标识一律使用矢量图标，**严禁使用 emoji**。
-- **推荐图标方案**：
-  - **常规 UI 图标**：采用现成轻量的 **Lucide** 16×16 线性矢量路径（`stroke="currentColor"`、`stroke-width="1.6"`，按需内联成极简静态 SVG 工厂函数，零外部字体/CDN/打包依赖），与 Orca 原生界面和状态栏图标风格完全一致。
-  - **Provider 品牌图标**：为 Orca 原生 14 家主流 Provider 准备统一尺寸（14×14）的单色或双主题适配精简矢量 SVG（复用各官方/Simple Icons 精简路径），未命中时回退通用机器人/终端线性图标。
+- **图标方案**：
+  - **常规 UI 图标**：采用现成轻量的 **Lucide** 16×16 线性矢量路径（`stroke="currentColor"`、`stroke-width="1.6"`，按需内联成极简静态 SVG 工厂函数，零外部字体/CDN/打包依赖）；Host 一键展开全部趋势图按钮采用带坐标轴的图表 SVG 图标（替代趋势向上箭头）。
+  - **Provider 品牌图标**：为 Orca 原生 14 家主流 Provider 准备统一尺寸（14×14）的 **品牌配色彩色原生风格矢量 SVG**（如 Antigravity 红黄绿蓝四色渐变拱形、Claude 陶土橙星芒、Gemini 蓝紫四角星、Codex/OpenAI 深浅主题自适应旋结、DeepSeek 蓝色鲸鱼、Mistral 四色像素等，零外部资源、零 `innerHTML`、兼容深浅双主题），未命中时回退通用机器人线性图标。
 
 ### 3. 零抖动页面刷新机制
 
@@ -71,15 +75,17 @@ status: active
 - **进度条 / 区块头**：点击展开或收起上下文构成明细。
 - **高占用快捷复制 `/compact`**：当上下文占用达到提醒阈值（如 ≥ 80% 或逼近 `autoCompactAtTokens`）时，在摘要行右侧浮现轻量复制 `/compact` 图标按钮（零写权限）。
 
-### 5. Quota
+### 5. AI Provider（原 Quota）
 
 - **`[Remaining]` / `[Used]` 切换按钮**：前端即时切换显示口径并持久化。
 - **刷新图标按钮**：带防抖触发单区块刷新。
-- **Provider 头部**：保持专注当前活跃 Provider，不增加手动切 Provider 交互，保持卡片克制。
+- **Provider 头部**：展示彩色原生风格 Provider SVG Logo、名称/套餐与完整账号，保持专注当前活跃 Provider，不增加手动切 Provider 交互。
 
 ### 6. Host
 
-- **趋势图展开交互**：支持点击任意单条进度条（如 `CPU`）独立展开或收起该条下方的趋势图，同时区块头提供轻量图标按钮一键展开或收起全部 4 条趋势图。
+- **趋势图展开交互**：支持点击任意单条进度条（如 `CPU`）独立展开或收起该条下方的 68px 交互式趋势图，同时区块头右侧提供带坐标轴图表 SVG 图标按钮一键展开或收起全部 4 条趋势图。
+- **时间范围选择器**：仅在至少 1 条趋势图展开时，于 Host 顶部右侧图表按钮旁显示原生风格下拉菜单，默认 `1 Hour`，支持 10 档（`10 Minutes` 至 `28 Days`）切换并持久化；全部收起后隐藏。
+- **曲线悬停交互**：在展开的趋势图上移动指针显示垂直准星、节点圆点与该时刻精确读数浮标（含时间戳、均值与峰值，内存与磁盘同步显示容量与百分比）。
 - **`Host` 名称行**：点击复制宿主机名与硬件规格摘要（轻量可选，零权限）。
 
 ### 7. Status Bar

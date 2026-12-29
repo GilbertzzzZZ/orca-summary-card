@@ -2,7 +2,7 @@
 status: active
 ---
 
-# 区块 5 设计：Quota（Provider 额度与重置）
+# 区块 5 设计：AI Provider（Provider 额度与重置）
 
 所属整体设计：[Summary Card 整体设计](../summary-card.md)
 
@@ -13,8 +13,9 @@ status: active
 ## 呈现内容与交互设计
 
 - **账号归属诚实口径**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，第一版明确展示「本机当前活跃账户的 Provider 额度」，卡片头部标明 Provider 图标、名称与套餐及完整当前活跃账户标识（仅当未来可可靠关联会话账户时才标明归属当前 thread，避免同 Provider 多账户误导）。
-- **头部行（2026-12-29 调整）**：
-  - 左侧显示 **Provider 图标** + `Provider · 套餐` + **完整账号标识**（不再截断邮箱 `@` 之后的部分；空间不足时仅通过 CSS 单行省略截断，悬停气泡显示完整账号），右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`）与带防抖手动刷新按钮，切换状态持久化至插件 `storage`。
+- **区块标题与彩色品牌图标（2026-12-29 调整）**：
+  - 区块展示标题由 `Quota` 改为 **`AI Provider`**（内部 `blockId` 保持 `quota` 不变）。
+  - 左侧显示 **品牌配色彩色原生风格 Provider SVG Logo**（如 Antigravity 红黄绿蓝渐变拱形、Claude 陶土橙星芒、Gemini 蓝紫四角星、Codex/OpenAI 深浅主题自适应旋结等）+ `Provider · 套餐` + **完整账号标识**（不再截断邮箱 `@` 之后的部分；空间不足时仅通过 CSS 单行省略截断，悬停气泡显示完整账号），右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`）与带防抖手动刷新按钮，切换状态持久化至插件 `storage`。
 - **统一单行紧凑横条样式（2026-12-29 调整）**：
   - 每条窗口以单行三列（固定标签列 + 弹性进度条列 + 定宽数值列）复用 `src/panel/components/meter-bar.ts`，与 `Host` 指标保持一致的左右对齐风格。
   - **窗口排序与大写规范**：固定将 `5H` 放在上方、`7D` 放在下方，周期标签统一大写（例如 `5H`、`7D`；多模型分组桶缩写同步大写，如 `Gemini 5H`、`Gemini 7D`、`Claude/GPT 5H`、`Claude/GPT 7D`，完整原名保留在 tooltip 与 `aria-label` 中）。

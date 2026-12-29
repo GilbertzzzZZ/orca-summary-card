@@ -8,7 +8,7 @@ status: active
 
 ## 区块定位
 
-位于右侧栏 **`Quota` 区块正上方**，展示当前跟随 thread 的上下文窗口占用、Token 构成与模型/速率状态，帮助用户及时察觉上下文压力并决定是否执行 `/compact` 或新开对话。
+位于右侧栏 **`AI Provider` 区块正上方**，展示当前跟随 thread 的上下文窗口占用、Token 构成与模型/速率状态，帮助用户及时察觉上下文压力并决定是否执行 `/compact` 或新开对话。
 
 - **职责调整（已确定）**：原顶部 `CONTEXT` 区块承载的 `Host` 与 `Workspace` 身份信息与上下文窗口无关，已分别迁入 [区块 6：Host](machine.md) 与 [区块 2：Workspace Repos](workspace-repos.md)；底座 `src/core/context-bus.ts` 继续在后台负责全局工作区、宿主机与活跃 thread 跟随，不依赖本区块存活。
 
@@ -16,10 +16,11 @@ status: active
 
 ### 已确定（2026-12-29 全部确认）
 
-- **展示位置**：从卡片最顶部移动至 `Quota` 区块上方；原 `Host` 迁入 `Host` 区块，原 `Workspace` 与 `Chat` 迁入 `Workspace Repos` 区块。
-- **核心主题与数据来源（纯 Orca DB 优先）**：仅只读本机 `agent-session-domain.db` 的 `journal_items`（`context_window = 1`）与 `agent_session_records`，零外部 transcript 扫描与格式维护成本。
-  - **收起态**：头部显示 `已用 / 总窗口 (百分比)`（例如 `145.6k / 700k (21%)`），下方为带自动压缩阈值竖线（`autoCompactAtTokens`）的进度条，以及模型、推理档位与 `Input` / `Output` / `Cache` 或 `Free space` 摘要行。
-  - **点击展开明细**：Claude 直接按 Orca 原生 `categories` 展开完整分类占比（`Free space`、`Messages`、`Autocompact buffer`、`Skills`、`System tools`、`Memory files`、`Custom agents`、`MCP instructions`、`System prompt` 及 `deferred` 延迟加载项）；Codex 与 Antigravity 展示已用/总窗口、可用 Token 字段与最近一轮耗时。
+- **展示位置**：从卡片最顶部移动至 `AI Provider` 区块上方；原 `Host` 迁入 `Host` 区块，原 `Workspace` 与 `Chat` 迁入 `Workspace Repos` 区块。
+- **核心主题与数据来源（纯 Orca DB 优先）**：仅只读本机 `agent-session-domain.db` 的 `journal_items` 与 `agent_session_records`，零外部 transcript 扫描与格式维护成本。
+  - **收起态**：头部显示模型与推理档位以及 `已用 / 总窗口 (百分比)`（例如 `145.6k / 700k (21%)`），下方为带自动压缩阈值竖线（`autoCompactAtTokens`）的进度条，以及精简摘要行。
+  - **诚实展示非零字段（2026-12-29 实查确认）**：经核查本机 `agent-session-domain.db`，Antigravity 与 Codex 均不向 Orca 写入 `outputTokens` / `cacheReadInputTokens` / `cacheCreationInputTokens` 拆分数据（恒为 0 或缺失）。因此 `Output`、`Cache read`、`Cache write` **仅在真实数值 > 0 时才渲染**；无拆分数据时摘要行展示 `Used ... · Free ...%` 与最近一轮耗时（优先取 `body.durationMs`，缺失时用 `body.completedAt - body.startedAt` 补算）。
+  - **点击展开明细**：Claude 直接按 Orca 原生 `categories` 展开完整分类占比（`Free space`、`Messages`、`Autocompact buffer`、`Skills`、`System tools`、`Memory files`、`Custom agents`、`MCP instructions`、`System prompt` 及 `deferred` 延迟加载项）；Codex 与 Antigravity 仅展示非零的真实字段（如 `Used`、`Free space`、`Last turn` 及非零的 `Input` / `Output` / `Cache`）。
 - **无活跃对话降级**：聚焦在终端、文件编辑器、无活跃对话或远程工作区（无法读取远端会话上下文库）时自动隐藏或显示单行安静提示，不拿过期会话数据冒充当前对话。
 
 ## 数据来源评估（原则 1）
