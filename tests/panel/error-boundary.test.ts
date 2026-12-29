@@ -842,6 +842,28 @@ describe('renderMeterBar', () => {
       null
     )
     assert.equal(noMarker.getAttribute('data-tone'), 'normal')
+    assert.equal(
+      noMarker.findOne((node) => node.className === 'sc-meter-track')?.getAttribute('aria-label'),
+      'CPU'
+    )
+
+    const withAriaLabel = renderMeterBar({
+      label: 'Gemini 5h',
+      ariaLabel: 'Gemini Models · Five Hour',
+      percent: 80,
+      valueText: '80%',
+      documentRef: doc
+    }) as unknown as FakeElement
+    assert.equal(
+      withAriaLabel.findOne((node) => node.className === 'sc-meter-label')?.textContent,
+      'Gemini 5h'
+    )
+    assert.equal(
+      withAriaLabel
+        .findOne((node) => node.className === 'sc-meter-track')
+        ?.getAttribute('aria-label'),
+      'Gemini Models · Five Hour'
+    )
   })
 })
 

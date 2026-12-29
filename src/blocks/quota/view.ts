@@ -61,12 +61,23 @@ function removeExistingQuotaRoot(container: HTMLElement): void {
   }
 }
 
+export function formatCompactQuotaLabel(label: string): string {
+  const compact = label
+    .replace(/\s*·\s*Five Hour$/i, ' 5h')
+    .replace(/\s*·\s*Weekly$/i, ' 7d')
+    .replace(/\s+models\b/gi, '')
+    .replace(/\s+and\s+/gi, '/')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return compact || label.trim()
+}
+
 function buildBarTooltip(
   bar: QuotaWindowBar,
   data: QuotaBlockData,
   updatedAt: number | null
 ): string {
-  const parts: string[] = []
+  const parts: string[] = [bar.label]
   if (bar.resetsAt !== null) {
     parts.push(`Resets: ${formatIsoTimestamp(bar.resetsAt)}`)
   } else if (bar.resetDescription) {
@@ -168,7 +179,8 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
     const valueText = countdown ? `${pctText} · ${countdown}` : pctText
 
     return renderMeterBar({
-      label: bar.label,
+      label: formatCompactQuotaLabel(bar.label),
+      ariaLabel: bar.label,
       percent,
       valueText,
       markerPercent,

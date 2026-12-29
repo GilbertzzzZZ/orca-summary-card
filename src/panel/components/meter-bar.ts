@@ -7,6 +7,8 @@ export type MeterTone = 'normal' | 'warning' | 'danger'
 
 export interface MeterBarOptions {
   readonly label: string
+  /** Optional accessible label for the progressbar track when `label` is abbreviated. */
+  readonly ariaLabel?: string
   readonly percent: number
   readonly valueText: string
   /** Optional 0-100 position for the vertical cycle-countdown marker (`|`). */
@@ -49,7 +51,7 @@ export function renderMeterBar(options: MeterBarOptions): HTMLElement {
   const trackEl = doc.createElement('div')
   trackEl.className = 'sc-meter-track'
   trackEl.setAttribute('role', 'progressbar')
-  trackEl.setAttribute('aria-label', options.label)
+  trackEl.setAttribute('aria-label', options.ariaLabel ?? options.label)
   trackEl.setAttribute('aria-valuemin', '0')
   trackEl.setAttribute('aria-valuemax', '100')
   trackEl.setAttribute('aria-valuenow', String(Math.round(percent)))

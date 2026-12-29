@@ -22,6 +22,7 @@ import {
 } from '../../src/blocks/quota/rate-limits-parser.ts'
 import {
   createQuotaView,
+  formatCompactQuotaLabel,
   QUOTA_DISPLAY_MODE_STORAGE_KEY
 } from '../../src/blocks/quota/view.ts'
 import type { QuotaBlockData } from '../../src/blocks/quota/types.ts'
@@ -904,5 +905,94 @@ describe('Block 5: Quota view', () => {
     }
     view.render(root as unknown as HTMLElement, makeSnapshot(unsupportedData, { version: 3 }), helpers)
     assert.ok(root.textContent.includes('Quota not supported by Orca (mystery-agent)'))
+  })
+
+  it('abbreviates long provider bucket labels while preserving full labels in aria-label and tooltip', () => {
+    assert.equal(formatCompactQuotaLabel('Gemini Models · Five Hour'), 'Gemini 5h')
+    assert.equal(formatCompactQuotaLabel('Gemini Models · Weekly'), 'Gemini 7d')
+    assert.equal(formatCompactQuotaLabel('Claude and GPT models · Five Hour'), 'Claude/GPT 5h')
+    assert.equal(formatCompactQuotaLabel('Claude and GPT models · Weekly'), 'Claude/GPT 7d')
+    assert.equal(formatCompactQuotaLabel('Custom Bucket · Five Hour'), 'Custom Bucket 5h')
+    assert.equal(formatCompactQuotaLabel('Custom Bucket · Weekly'), 'Custom Bucket 7d')
+    assert.equal(formatCompactQuotaLabel('5h'), '5h')
+    assert.equal(formatCompactQuotaLabel('Weekly'), 'Weekly')
+    assert.equal(formatCompactQuotaLabel('7d'), '7d')
+    assert.equal(formatCompactQuotaLabel('Daily'), 'Daily')
+
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const { doc, createRoot } = createFakeDocument()
+    const helpers = makeHelpers()
+    const view = createQuotaView({ documentRef: doc, now: () => nowMs })
+    const root = createRoot()
+
+    const data: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs,
+      activeProvider: {
+        providerKey: 'antigravity',
+        displayName: 'Antigravity',
+        planType: null,
+        accountLabel: 'user-a',
+        status: 'ok',
+        errorMessage: null,
+        kind: 'windows',
+        bars: [
+          {
+            id: 'gem-5h',
+            label: 'Gemini Models · Five Hour',
+            usedPercent: 10,
+            remainingPercent: 90,
+            windowMinutes: 300,
+            resetsAt: nowMs + 3 * 3600_000,
+            resetDescription: null
+          },
+          {
+            id: 'claude-gpt-7d',
+            label: 'Claude and GPT models · Weekly',
+            usedPercent: 25,
+            remainingPercent: 75,
+            windowMinutes: 10_080,
+            resetsAt: nowMs + 2 * 86_400_000,
+            resetDescription: null
+          },
+          {
+            id: 'weekly-plain',
+            label: 'Weekly',
+            usedPercent: 5,
+            remainingPercent: 95,
+            windowMinutes: 10_080,
+            resetsAt: null,
+            resetDescription: null
+          }
+        ],
+        summaryText: null,
+        resetCredits: null,
+        updatedAt: nowMs
+      }
+    }
+
+    view.render(root as unknown as HTMLElement, makeSnapshot(data), helpers)
+    const rows = root.findAll((el) => el.className.includes('sc-meter-row'))
+    assert.equal(rows.length, 3)
+
+    const row0Label = rows[0]?.findOne((el) => el.className === 'sc-meter-label')
+    const row0Track = rows[0]?.findOne((el) => el.className === 'sc-meter-track')
+    assert.equal(row0Label?.textContent, 'Gemini 5h')
+    assert.equal(row0Track?.getAttribute('aria-label'), 'Gemini Models · Five Hour')
+    assert.ok(rows[0]?.getAttribute('title')?.startsWith('Gemini Models · Five Hour · Resets: '))
+
+    const row1Label = rows[1]?.findOne((el) => el.className === 'sc-meter-label')
+    const row1Track = rows[1]?.findOne((el) => el.className === 'sc-meter-track')
+    assert.equal(row1Label?.textContent, 'Claude/GPT 7d')
+    assert.equal(row1Track?.getAttribute('aria-label'), 'Claude and GPT models · Weekly')
+    assert.ok(rows[1]?.getAttribute('title')?.startsWith('Claude and GPT models · Weekly · Resets: '))
+
+    const row2Label = rows[2]?.findOne((el) => el.className === 'sc-meter-label')
+    const row2Track = rows[2]?.findOne((el) => el.className === 'sc-meter-track')
+    assert.equal(row2Label?.textContent, 'Weekly')
+    assert.equal(row2Track?.getAttribute('aria-label'), 'Weekly')
+    assert.ok(rows[2]?.getAttribute('title')?.startsWith('Weekly · Local active account'))
   })
 })
