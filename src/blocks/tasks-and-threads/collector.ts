@@ -9,7 +9,13 @@ import {
 } from '../../core/block-contract.ts'
 import { measureHostPayloadCost, safeTruncateErrorMessage } from '../../core/ipc.ts'
 import { extractCurrentTaskFromSessionDb } from './current-task-collector.ts'
-import type { OrchestrationChildNode, OrchestrationDbReader, OrchestrationLineageResult } from './orchestration-db.ts'
+import {
+  hasRequiredOrchestrationIndexes,
+  readParentDispatch,
+  type OrchestrationChildNode,
+  type OrchestrationDbReader,
+  type OrchestrationLineageResult
+} from './orchestration-db.ts'
 import { SESSION_DB_POLL_INTERVAL_MS, type SessionDbReader } from './session-db.ts'
 import {
   collectSideChats,
@@ -17,18 +23,22 @@ import {
   type SideChatsHostAdapter
 } from './side-chats-collector.ts'
 import {
+  allocateNodeBudgetActiveFirst,
   checkSessionWorkspace,
   collectLineageSessionIds,
   extractThreadTreeFromSessionDb,
   findLineageExcludedSessionIds,
   ForkReverseIndexCache,
+  MAX_DESCENDANT_NEST_DEPTH,
   MAX_LINEAGE_DEPTH,
   MAX_TREE_NODES,
+  nodeSubtreeHasActive,
   readSessionRecordById,
   resolveAgentNativeSessions,
-  resolveCurrentWorkspaceId,
+  resolveCurrentWorkspaceStatus,
   type ParsedSessionRecord,
-  type ResolvedNativeSession
+  type ResolvedNativeSession,
+  type WorkspaceLookupResult
 } from './thread-tree-collector.ts'
 import type {
   AgentListEntry,
@@ -75,20 +85,6 @@ function addMergeReason(reasons: string[], reason: string): void {
   if (!reasons.includes(reason)) {
     reasons.push(reason)
   }
-}
-
-function isNodeDirectlyActive(node: ThreadTreeNode): boolean {
-  return node.state === 'working' || node.state === 'waiting'
-}
-
-function nodeSubtreeHasActive(node: ThreadTreeNode, remainingDepth = 16): boolean {
-  if (isNodeDirectlyActive(node)) {
-    return true
-  }
-  if (remainingDepth <= 0) {
-    return false
-  }
-  return node.children.some((child) => nodeSubtreeHasActive(child, remainingDepth - 1))
 }
 
 function mergeNodeState(
@@ -228,77 +224,12 @@ function buildMergedChildrenUnbudgeted(
   }
 }
 
-function allocateNodeBudgetActiveFirst(
-  children: readonly ThreadTreeNode[],
-  maxTotalNodes: number
-): { readonly children: readonly ThreadTreeNode[]; readonly truncated: boolean } {
-  const budget = { count: Math.max(0, maxTotalNodes - 1) }
-  let truncated = false
-
-  // Count total nodes and build a two-pass admission set: active paths first, then remaining.
-  const admitted = new Set<ThreadTreeNode>()
-  const activePriorityList: ThreadTreeNode[] = []
-  const inactivePriorityList: ThreadTreeNode[] = []
-
-  const collectPriority = (nodes: readonly ThreadTreeNode[], depth: number): void => {
-    if (depth > MAX_LINEAGE_DEPTH) {
-      return
-    }
-    for (const node of nodes) {
-      if (nodeSubtreeHasActive(node)) {
-        activePriorityList.push(node)
-      } else {
-        inactivePriorityList.push(node)
-      }
-      collectPriority(node.children, depth + 1)
-    }
-  }
-  collectPriority(children, 1)
-
-  for (const node of activePriorityList) {
-    if (budget.count <= 0) {
-      truncated = true
-      break
-    }
-    budget.count -= 1
-    admitted.add(node)
-  }
-
-  for (const node of inactivePriorityList) {
-    if (budget.count <= 0) {
-      truncated = true
-      break
-    }
-    budget.count -= 1
-    admitted.add(node)
-  }
-
-  const prune = (nodes: readonly ThreadTreeNode[]): ThreadTreeNode[] => {
-    const out: ThreadTreeNode[] = []
-    for (const node of nodes) {
-      if (!admitted.has(node)) {
-        truncated = true
-        continue
-      }
-      out.push({
-        ...node,
-        children: prune(node.children)
-      })
-    }
-    return out
-  }
-
-  return {
-    children: prune(children),
-    truncated
-  }
-}
-
 function mergeThreadTreeWithOrchestration(
   sessionTree: ThreadTreeData | null,
   orchLineage: OrchestrationLineageResult | null,
   currentSessionId: string,
-  fallbackCurrentTitle: string
+  fallbackCurrentTitle: string,
+  options: { readonly skipNodeBudget?: boolean } = {}
 ): ThreadTreeData | null {
   if (!orchLineage) {
     return sessionTree
@@ -357,21 +288,25 @@ function mergeThreadTreeWithOrchestration(
     orchLineage.childrenByParent,
     visitedSessions,
     1,
-    MAX_LINEAGE_DEPTH,
+    MAX_DESCENDANT_NEST_DEPTH,
     reasons
   )
   if (unbudgeted.truncated) {
     truncated = true
   }
 
-  const budgeted = allocateNodeBudgetActiveFirst(unbudgeted.nodes, MAX_TREE_NODES)
-  if (budgeted.truncated) {
-    truncated = true
-    addMergeReason(reasons, 'Tree node budget exceeded')
+  let finalChildren: readonly ThreadTreeNode[] = unbudgeted.nodes
+  if (!options.skipNodeBudget) {
+    const budgeted = allocateNodeBudgetActiveFirst(unbudgeted.nodes, MAX_TREE_NODES)
+    finalChildren = budgeted.children
+    if (budgeted.truncated) {
+      truncated = true
+      addMergeReason(reasons, 'Tree node budget exceeded')
+    }
   }
 
   const currentDepth = mergedAncestors.length + 1
-  if (mergedAncestors.length === 0 && budgeted.children.length === 0 && !truncated) {
+  if (mergedAncestors.length === 0 && finalChildren.length === 0 && !truncated) {
     return null
   }
 
@@ -381,7 +316,7 @@ function mergeThreadTreeWithOrchestration(
     state: sessionTree?.current.state ?? 'unknown',
     isCurrent: true,
     kind: 'session',
-    children: budgeted.children
+    children: finalChildren
   }
 
   const result: ThreadTreeData = {
@@ -533,11 +468,24 @@ function enrichRawAgentsWithTitles(
 
 function overlayStatesOnNode(
   node: ThreadTreeNode,
-  sessionStates: ReadonlyMap<string, SideChatState>
+  sessionStates: ReadonlyMap<string, SideChatState>,
+  sortActiveFirst: boolean
 ): ThreadTreeNode {
   const nextState =
     node.kind === 'session' ? (sessionStates.get(node.sessionId) ?? node.state) : node.state
-  const nextChildren = node.children.map((child) => overlayStatesOnNode(child, sessionStates))
+  let nextChildren = node.children.map((child) =>
+    overlayStatesOnNode(child, sessionStates, sortActiveFirst)
+  )
+  if (sortActiveFirst && nextChildren.length > 1) {
+    nextChildren = [...nextChildren].sort((a, b) => {
+      const aActive = nodeSubtreeHasActive(a)
+      const bActive = nodeSubtreeHasActive(b)
+      if (aActive !== bActive) {
+        return aActive ? -1 : 1
+      }
+      return 0
+    })
+  }
   return {
     ...node,
     state: nextState,
@@ -545,17 +493,46 @@ function overlayStatesOnNode(
   }
 }
 
-function overlayStatesOnTree(
+function applyLiveStatesAndBudgetOnTree(
   tree: ThreadTreeData | null,
-  sessionStates: ReadonlyMap<string, SideChatState>
+  sessionStates: ReadonlyMap<string, SideChatState>,
+  applyNodeBudget: boolean
 ): ThreadTreeData | null {
-  if (!tree || sessionStates.size === 0) {
-    return tree
+  if (!tree) {
+    return null
   }
-  return {
+  const overlaidCurrent =
+    sessionStates.size > 0 || applyNodeBudget
+      ? overlayStatesOnNode(tree.current, sessionStates, applyNodeBudget)
+      : tree.current
+
+  if (!applyNodeBudget) {
+    return overlaidCurrent === tree.current ? tree : { ...tree, current: overlaidCurrent }
+  }
+
+  const budgeted = allocateNodeBudgetActiveFirst(overlaidCurrent.children, MAX_TREE_NODES)
+  const reasons = tree.incompleteReason
+    ? tree.incompleteReason.split('; ').filter(Boolean)
+    : []
+  const truncated = Boolean(tree.truncated || budgeted.truncated)
+  if (budgeted.truncated) {
+    addMergeReason(reasons, 'Tree node budget exceeded')
+  }
+  const nextTree: ThreadTreeData = {
     ...tree,
-    current: overlayStatesOnNode(tree.current, sessionStates)
+    current: {
+      ...overlaidCurrent,
+      children: budgeted.children
+    }
   }
+  if (truncated) {
+    return {
+      ...nextTree,
+      truncated: true,
+      incompleteReason: reasons.length > 0 ? reasons.join('; ') : 'Thread tree truncated'
+    }
+  }
+  return nextTree
 }
 
 /**
@@ -637,13 +614,27 @@ export function createTasksAndThreadsCollector(
         }
 
         const candidateSig = candidateSessionIds.slice().sort().join(',')
+        const workspacePathSig = ctx.scope.workspacePath ?? ''
 
         const dbResult = canReadLocalSessionDb
           ? await runSubCollector(async (): Promise<SharedDbCycleOutput | null> => {
               const cycle = await reader.readSessionCycle<SharedDbCycleOutput>(
                 sessionId,
                 (dbCtx) => {
-                  const currentWorkspaceId = resolveCurrentWorkspaceId(dbCtx, sessionId)
+                  const wsResolution = resolveCurrentWorkspaceStatus(dbCtx, sessionId)
+                  let currentWorkspaceId = wsResolution.workspaceId
+                  if (
+                    currentWorkspaceId === null &&
+                    !wsResolution.conflicted &&
+                    orchReader &&
+                    orchFp !== 'missing' &&
+                    ctx.scope.workspacePath
+                  ) {
+                    currentWorkspaceId = orchReader.resolveWorkspaceIdByPathSync(
+                      sessionId,
+                      ctx.scope.workspacePath
+                    )
+                  }
 
                   let ct: CurrentTaskData | null = null
                   let ctErr: string | null = null
@@ -660,6 +651,7 @@ export function createTasksAndThreadsCollector(
                       forkIndexCache,
                       currentTitle: ctx.scope.sessionTitle ?? undefined,
                       currentWorkspaceId,
+                      skipNodeBudget: true,
                       force: ctx.manual
                     })
                   } catch (err) {
@@ -667,7 +659,8 @@ export function createTasksAndThreadsCollector(
                   }
 
                   const recordMemo = new Map<string, ParsedSessionRecord | null>()
-                  const chatWorkspaceMemo = new Map<string, string | null>()
+                  const recordWorkspaceMemo = new Map<string, WorkspaceLookupResult>()
+                  const chatWorkspaceMemo = new Map<string, WorkspaceLookupResult>()
                   const lookupRecordMemo = (sid: string): ParsedSessionRecord | null => {
                     if (recordMemo.has(sid)) {
                       return recordMemo.get(sid) ?? null
@@ -681,23 +674,37 @@ export function createTasksAndThreadsCollector(
                     return rec
                   }
 
+                  const forkSnapshot = forkIndexCache.getOrRefresh(dbCtx, { force: false })
+
                   let orchLineage: OrchestrationLineageResult | null = null
                   if (orchReader && orchFp !== 'missing' && currentWorkspaceId !== null) {
+                    const wsId = currentWorkspaceId
                     orchLineage = orchReader.readLineageSync(
                       sessionId,
-                      currentWorkspaceId,
+                      wsId,
                       (peerId) =>
                         checkSessionWorkspace(
                           dbCtx,
                           peerId,
-                          currentWorkspaceId,
-                          recordMemo,
+                          wsId,
+                          recordWorkspaceMemo,
                           chatWorkspaceMemo
                         ),
                       {
                         force: ctx.manual,
-                        cacheTag: currentWorkspaceId,
-                        resolveTitle: (peerId) => lookupRecordMemo(peerId)?.title ?? null
+                        cacheTag: `${wsId}::${dbCtx.fingerprint}::${forkSnapshot.refreshCount}`,
+                        resolveTitle: (peerId) => lookupRecordMemo(peerId)?.title ?? null,
+                        getForkedParent: (sid) => {
+                          const rec = lookupRecordMemo(sid)
+                          if (!rec?.parentSessionId) {
+                            return null
+                          }
+                          return {
+                            sessionId: rec.parentSessionId,
+                            title: rec.parentPlainName
+                          }
+                        },
+                        getForkedChildren: (sid) => forkSnapshot.childrenByParent.get(sid) ?? []
                       }
                     )
                   }
@@ -708,7 +715,8 @@ export function createTasksAndThreadsCollector(
                     sessionTree,
                     orchLineage,
                     sessionId,
-                    fallbackCurrentTitle
+                    fallbackCurrentTitle,
+                    { skipNodeBudget: true }
                   )
 
                   const resolvedNativeSessions: ResolvedNativeSession[] = [
@@ -716,7 +724,6 @@ export function createTasksAndThreadsCollector(
                   ]
                   // Also include historical/pre-rotation native IDs already cached in the bounded fork index
                   // so forked children with rotated provider handles still resolve cleanly without extra scans.
-                  const forkSnapshot = forkIndexCache.getOrRefresh(dbCtx, { force: false })
                   const seenResolvedPairs = new Set<string>(
                     resolvedNativeSessions.map((r) => `${r.nativeId}\0${r.orcaSessionId}`)
                   )
@@ -736,30 +743,35 @@ export function createTasksAndThreadsCollector(
                   }
 
                   const excluded = new Set<string>(treeLineageIds)
-                  // Decouple Side chats exclusion from the 40-node display cap: include ALL
-                  // confirmed same-workspace orchestration lineage IDs and their native IDs.
-                  if (orchLineage) {
-                    for (const orchSid of orchLineage.allLineageSessionIds) {
-                      excluded.add(orchSid)
-                      const rec = lookupRecordMemo(orchSid)
-                      if (rec) {
-                        for (const nid of rec.nativeIds) {
-                          excluded.add(nid)
-                          const pairKey = `${nid}\0${orchSid}`
-                          if (!seenResolvedPairs.has(pairKey)) {
-                            seenResolvedPairs.add(pairKey)
-                            resolvedNativeSessions.push({
-                              nativeId: nid,
-                              orcaSessionId: orchSid,
-                              title: rec.title
-                            })
-                          }
+                  const registerLineageNativeIds = (sid: string): void => {
+                    excluded.add(sid)
+                    const rec = lookupRecordMemo(sid)
+                    if (rec) {
+                      for (const nid of rec.nativeIds) {
+                        excluded.add(nid)
+                        const pairKey = `${nid}\0${sid}`
+                        if (!seenResolvedPairs.has(pairKey)) {
+                          seenResolvedPairs.add(pairKey)
+                          resolvedNativeSessions.push({
+                            nativeId: nid,
+                            orcaSessionId: sid,
+                            title: rec.title
+                          })
                         }
                       }
                     }
                   }
 
+                  // Decouple Side chats exclusion from the 40-node display cap: include ALL
+                  // confirmed same-workspace orchestration & mixed lineage IDs and their native IDs.
+                  if (orchLineage) {
+                    for (const orchSid of orchLineage.allLineageSessionIds) {
+                      registerLineageNativeIds(orchSid)
+                    }
+                  }
+
                   for (const sid of treeLineageIds) {
+                    registerLineageNativeIds(sid)
                     const historicalNativeIds = forkSnapshot.nativeIdsBySession.get(sid)
                     if (historicalNativeIds) {
                       for (const nid of historicalNativeIds) {
@@ -778,15 +790,91 @@ export function createTasksAndThreadsCollector(
                   }
 
                   try {
-                    for (const id of findLineageExcludedSessionIds(
-                      dbCtx,
-                      sessionId,
-                      candidateSessionIds,
-                      undefined,
-                      nativeToOrca,
-                      currentWorkspaceId
-                    )) {
-                      excluded.add(id)
+                    const runLineageExclusion = (
+                      orchParentLookup?: (
+                        sid: string,
+                        mode: 'ancestor' | 'descendant'
+                      ) => string | null
+                    ): void => {
+                      for (const id of findLineageExcludedSessionIds(
+                        dbCtx,
+                        sessionId,
+                        candidateSessionIds,
+                        MAX_LINEAGE_DEPTH,
+                        nativeToOrca,
+                        currentWorkspaceId,
+                        orchParentLookup
+                      )) {
+                        excluded.add(id)
+                      }
+                    }
+
+                    if (
+                      orchReader &&
+                      orchFp !== 'missing' &&
+                      currentWorkspaceId !== null &&
+                      candidateSessionIds.length > 0
+                    ) {
+                      const wsId = currentWorkspaceId
+                      const opened = orchReader.withOpenDbSync((orchDb, orchSchema) => {
+                        if (!hasRequiredOrchestrationIndexes(orchSchema)) {
+                          runLineageExclusion()
+                          return
+                        }
+                        const parentMemo = new Map<
+                          string,
+                          ReturnType<typeof readParentDispatch>
+                        >()
+                        const getOrchParent = (
+                          sid: string,
+                          mode: 'ancestor' | 'descendant'
+                        ): string | null => {
+                          let dispatch = parentMemo.get(sid)
+                          if (dispatch === undefined) {
+                            dispatch = readParentDispatch(orchDb, sid, orchSchema)
+                            parentMemo.set(sid, dispatch)
+                          }
+                          if (!dispatch || dispatch.worktreeId !== wsId) {
+                            return null
+                          }
+                          const parentId = dispatch.creatorSessionId
+                          if (mode === 'ancestor') {
+                            return checkSessionWorkspace(
+                              dbCtx,
+                              parentId,
+                              wsId,
+                              recordWorkspaceMemo,
+                              chatWorkspaceMemo
+                            ) === 'match'
+                              ? parentId
+                              : null
+                          }
+                          const childStatus = checkSessionWorkspace(
+                            dbCtx,
+                            sid,
+                            wsId,
+                            recordWorkspaceMemo,
+                            chatWorkspaceMemo
+                          )
+                          if (childStatus === 'conflict') {
+                            return null
+                          }
+                          const parentStatus = checkSessionWorkspace(
+                            dbCtx,
+                            parentId,
+                            wsId,
+                            recordWorkspaceMemo,
+                            chatWorkspaceMemo
+                          )
+                          return parentStatus === 'conflict' ? null : parentId
+                        }
+                        runLineageExclusion(getOrchParent)
+                      })
+                      if (!opened.ok) {
+                        runLineageExclusion()
+                      }
+                    } else {
+                      runLineageExclusion()
                     }
                   } catch {
                     // Best-effort PK lineage walk; keep display-tree lineage fallback.
@@ -802,7 +890,10 @@ export function createTasksAndThreadsCollector(
                     resolvedNativeSessions
                   }
                 },
-                { cacheTag: `combined:${candidateSig}:${orchFp}`, force: ctx.manual }
+                {
+                  cacheTag: `combined:${candidateSig}:${orchFp}:${workspacePathSig}`,
+                  force: ctx.manual
+                }
               )
 
               if (!cycle.ok) {
@@ -890,9 +981,14 @@ export function createTasksAndThreadsCollector(
         }
       }
 
-      // Overlay live states from `agents.list` onto forked session nodes in Thread Tree.
+      // Overlay live states from `agents.list` FIRST, then apply the 40-node active-first
+      // display budget so a `waiting`/`working` older child is never dropped before overlay.
       const sessionStates = buildSessionStateMap(rawAgents, resolvedByNativeId)
-      threadTree = overlayStatesOnTree(threadTree, sessionStates)
+      threadTree = applyLiveStatesAndBudgetOnTree(
+        threadTree,
+        sessionStates,
+        useSharedDb && options.sessionDbReader !== undefined
+      )
 
       // Strict sibling filtering: combine PK-walked lineage exclusion with display-tree lineage.
       const lineageIds = new Set<string>(collectLineageSessionIds(threadTree))

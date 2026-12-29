@@ -25,6 +25,7 @@ export const MAX_FORK_INDEX_ROWS = 200
 export const MAX_FORK_INDEX_PAYLOAD_BYTES = 512 * 1024
 export const FORK_INDEX_REFRESH_MS = 30_000
 export const MAX_TREE_NODES = 40
+export const MAX_UNBUDGETED_TREE_NODES = 200
 
 const MAX_RECORD_LOOKUP_BYTES = 128 * 1024
 const MAX_SUBAGENT_NAME_ROWS = 200
@@ -77,12 +78,23 @@ export interface ForkReverseIndexSnapshot {
 
 export type WorkspaceMatchStatus = 'match' | 'conflict' | 'unknown'
 
+export interface WorkspaceLookupResult {
+  readonly workspaceId: string | null
+  readonly unreadable: boolean
+}
+
+export interface CurrentWorkspaceResolution {
+  readonly workspaceId: string | null
+  readonly conflicted: boolean
+}
+
 export interface ThreadTreeQueryOptions {
   readonly sessionStates?: ReadonlyMap<string, SideChatState>
   readonly forkIndexCache?: ForkReverseIndexCache
   readonly maxForkRows?: number
   readonly maxDepth?: number
   readonly maxTreeNodes?: number
+  readonly skipNodeBudget?: boolean
   readonly currentTitle?: string
   readonly currentWorkspaceId?: string | null
   readonly force?: boolean
@@ -246,7 +258,47 @@ export function readSessionRecordById(
   }
 }
 
-function readChatStateWorkspaceId(db: SqliteDatabaseLike, sessionId: string): string | null {
+function readRecordWorkspaceId(
+  db: SqliteDatabaseLike,
+  sessionId: string
+): WorkspaceLookupResult {
+  try {
+    const res = queryBoundedRows<{
+      valid_json?: unknown
+      ws?: unknown
+    }>(
+      db,
+      `SELECT
+         json_valid(record_json) AS valid_json,
+         CASE WHEN json_valid(record_json)
+           THEN json_extract(record_json, '$.location.workspaceId')
+           ELSE NULL
+         END AS ws
+       FROM agent_session_records
+       WHERE session_id = ?`,
+      [sessionId],
+      { maxRows: 1, maxPayloadBytes: 4 * 1024 }
+    )
+    if (res.truncated) {
+      return { workspaceId: null, unreadable: true }
+    }
+    const row = res.rows[0]
+    if (!row) {
+      return { workspaceId: null, unreadable: false }
+    }
+    if (row.valid_json !== 1 && row.valid_json !== true) {
+      return { workspaceId: null, unreadable: true }
+    }
+    return { workspaceId: asNonEmptyString(row.ws), unreadable: false }
+  } catch {
+    return { workspaceId: null, unreadable: true }
+  }
+}
+
+function readChatStateWorkspaceId(
+  db: SqliteDatabaseLike,
+  sessionId: string
+): WorkspaceLookupResult {
   try {
     const res = queryBoundedRows<{ workspace_id?: unknown }>(
       db,
@@ -254,53 +306,81 @@ function readChatStateWorkspaceId(db: SqliteDatabaseLike, sessionId: string): st
       [sessionId],
       { maxRows: 1, maxPayloadBytes: 4 * 1024 }
     )
-    return asNonEmptyString(res.rows[0]?.workspace_id)
+    if (res.truncated) {
+      return { workspaceId: null, unreadable: true }
+    }
+    return { workspaceId: asNonEmptyString(res.rows[0]?.workspace_id), unreadable: false }
   } catch {
-    return null
+    return { workspaceId: null, unreadable: true }
+  }
+}
+
+/**
+ * Resolves the canonical current workspace ID by reading BOTH
+ * `journal_chat_state.workspace_id` (independent of `context_boundary`) and
+ * SQL-projected `agent_session_records.location.workspaceId` (works even for
+ * records > 128 KiB). Distinguishes truly absent (`conflicted: false`) from
+ * disagreeing or unreadable sources (`conflicted: true`).
+ */
+export function resolveCurrentWorkspaceStatus(
+  ctx: SessionDbContext,
+  sessionId: string
+): CurrentWorkspaceResolution {
+  if (!sessionId) {
+    return { workspaceId: null, conflicted: false }
+  }
+
+  let chatRes: WorkspaceLookupResult = { workspaceId: null, unreadable: false }
+  if (ctx.schema.hasChatWorkspaceId) {
+    if (ctx.chatState?.sessionId === sessionId) {
+      chatRes = { workspaceId: asNonEmptyString(ctx.chatState.workspaceId), unreadable: false }
+    } else {
+      chatRes = readChatStateWorkspaceId(ctx.db, sessionId)
+    }
+  }
+
+  const recordRes: WorkspaceLookupResult = ctx.schema.hasSessionRecords
+    ? readRecordWorkspaceId(ctx.db, sessionId)
+    : { workspaceId: null, unreadable: false }
+
+  if (chatRes.unreadable || recordRes.unreadable) {
+    return { workspaceId: null, conflicted: true }
+  }
+  if (chatRes.workspaceId && recordRes.workspaceId && chatRes.workspaceId !== recordRes.workspaceId) {
+    return { workspaceId: null, conflicted: true }
+  }
+  return {
+    workspaceId: chatRes.workspaceId ?? recordRes.workspaceId ?? null,
+    conflicted: false
   }
 }
 
 /**
  * Resolves the canonical current workspace ID by reading BOTH
  * `journal_chat_state.workspace_id` and `agent_session_records.location.workspaceId`.
- * Returns `null` when neither exists OR when the two sources disagree (ambiguous/conflict).
+ * Returns `null` when neither exists OR when sources disagree or cannot be read safely.
  */
 export function resolveCurrentWorkspaceId(
   ctx: SessionDbContext,
   sessionId: string
 ): string | null {
-  if (!sessionId) {
-    return null
-  }
-  const chatWs =
-    ctx.chatState?.sessionId === sessionId
-      ? asNonEmptyString(ctx.chatState.workspaceId)
-      : ctx.schema.hasChatState
-        ? readChatStateWorkspaceId(ctx.db, sessionId)
-        : null
-  const recordWs = ctx.schema.hasSessionRecords
-    ? (readSessionRecordById(ctx.db, sessionId).record?.workspaceId ?? null)
-    : null
-
-  if (chatWs && recordWs && chatWs !== recordWs) {
-    return null
-  }
-  return chatWs ?? recordWs ?? null
+  return resolveCurrentWorkspaceStatus(ctx, sessionId).workspaceId
 }
 
 /**
- * Checks ALL known workspace sources for `sessionId` (`agent_session_records.location.workspaceId`
- * and `journal_chat_state.workspace_id`) against `expectedWorkspaceId`:
- * - `'match'`: at least one source is present AND every present source equals `expectedWorkspaceId`.
- * - `'conflict'`: any present source does not equal `expectedWorkspaceId`.
- * - `'unknown'`: neither source has a workspace ID.
+ * Checks ALL known workspace sources for `sessionId` (SQL-projected
+ * `agent_session_records.location.workspaceId` and `journal_chat_state.workspace_id`)
+ * against `expectedWorkspaceId`:
+ * - `'match'`: all sources are readable, at least one is present, and every present source equals `expectedWorkspaceId`.
+ * - `'conflict'`: any source cannot be safely read (fail-closed) OR does not equal `expectedWorkspaceId`.
+ * - `'unknown'`: all available sources were safely read and none contains a workspace ID.
  */
 export function checkSessionWorkspace(
   ctx: SessionDbContext,
   sessionId: string,
   expectedWorkspaceId: string,
-  recordMemo?: Map<string, ParsedSessionRecord | null>,
-  chatWorkspaceMemo?: Map<string, string | null>
+  recordWorkspaceMemo?: Map<string, WorkspaceLookupResult>,
+  chatWorkspaceMemo?: Map<string, WorkspaceLookupResult>
 ): WorkspaceMatchStatus {
   if (!sessionId || !expectedWorkspaceId) {
     return 'unknown'
@@ -308,31 +388,37 @@ export function checkSessionWorkspace(
   const sources: string[] = []
 
   if (ctx.schema.hasSessionRecords) {
-    let rec: ParsedSessionRecord | null
-    if (recordMemo?.has(sessionId)) {
-      rec = recordMemo.get(sessionId) ?? null
+    let recRes: WorkspaceLookupResult
+    if (recordWorkspaceMemo?.has(sessionId)) {
+      recRes = recordWorkspaceMemo.get(sessionId)!
     } else {
-      rec = readSessionRecordById(ctx.db, sessionId).record
-      recordMemo?.set(sessionId, rec)
+      recRes = readRecordWorkspaceId(ctx.db, sessionId)
+      recordWorkspaceMemo?.set(sessionId, recRes)
     }
-    if (rec?.workspaceId) {
-      sources.push(rec.workspaceId)
+    if (recRes.unreadable) {
+      return 'conflict'
+    }
+    if (recRes.workspaceId) {
+      sources.push(recRes.workspaceId)
     }
   }
 
-  if (ctx.schema.hasChatState) {
-    let chatWs: string | null
+  if (ctx.schema.hasChatWorkspaceId) {
+    let chatRes: WorkspaceLookupResult
     if (chatWorkspaceMemo?.has(sessionId)) {
-      chatWs = chatWorkspaceMemo.get(sessionId) ?? null
+      chatRes = chatWorkspaceMemo.get(sessionId)!
     } else if (ctx.chatState?.sessionId === sessionId) {
-      chatWs = asNonEmptyString(ctx.chatState.workspaceId)
-      chatWorkspaceMemo?.set(sessionId, chatWs)
+      chatRes = { workspaceId: asNonEmptyString(ctx.chatState.workspaceId), unreadable: false }
+      chatWorkspaceMemo?.set(sessionId, chatRes)
     } else {
-      chatWs = readChatStateWorkspaceId(ctx.db, sessionId)
-      chatWorkspaceMemo?.set(sessionId, chatWs)
+      chatRes = readChatStateWorkspaceId(ctx.db, sessionId)
+      chatWorkspaceMemo?.set(sessionId, chatRes)
     }
-    if (chatWs) {
-      sources.push(chatWs)
+    if (chatRes.unreadable) {
+      return 'conflict'
+    }
+    if (chatRes.workspaceId) {
+      sources.push(chatRes.workspaceId)
     }
   }
 
@@ -501,8 +587,8 @@ function walkAncestors(
   maxDepth: number,
   fallbackCurrentTitle?: string,
   currentWorkspaceId?: string | null,
-  recordMemo?: Map<string, ParsedSessionRecord | null>,
-  chatWorkspaceMemo?: Map<string, string | null>
+  recordWorkspaceMemo?: Map<string, WorkspaceLookupResult>,
+  chatWorkspaceMemo?: Map<string, WorkspaceLookupResult>
 ): AncestorWalkResult {
   const reasons: string[] = []
   let truncated = false
@@ -520,7 +606,6 @@ function walkAncestors(
   const reversed: { readonly sessionId: string; readonly title: string }[] = []
 
   const currentLookup = readSessionRecordById(ctx.db, sessionId)
-  recordMemo?.set(sessionId, currentLookup.record)
   if (currentLookup.truncated) {
     truncated = true
     addReason(reasons, 'Session record lookup truncated')
@@ -556,7 +641,6 @@ function walkAncestors(
 
     visited.add(nextParentId)
     const parentLookup = readSessionRecordById(ctx.db, nextParentId)
-    recordMemo?.set(nextParentId, parentLookup.record)
     if (parentLookup.truncated) {
       truncated = true
       addReason(reasons, 'Session record lookup truncated')
@@ -568,7 +652,7 @@ function walkAncestors(
         ctx,
         nextParentId,
         currentWorkspaceId,
-        recordMemo,
+        recordWorkspaceMemo,
         chatWorkspaceMemo
       )
       if (wsStatus !== 'match') {
@@ -898,6 +982,81 @@ function readSubagentTreeNodes(
   return { nodes, truncated, reasons }
 }
 
+export function nodeSubtreeHasActive(node: ThreadTreeNode, remainingDepth = MAX_LINEAGE_DEPTH): boolean {
+  if (node.state === 'working' || node.state === 'waiting') {
+    return true
+  }
+  if (remainingDepth <= 0) {
+    return false
+  }
+  return node.children.some((child) => nodeSubtreeHasActive(child, remainingDepth - 1))
+}
+
+export function allocateNodeBudgetActiveFirst(
+  children: readonly ThreadTreeNode[],
+  maxTotalNodes: number
+): { readonly children: readonly ThreadTreeNode[]; readonly truncated: boolean } {
+  const budget = { count: Math.max(0, maxTotalNodes - 1) }
+  let truncated = false
+
+  const admitted = new Set<ThreadTreeNode>()
+  const activePriorityList: ThreadTreeNode[] = []
+  const inactivePriorityList: ThreadTreeNode[] = []
+
+  const collectPriority = (nodes: readonly ThreadTreeNode[], depth: number): void => {
+    if (depth > MAX_LINEAGE_DEPTH) {
+      return
+    }
+    for (const node of nodes) {
+      if (nodeSubtreeHasActive(node)) {
+        activePriorityList.push(node)
+      } else {
+        inactivePriorityList.push(node)
+      }
+      collectPriority(node.children, depth + 1)
+    }
+  }
+  collectPriority(children, 1)
+
+  for (const node of activePriorityList) {
+    if (budget.count <= 0) {
+      truncated = true
+      break
+    }
+    budget.count -= 1
+    admitted.add(node)
+  }
+
+  for (const node of inactivePriorityList) {
+    if (budget.count <= 0) {
+      truncated = true
+      break
+    }
+    budget.count -= 1
+    admitted.add(node)
+  }
+
+  const prune = (nodes: readonly ThreadTreeNode[]): ThreadTreeNode[] => {
+    const out: ThreadTreeNode[] = []
+    for (const node of nodes) {
+      if (!admitted.has(node)) {
+        truncated = true
+        continue
+      }
+      out.push({
+        ...node,
+        children: prune(node.children)
+      })
+    }
+    return out
+  }
+
+  return {
+    children: prune(children),
+    truncated
+  }
+}
+
 function expandForkedChildren(
   ctx: SessionDbContext,
   parentSessionId: string,
@@ -909,8 +1068,8 @@ function expandForkedChildren(
   sessionStates: ReadonlyMap<string, SideChatState> | undefined,
   reasons: string[],
   currentWorkspaceId?: string | null,
-  recordMemo?: Map<string, ParsedSessionRecord | null>,
-  chatWorkspaceMemo?: Map<string, string | null>
+  recordWorkspaceMemo?: Map<string, WorkspaceLookupResult>,
+  chatWorkspaceMemo?: Map<string, WorkspaceLookupResult>
 ): { readonly nodes: readonly ThreadTreeNode[]; readonly truncated: boolean } {
   if (currentWorkspaceId === null) {
     return { nodes: [], truncated: false }
@@ -933,7 +1092,7 @@ function expandForkedChildren(
         ctx,
         child.sessionId,
         currentWorkspaceId,
-        recordMemo,
+        recordWorkspaceMemo,
         chatWorkspaceMemo
       )
       if (wsStatus !== 'match') {
@@ -964,7 +1123,7 @@ function expandForkedChildren(
       sessionStates,
       reasons,
       currentWorkspaceId,
-      recordMemo,
+      recordWorkspaceMemo,
       chatWorkspaceMemo
     )
     if (nested.truncated) {
@@ -1025,8 +1184,8 @@ export function extractThreadTreeFromSessionDb(
   const maxTreeNodes = Math.max(1, Math.floor(options.maxTreeNodes ?? MAX_TREE_NODES))
   const reasons: string[] = []
   let truncated = false
-  const recordMemo = new Map<string, ParsedSessionRecord | null>()
-  const chatWorkspaceMemo = new Map<string, string | null>()
+  const recordWorkspaceMemo = new Map<string, WorkspaceLookupResult>()
+  const chatWorkspaceMemo = new Map<string, WorkspaceLookupResult>()
 
   const ancestorResult = walkAncestors(
     ctx,
@@ -1034,7 +1193,7 @@ export function extractThreadTreeFromSessionDb(
     maxDepth,
     options.currentTitle,
     options.currentWorkspaceId,
-    recordMemo,
+    recordWorkspaceMemo,
     chatWorkspaceMemo
   )
   if (ancestorResult.truncated) {
@@ -1063,7 +1222,12 @@ export function extractThreadTreeFromSessionDb(
     visitedSessions.add(ancestor.sessionId)
   }
 
-  const remainingNodeBudget = { count: Math.max(0, maxTreeNodes - 1) }
+  // Gather up to MAX_UNBUDGETED_TREE_NODES forked sessions before active-first display budgeting
+  // so active/waiting forked children are never dropped ahead of completed/unknown ones.
+  // Subagent nodes already carry their own per-block state from journal_items and allocate
+  // newest-first within maxTreeNodes - 1.
+  const forkedNodeBudget = { count: Math.max(0, Math.max(maxTreeNodes, MAX_UNBUDGETED_TREE_NODES) - 1) }
+  const subagentNodeBudget = { count: Math.max(0, maxTreeNodes - 1) }
   const maxDescendantDepth = Math.min(maxDepth, currentDepth + MAX_DESCENDANT_NEST_DEPTH)
 
   const forkedRes = expandForkedChildren(
@@ -1073,11 +1237,11 @@ export function extractThreadTreeFromSessionDb(
     maxDescendantDepth,
     forkIndex,
     visitedSessions,
-    remainingNodeBudget,
+    forkedNodeBudget,
     options.sessionStates,
     reasons,
     options.currentWorkspaceId,
-    recordMemo,
+    recordWorkspaceMemo,
     chatWorkspaceMemo
   )
   if (forkedRes.truncated) {
@@ -1089,7 +1253,7 @@ export function extractThreadTreeFromSessionDb(
     sessionId,
     currentDepth,
     maxDescendantDepth,
-    remainingNodeBudget
+    subagentNodeBudget
   )
   if (subagentRes.truncated) {
     truncated = true
@@ -1098,7 +1262,15 @@ export function extractThreadTreeFromSessionDb(
     }
   }
 
-  const children = [...forkedRes.nodes, ...subagentRes.nodes]
+  let children: readonly ThreadTreeNode[] = [...forkedRes.nodes, ...subagentRes.nodes]
+  if (!options.skipNodeBudget) {
+    const budgeted = allocateNodeBudgetActiveFirst(children, maxTreeNodes)
+    children = budgeted.children
+    if (budgeted.truncated) {
+      truncated = true
+      addReason(reasons, 'Tree node budget exceeded')
+    }
+  }
   if (
     ancestorResult.ancestors.length === 0 &&
     children.length === 0 &&
@@ -1162,6 +1334,7 @@ export async function collectThreadTree(
         maxForkRows: options.maxForkRows,
         maxDepth: options.maxDepth,
         maxTreeNodes: options.maxTreeNodes,
+        skipNodeBudget: true,
         currentTitle: options.currentTitle,
         currentWorkspaceId: options.currentWorkspaceId,
         force: options.force
@@ -1176,10 +1349,36 @@ export async function collectThreadTree(
     return null
   }
 
-  if (options.sessionStates) {
-    return overlaySessionStates(cycleResult.value, options.sessionStates)
+  const overlaid = options.sessionStates
+    ? overlaySessionStates(cycleResult.value, options.sessionStates)
+    : cycleResult.value
+  if (options.skipNodeBudget) {
+    return overlaid
   }
-  return cycleResult.value
+  const maxTreeNodes = Math.max(1, Math.floor(options.maxTreeNodes ?? MAX_TREE_NODES))
+  const budgeted = allocateNodeBudgetActiveFirst(overlaid.current.children, maxTreeNodes)
+  if (!budgeted.truncated) {
+    return {
+      ...overlaid,
+      current: {
+        ...overlaid.current,
+        children: budgeted.children
+      }
+    }
+  }
+  const existingReasons = overlaid.incompleteReason
+    ? overlaid.incompleteReason.split('; ').filter(Boolean)
+    : []
+  addReason(existingReasons, 'Tree node budget exceeded')
+  return {
+    ...overlaid,
+    current: {
+      ...overlaid.current,
+      children: budgeted.children
+    },
+    truncated: true,
+    incompleteReason: existingReasons.join('; ')
+  }
 }
 
 /**
@@ -1272,22 +1471,28 @@ export function findLineageExcludedSessionIds(
   candidateSessionIds: readonly string[],
   maxDepth: number = MAX_LINEAGE_DEPTH,
   nativeToOrcaMap?: ReadonlyMap<string, readonly string[]>,
-  currentWorkspaceId?: string | null
+  currentWorkspaceId?: string | null,
+  extraParentLookup?: (sessionId: string, mode: 'ancestor' | 'descendant') => string | null
 ): ReadonlySet<string> {
   const excluded = new Set<string>()
   if (!currentSessionId) {
     return excluded
   }
   excluded.add(currentSessionId)
-  if (!ctx.schema.hasSessionRecords) {
+  if (!ctx.schema.hasSessionRecords && !extraParentLookup) {
     return excluded
   }
 
   const recordMemo = new Map<string, ParsedSessionRecord | null>()
-  const chatWorkspaceMemo = new Map<string, string | null>()
+  const recordWorkspaceMemo = new Map<string, WorkspaceLookupResult>()
+  const chatWorkspaceMemo = new Map<string, WorkspaceLookupResult>()
   const lookupRecord = (sid: string): ParsedSessionRecord | null => {
     if (recordMemo.has(sid)) {
       return recordMemo.get(sid) ?? null
+    }
+    if (!ctx.schema.hasSessionRecords) {
+      recordMemo.set(sid, null)
+      return null
     }
     const res = readSessionRecordById(ctx.db, sid)
     recordMemo.set(sid, res.record)
@@ -1299,8 +1504,13 @@ export function findLineageExcludedSessionIds(
       return true
     }
     return (
-      checkSessionWorkspace(ctx, sid, currentWorkspaceId, recordMemo, chatWorkspaceMemo) ===
-      'match'
+      checkSessionWorkspace(
+        ctx,
+        sid,
+        currentWorkspaceId,
+        recordWorkspaceMemo,
+        chatWorkspaceMemo
+      ) === 'match'
     )
   }
 
@@ -1314,25 +1524,49 @@ export function findLineageExcludedSessionIds(
     }
   }
 
-  // 1. Exclude currentSessionId (and its native IDs) plus all confirmed same-workspace ancestors.
+  // 1. Exclude currentSessionId (and its native IDs) plus all confirmed same-workspace ancestors
+  // reachable via any mix of forkedFrom and orchestration.db upward edges.
   excludeWithNativeIds(currentSessionId)
   if (currentWorkspaceId === null) {
     return excluded
   }
-  let cursor = lookupRecord(currentSessionId)?.parentSessionId ?? null
-  let hops = 0
-  while (cursor && !excluded.has(cursor) && hops < maxDepth) {
-    if (!isPeerMatch(cursor)) {
-      break
+
+  const ancestorQueue: Array<{ readonly sid: string; readonly depth: number }> = [
+    { sid: currentSessionId, depth: 0 }
+  ]
+  const visitedAncestors = new Set<string>([currentSessionId])
+  while (ancestorQueue.length > 0 && visitedAncestors.size < 64) {
+    const next = ancestorQueue.shift()!
+    if (next.depth >= maxDepth) {
+      continue
     }
-    excludeWithNativeIds(cursor)
-    cursor = lookupRecord(cursor)?.parentSessionId ?? null
-    hops += 1
+    const nextParents: string[] = []
+    const forkedParent = lookupRecord(next.sid)?.parentSessionId ?? null
+    if (
+      forkedParent &&
+      (next.sid === currentSessionId || isPeerMatch(next.sid)) &&
+      isPeerMatch(forkedParent)
+    ) {
+      nextParents.push(forkedParent)
+    }
+    const orchParent = extraParentLookup?.(next.sid, 'ancestor') ?? null
+    if (orchParent) {
+      nextParents.push(orchParent)
+    }
+    for (const parentId of nextParents) {
+      if (visitedAncestors.has(parentId)) {
+        continue
+      }
+      visitedAncestors.add(parentId)
+      excludeWithNativeIds(parentId)
+      ancestorQueue.push({ sid: parentId, depth: next.depth + 1 })
+    }
   }
 
   // 2. For each candidate from agents.list (max 50), resolve ALL matching Orca session IDs
-  // (handling non-unique adopted_native_id collisions), then walk each candidate's parent
-  // chain; if any match belongs to currentSessionId's lineage, exclude both IDs.
+  // (handling non-unique adopted_native_id collisions), then walk each candidate's mixed
+  // parent chains (forkedFrom + orchestration.db); if any path reaches currentSessionId,
+  // exclude both IDs.
   for (const rawCandidate of candidateSessionIds) {
     const candidate = asNonEmptyString(rawCandidate)
     if (!candidate || excluded.has(candidate)) {
@@ -1346,26 +1580,57 @@ export function findLineageExcludedSessionIds(
         excluded.add(candidate)
         break
       }
-      if (!isPeerMatch(resolvedOrcaId)) {
-        continue
-      }
       const seen = new Set<string>([resolvedOrcaId])
-      let p = lookupRecord(resolvedOrcaId)?.parentSessionId ?? null
-      let depth = 0
+      const walkQueue: Array<{ readonly sid: string; readonly depth: number }> = [
+        { sid: resolvedOrcaId, depth: 0 }
+      ]
       let matchedLineage = false
-      while (p && depth < maxDepth) {
-        if (p === currentSessionId) {
-          excluded.add(candidate)
-          excludeWithNativeIds(resolvedOrcaId)
-          matchedLineage = true
+
+      while (walkQueue.length > 0 && seen.size < 64) {
+        const current = walkQueue.shift()!
+        if (current.depth >= maxDepth) {
+          continue
+        }
+        const candidateParents: string[] = []
+        if (isPeerMatch(current.sid)) {
+          const forkedParent = lookupRecord(current.sid)?.parentSessionId ?? null
+          if (
+            forkedParent &&
+            (forkedParent === currentSessionId ||
+              isPeerMatch(forkedParent) ||
+              (typeof currentWorkspaceId === 'string' &&
+                checkSessionWorkspace(
+                  ctx,
+                  forkedParent,
+                  currentWorkspaceId,
+                  recordWorkspaceMemo,
+                  chatWorkspaceMemo
+                ) === 'unknown' &&
+                extraParentLookup?.(forkedParent, 'descendant') !== null))
+          ) {
+            candidateParents.push(forkedParent)
+          }
+        }
+        const orchParent = extraParentLookup?.(current.sid, 'descendant') ?? null
+        if (orchParent) {
+          candidateParents.push(orchParent)
+        }
+
+        for (const p of candidateParents) {
+          if (p === currentSessionId) {
+            excluded.add(candidate)
+            excludeWithNativeIds(resolvedOrcaId)
+            matchedLineage = true
+            break
+          }
+          if (!seen.has(p)) {
+            seen.add(p)
+            walkQueue.push({ sid: p, depth: current.depth + 1 })
+          }
+        }
+        if (matchedLineage) {
           break
         }
-        if (seen.has(p) || !isPeerMatch(p)) {
-          break
-        }
-        seen.add(p)
-        p = lookupRecord(p)?.parentSessionId ?? null
-        depth += 1
       }
       if (matchedLineage) {
         break

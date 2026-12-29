@@ -811,6 +811,32 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
 
       // Drop required indexes -> readers MUST silently return empty/null without throwing or scanning.
       db.exec('DROP INDEX idx_dispatch_creator_orca_session_id')
+      const missingCreatorSchema = probeOrchestrationDbSchema(db)
+      assert.equal(missingCreatorSchema.hasCreatorIndex, false)
+      assert.equal(missingCreatorSchema.hasAssigneeIndex, true)
+      // Insert a parent row to verify missing ONE required index returns completely empty lineage (no partial results).
+      db.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?, ?)').run(
+        'd-partial',
+        null,
+        'sess-parent',
+        'sess-worker',
+        'dispatched',
+        null
+      )
+      db.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-partial',
+        'ws-alpha',
+        'ready'
+      )
+      const partialReader = new OrchestrationDbReader({ dbPath: orchPath })
+      const partialLineage = await partialReader.readLineage(
+        'sess-worker',
+        'ws-alpha',
+        () => 'match'
+      )
+      assert.equal(partialLineage.ancestors.length, 0)
+      assert.equal(partialLineage.childrenByParent.size, 0)
+
       db.exec('DROP INDEX idx_dispatch_assignee_orca_session_id')
       const degradedSchema = probeOrchestrationDbSchema(db)
       assert.equal(degradedSchema.hasCreatorIndex, false)
@@ -1140,6 +1166,89 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
     } finally {
       sdb.close()
       odb.close()
+    }
+  })
+
+  it('catches workspace conflicts on >128 KiB records, malformed JSON, and journal_chat_state without context_boundary, and retains waiting forked child beyond 40 nodes', async () => {
+    const dir = makeTempDir('strict-ws-oversized-schema-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const db = new DatabaseSync(dbPath)
+    try {
+      // Schema intentionally omits `context_boundary` and `epoch` on journal_chat_state!
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT NOT NULL
+        );
+      `)
+      db.prepare('INSERT INTO journal_chat_state VALUES (?, ?)').run('sess-cur', 'ws-alpha')
+      db.prepare('INSERT INTO journal_chat_state VALUES (?, ?)').run('sess-no-cb-conflict', 'ws-beta')
+
+      db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-cur',
+        JSON.stringify({ conversationName: 'Current', location: { workspaceId: 'ws-alpha' } })
+      )
+      // > 140 KiB record_json with conflicting workspaceId 'ws-beta'
+      db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-huge-conflict',
+        JSON.stringify({
+          conversationName: 'Huge Conflict',
+          padding: 'x'.repeat(145 * 1024),
+          location: { workspaceId: 'ws-beta' }
+        })
+      )
+      // Malformed JSON record -> must fail closed as 'conflict'
+      db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-corrupt',
+        '{not-valid-json'
+      )
+
+      // 50 forked children in ws-alpha where oldest (#1) is marked 'waiting' via live sessionStates!
+      for (let i = 1; i <= 50; i += 1) {
+        db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+          `sess-fork-${i}`,
+          JSON.stringify({
+            conversationName: `Fork ${i}`,
+            location: { workspaceId: 'ws-alpha' },
+            forkedFrom: { sessionId: 'sess-cur' }
+          })
+        )
+      }
+
+      const reader = new SessionDbReader({ dbPath })
+      const checkRes = await reader.readSessionCycle(
+        'sess-cur',
+        (ctx) => {
+          assert.equal(ctx.schema.hasChatState, false)
+          assert.equal(ctx.schema.hasChatWorkspaceId, true)
+          assert.equal(resolveCurrentWorkspaceId(ctx, 'sess-cur'), 'ws-alpha')
+          assert.equal(checkSessionWorkspace(ctx, 'sess-huge-conflict', 'ws-alpha'), 'conflict')
+          assert.equal(checkSessionWorkspace(ctx, 'sess-no-cb-conflict', 'ws-alpha'), 'conflict')
+          assert.equal(checkSessionWorkspace(ctx, 'sess-corrupt', 'ws-alpha'), 'conflict')
+          return true
+        },
+        { force: true }
+      )
+      assert.equal(checkRes.ok, true)
+
+      const states = new Map<string, 'working' | 'waiting' | 'done'>([['sess-fork-1', 'waiting']])
+      const tree = await collectThreadTree(reader, 'sess-cur', {
+        currentWorkspaceId: 'ws-alpha',
+        sessionStates: states
+      })
+      assert.ok(tree)
+      assert.equal(tree.truncated, true)
+      assert.equal(tree.current.children.length, 39)
+      const waitingFork = tree.current.children.find((c) => c.sessionId === 'sess-fork-1')
+      assert.ok(waitingFork)
+      assert.equal(waitingFork.state, 'waiting')
+    } finally {
+      db.close()
     }
   })
 })

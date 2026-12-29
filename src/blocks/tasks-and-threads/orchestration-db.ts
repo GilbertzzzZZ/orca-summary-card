@@ -89,7 +89,7 @@ export interface OrchestrationChildDispatch {
 export interface OrchestrationChildNode {
   readonly sessionId: string
   readonly title: string
-  readonly state: SideChatState
+  readonly state: SideChatState | 'unknown'
   readonly isActive: boolean
   readonly seqRowid: number
 }
@@ -103,6 +103,16 @@ export interface OrchestrationLineageResult {
   readonly transientError?: boolean
 }
 
+export interface MixedForkedParentRef {
+  readonly sessionId: string
+  readonly title: string | null
+}
+
+export interface MixedForkedChildRef {
+  readonly sessionId: string
+  readonly title: string
+}
+
 export interface OrchestrationLineageOptions {
   readonly maxDepth?: number
   readonly maxDescendantNestDepth?: number
@@ -110,6 +120,8 @@ export interface OrchestrationLineageOptions {
   readonly force?: boolean
   readonly cacheTag?: string
   readonly resolveTitle?: (sessionId: string) => string | null
+  readonly getForkedParent?: (sessionId: string) => MixedForkedParentRef | null
+  readonly getForkedChildren?: (sessionId: string) => readonly MixedForkedChildRef[]
 }
 
 export interface OrchestrationDbReaderOptions {
@@ -474,6 +486,98 @@ export function readChildDispatches(
   return { rows, truncated, rejectedAssigneeIds }
 }
 
+export function hasRequiredOrchestrationIndexes(schema: OrchestrationDbSchema): boolean {
+  return (
+    schema.hasDispatchContexts &&
+    schema.hasWorkerDispatches &&
+    schema.hasCreatorIndex &&
+    schema.hasAssigneeIndex
+  )
+}
+
+function normalizeWorkspacePath(workspacePath: string): string | null {
+  const trimmed = workspacePath.trim()
+  if (!trimmed) {
+    return null
+  }
+  if (trimmed === '/') {
+    return '/'
+  }
+  const stripped = trimmed.replace(/\/+$/, '')
+  return stripped.length > 0 ? stripped : '/'
+}
+
+function matchesWorkspacePathSuffix(worktreeId: string, normalizedPath: string): boolean {
+  const trimmed = worktreeId.trim()
+  if (!trimmed) {
+    return false
+  }
+  return trimmed === normalizedPath || trimmed.endsWith(`::${normalizedPath}`)
+}
+
+/**
+ * Fallback canonical workspace resolution when `agent-session-domain.db` has no
+ * workspace ID recorded for `sessionId` (and no conflict): inspects `sessionId`'s
+ * indexed dispatch rows in `orchestration.db` and returns the unique `worktree_id`
+ * whose suffix matches `::${workspacePath}` (or exact `workspacePath`).
+ * Returns `null` when absent, ambiguous, or required indexes are missing.
+ */
+export function resolveWorkspaceIdByPath(
+  db: SqliteDatabaseLike,
+  sessionId: string,
+  workspacePath: string,
+  schema: OrchestrationDbSchema
+): string | null {
+  if (!sessionId || !hasRequiredOrchestrationIndexes(schema)) {
+    return null
+  }
+  const normPath = normalizeWorkspacePath(workspacePath)
+  if (!normPath) {
+    return null
+  }
+
+  const matchedWorktrees = new Set<string>()
+  try {
+    const assigneeRes = queryBoundedRows<{ worktree_id?: unknown }>(
+      db,
+      `SELECT wd.worktree_id
+       FROM dispatch_contexts dc INDEXED BY ${IDX_ASSIGNEE}
+       LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
+       WHERE dc.assignee_orca_session_id = ?
+       ORDER BY dc.rowid DESC
+       LIMIT ${MAX_ORCH_PARENT_CANDIDATES}`,
+      [sessionId],
+      { maxRows: MAX_ORCH_PARENT_CANDIDATES, maxPayloadBytes: 32 * 1024 }
+    )
+    for (const row of assigneeRes.rows) {
+      const wt = asNonEmptyString(row.worktree_id)
+      if (!wt) {
+        continue
+      }
+      if (matchesWorkspacePathSuffix(wt, normPath)) {
+        matchedWorktrees.add(wt)
+      } else {
+        // Conflicting assignee worktree for the current session -> do not guess.
+        return null
+      }
+    }
+  } catch {
+    return null
+  }
+
+  const childRes = readChildDispatches(db, sessionId, schema)
+  for (const row of childRes.rows) {
+    if (row.worktreeId && matchesWorkspacePathSuffix(row.worktreeId, normPath)) {
+      matchedWorktrees.add(row.worktreeId)
+    }
+  }
+
+  if (matchedWorktrees.size !== 1) {
+    return null
+  }
+  return matchedWorktrees.values().next().value ?? null
+}
+
 function computeLineageFromOpenDb(
   db: SqliteDatabaseLike,
   sessionId: string,
@@ -482,7 +586,7 @@ function computeLineageFromOpenDb(
   options: OrchestrationLineageOptions
 ): OrchestrationLineageResult {
   const schema = probeOrchestrationDbSchema(db)
-  if (!schema.hasDispatchContexts || !schema.hasWorkerDispatches) {
+  if (!hasRequiredOrchestrationIndexes(schema)) {
     return emptyLineage()
   }
 
@@ -499,48 +603,66 @@ function computeLineageFromOpenDb(
   let truncated = false
   const allLineageSessionIds = new Set<string>()
 
-  // 1. Upward parent walk: requires current row's worktree_id === currentWorkspaceId AND parent match.
+  const resolveNextUpwardParent = (
+    cursor: string
+  ): { readonly sessionId: string; readonly title: string } | null => {
+    const parentDispatch = readParentDispatch(db, cursor, schema)
+    if (
+      parentDispatch &&
+      parentDispatch.worktreeId === currentWorkspaceId &&
+      isSessionInWorkspace(parentDispatch.creatorSessionId) === 'match'
+    ) {
+      const resolvedTitle = options.resolveTitle?.(parentDispatch.creatorSessionId)
+      return {
+        sessionId: parentDispatch.creatorSessionId,
+        title: resolvedTitle
+          ? clampTitle(resolvedTitle)
+          : clampTitle(parentDispatch.creatorSessionId)
+      }
+    }
+
+    if (options.getForkedParent) {
+      const forkedParent = options.getForkedParent(cursor)
+      if (
+        forkedParent &&
+        (cursor === sessionId || isSessionInWorkspace(cursor) === 'match') &&
+        isSessionInWorkspace(forkedParent.sessionId) === 'match'
+      ) {
+        const resolvedTitle =
+          forkedParent.title ?? options.resolveTitle?.(forkedParent.sessionId) ?? null
+        return {
+          sessionId: forkedParent.sessionId,
+          title: resolvedTitle ? clampTitle(resolvedTitle) : clampTitle(forkedParent.sessionId)
+        }
+      }
+    }
+    return null
+  }
+
+  // 1. Unified upward parent walk across orchestration.db AND forkedFrom edges
+  // (strictly same-workspace: stops immediately on unknown or conflicting workspace).
   const ancestorsReversed: { readonly sessionId: string; readonly title: string }[] = []
   const visitedAncestors = new Set<string>([sessionId])
-  if (schema.hasAssigneeIndex) {
+  {
     let cursor = sessionId
     while (ancestorsReversed.length < maxDepth - 1) {
-      const parentDispatch = readParentDispatch(db, cursor, schema)
-      if (!parentDispatch) {
+      const nextParent = resolveNextUpwardParent(cursor)
+      if (!nextParent) {
         break
       }
-      if (parentDispatch.worktreeId !== currentWorkspaceId) {
-        // Cross-workspace or missing worktree_id stops upward traversal immediately.
-        break
-      }
-      const parentId = parentDispatch.creatorSessionId
-      if (visitedAncestors.has(parentId)) {
+      if (visitedAncestors.has(nextParent.sessionId)) {
         truncated = true
         addReason(reasons, 'Orchestration lineage cycle detected')
         break
       }
-      const parentWsMatch = isSessionInWorkspace(parentId)
-      if (parentWsMatch !== 'match') {
-        // Upward edge strictly requires confirmed matching workspace ('match').
-        break
-      }
-      visitedAncestors.add(parentId)
-      allLineageSessionIds.add(parentId)
-      const resolvedTitle = options.resolveTitle?.(parentId)
-      ancestorsReversed.push({
-        sessionId: parentId,
-        title: resolvedTitle ? clampTitle(resolvedTitle) : clampTitle(parentId)
-      })
-      cursor = parentId
+      visitedAncestors.add(nextParent.sessionId)
+      allLineageSessionIds.add(nextParent.sessionId)
+      ancestorsReversed.push(nextParent)
+      cursor = nextParent.sessionId
     }
     if (ancestorsReversed.length >= maxDepth - 1) {
-      const extra = readParentDispatch(db, cursor, schema)
-      if (
-        extra &&
-        extra.worktreeId === currentWorkspaceId &&
-        !visitedAncestors.has(extra.creatorSessionId) &&
-        isSessionInWorkspace(extra.creatorSessionId) === 'match'
-      ) {
+      const extra = resolveNextUpwardParent(cursor)
+      if (extra && !visitedAncestors.has(extra.sessionId)) {
         truncated = true
         addReason(reasons, 'Orchestration ancestor depth limit reached')
       }
@@ -548,9 +670,10 @@ function computeLineageFromOpenDb(
   }
   const ancestors = ancestorsReversed.reverse()
 
-  // 2. Recursive downward child walk (BFS, active-first, strictly same-workspace).
+  // 2. Unified recursive downward child walk (BFS, active-first, strictly same-workspace)
+  // traversing BOTH orchestration.db dispatches AND forkedFrom children at every confirmed node.
   const childrenByParent = new Map<string, readonly OrchestrationChildNode[]>()
-  if (schema.hasCreatorIndex) {
+  {
     const visited = new Set<string>([sessionId, ...allLineageSessionIds])
     const queue: Array<{ readonly parentId: string; readonly depth: number }> = [
       { parentId: sessionId, depth: 0 }
@@ -571,6 +694,8 @@ function computeLineageFromOpenDb(
       }
 
       const acceptedChildren: OrchestrationChildNode[] = []
+      const acceptedById = new Set<string>()
+
       for (const child of childRes.rows) {
         const childId = child.assigneeSessionId
         if (child.worktreeId !== currentWorkspaceId) {
@@ -595,6 +720,7 @@ function computeLineageFromOpenDb(
 
         visited.add(childId)
         allLineageSessionIds.add(childId)
+        acceptedById.add(childId)
 
         const fallbackTitle = child.hasExplicitTitle
           ? child.title
@@ -609,8 +735,48 @@ function computeLineageFromOpenDb(
 
         if (next.depth + 1 < maxDescendantNestDepth) {
           queue.push({ parentId: childId, depth: next.depth + 1 })
-        } else {
-          // Check if capped level is truncated only when deeper dispatches exist isn't needed unless flagged.
+        }
+      }
+
+      if (options.getForkedChildren) {
+        const forkedChildren = options.getForkedChildren(next.parentId)
+        for (const forked of forkedChildren) {
+          const childId = forked.sessionId
+          if (acceptedById.has(childId)) {
+            continue
+          }
+          // Strict workspace isolation for forkedFrom edges: child MUST explicitly match currentWorkspaceId.
+          if (isSessionInWorkspace(childId) !== 'match') {
+            continue
+          }
+          if (visited.has(childId)) {
+            if (ancestors.some((a) => a.sessionId === childId) || childId === sessionId) {
+              truncated = true
+              addReason(reasons, 'Orchestration lineage cycle detected')
+            }
+            continue
+          }
+          if (visited.size >= maxVisitedNodes) {
+            truncated = true
+            addReason(reasons, 'Orchestration descendant visit limit reached')
+            break
+          }
+
+          visited.add(childId)
+          allLineageSessionIds.add(childId)
+          acceptedById.add(childId)
+
+          acceptedChildren.push({
+            sessionId: childId,
+            title: clampTitle(forked.title),
+            state: 'unknown',
+            isActive: false,
+            seqRowid: 0
+          })
+
+          if (next.depth + 1 < maxDescendantNestDepth) {
+            queue.push({ parentId: childId, depth: next.depth + 1 })
+          }
         }
       }
 
@@ -825,6 +991,60 @@ export class OrchestrationDbReader {
   }
 
   /**
+   * Executes a bounded read-only callback against an open `orchestration.db` using
+   * the warmed synchronous driver. Returns `{ ok: false }` cleanly when the DB or
+   * driver is unavailable or fails to open.
+   */
+  withOpenDbSync<T>(
+    fn: (db: SqliteDatabaseLike, schema: OrchestrationDbSchema) => T
+  ): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly transientError: boolean } {
+    if (!this.cachedDriver) {
+      return { ok: false, transientError: false }
+    }
+    const dbPath = this.resolveDbPath()
+    if (!this.existsSyncFn(dbPath)) {
+      this.cachedEntry = null
+      return { ok: false, transientError: false }
+    }
+    const openTarget = isClosedWalDatabaseFile(dbPath)
+      ? `${pathToFileURL(path.resolve(dbPath)).href}?mode=ro&immutable=1`
+      : dbPath
+    let db: SqliteDatabaseLike | null = null
+    try {
+      db = new this.cachedDriver.DatabaseSync(openTarget, {
+        readOnly: true,
+        timeout: this.timeoutMs
+      })
+      const schema = probeOrchestrationDbSchema(db)
+      return { ok: true, value: fn(db, schema) }
+    } catch {
+      return { ok: false, transientError: true }
+    } finally {
+      if (db) {
+        try {
+          db.close()
+        } catch {
+          // Best-effort close.
+        }
+      }
+    }
+  }
+
+  /**
+   * Resolves canonical `worktree_id` by exact `::${workspacePath}` suffix using
+   * `sessionId`'s indexed rows when `agent-session-domain.db` lacks a workspace ID.
+   */
+  resolveWorkspaceIdByPathSync(sessionId: string, workspacePath: string | null): string | null {
+    if (!sessionId || !workspacePath) {
+      return null
+    }
+    const res = this.withOpenDbSync((db, schema) =>
+      resolveWorkspaceIdByPath(db, sessionId, workspacePath, schema)
+    )
+    return res.ok ? res.value : null
+  }
+
+  /**
    * Synchronous read using a previously warmed driver (`await reader.warmDriver()`).
    * Intended for running inside `SessionDbReader.readSessionCycle` so workspace checks
    * reuse the already-open `agent-session-domain.db` handle without reopening it.
@@ -858,34 +1078,13 @@ export class OrchestrationDbReader {
       return cached
     }
 
-    const openTarget = isClosedWalDatabaseFile(dbPath)
-      ? `${pathToFileURL(path.resolve(dbPath)).href}?mode=ro&immutable=1`
-      : dbPath
-    let db: SqliteDatabaseLike | null = null
-    try {
-      db = new this.cachedDriver.DatabaseSync(openTarget, {
-        readOnly: true,
-        timeout: this.timeoutMs
-      })
-      const value = computeLineageFromOpenDb(
-        db,
-        sessionId,
-        currentWorkspaceId,
-        isSessionInWorkspace,
-        options
-      )
-      this.storeCache(dbPath, sessionId, currentWorkspaceId, cacheTag, preFingerprint, value)
-      return value
-    } catch {
-      return emptyLineage({ transientError: true })
-    } finally {
-      if (db) {
-        try {
-          db.close()
-        } catch {
-          // Best-effort close.
-        }
-      }
+    const opened = this.withOpenDbSync((db) =>
+      computeLineageFromOpenDb(db, sessionId, currentWorkspaceId, isSessionInWorkspace, options)
+    )
+    if (!opened.ok) {
+      return emptyLineage({ transientError: opened.transientError })
     }
+    this.storeCache(dbPath, sessionId, currentWorkspaceId, cacheTag, preFingerprint, opened.value)
+    return opened.value
   }
 }
