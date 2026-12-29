@@ -167,6 +167,13 @@ function makeFakeDocument(): Document {
   } as unknown as Document
 }
 
+function makeFakeDocumentWithNs(): Document {
+  return {
+    createElement: (tag: string) => new FakeElement(tag),
+    createElementNS: (_ns: string, tag: string) => new FakeElement(tag)
+  } as unknown as Document
+}
+
 function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 15))
 }
@@ -404,10 +411,10 @@ describe('issues-and-prs collector', () => {
     assert.equal(res.data?.issues[0]?.commentCount, null)
   })
 
-  it('sorts Issues and PRs by priority and computes unread comment badges', async () => {
+  it('sorts open items before closed/merged and orders each partition by createdAt DESC with updatedAt fallback', async () => {
     const refs: NormalizedReference[] = [
       {
-        id: 'i-closed-thread',
+        id: 'i-closed-new',
         canonicalKey: 'gh:acme/app#issue:1',
         kind: 'issue',
         provider: 'github',
@@ -419,7 +426,7 @@ describe('issues-and-prs collector', () => {
         githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 1 }
       },
       {
-        id: 'i-unread-thread',
+        id: 'i-open-older-created',
         canonicalKey: 'gh:acme/app#issue:2',
         kind: 'issue',
         provider: 'github',
@@ -431,7 +438,7 @@ describe('issues-and-prs collector', () => {
         githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 2 }
       },
       {
-        id: 'i-open-ws',
+        id: 'i-open-newest-created',
         canonicalKey: 'gh:acme/app#issue:3',
         kind: 'issue',
         provider: 'github',
@@ -443,7 +450,7 @@ describe('issues-and-prs collector', () => {
         githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 3 }
       },
       {
-        id: 'i-unread-ws',
+        id: 'i-offline-open',
         canonicalKey: 'gh:acme/app#issue:4',
         kind: 'issue',
         provider: 'github',
@@ -455,7 +462,31 @@ describe('issues-and-prs collector', () => {
         githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 4 }
       },
       {
-        id: 'p-merged-thread',
+        id: 'i-open-tie-a',
+        canonicalKey: 'gh:acme/app#issue:5',
+        kind: 'issue',
+        provider: 'github',
+        number: 5,
+        label: '#5',
+        title: null,
+        url: 'https://github.com/acme/app/issues/5',
+        inCurrentThread: false,
+        githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 5 }
+      },
+      {
+        id: 'i-closed-old',
+        canonicalKey: 'gh:acme/app#issue:6',
+        kind: 'issue',
+        provider: 'github',
+        number: 6,
+        label: '#6',
+        title: null,
+        url: 'https://github.com/acme/app/issues/6',
+        inCurrentThread: false,
+        githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 6 }
+      },
+      {
+        id: 'p-merged-new',
         canonicalKey: 'gh:acme/app#pr:10',
         kind: 'pr',
         provider: 'github',
@@ -467,7 +498,7 @@ describe('issues-and-prs collector', () => {
         githubRef: { owner: 'acme', repo: 'app', kind: 'pr', number: 10 }
       },
       {
-        id: 'p-fail-thread',
+        id: 'p-open-older-created',
         canonicalKey: 'gh:acme/app#pr:11',
         kind: 'pr',
         provider: 'github',
@@ -479,7 +510,7 @@ describe('issues-and-prs collector', () => {
         githubRef: { owner: 'acme', repo: 'app', kind: 'pr', number: 11 }
       },
       {
-        id: 'p-open-ws',
+        id: 'p-draft-newest-created',
         canonicalKey: 'gh:acme/app#pr:12',
         kind: 'pr',
         provider: 'github',
@@ -491,7 +522,7 @@ describe('issues-and-prs collector', () => {
         githubRef: { owner: 'acme', repo: 'app', kind: 'pr', number: 12 }
       },
       {
-        id: 'p-closed-ws',
+        id: 'p-closed-old',
         canonicalKey: 'gh:acme/app#pr:13',
         kind: 'pr',
         provider: 'github',
@@ -501,6 +532,18 @@ describe('issues-and-prs collector', () => {
         url: 'https://github.com/acme/app/pull/13',
         inCurrentThread: false,
         githubRef: { owner: 'acme', repo: 'app', kind: 'pr', number: 13 }
+      },
+      {
+        id: 'p-offline-open',
+        canonicalKey: 'gh:acme/app#pr:14',
+        kind: 'pr',
+        provider: 'github',
+        number: 14,
+        label: '#14',
+        title: null,
+        url: 'https://github.com/acme/app/pull/14',
+        inCurrentThread: false,
+        githubRef: { owner: 'acme', repo: 'app', kind: 'pr', number: 14 }
       }
     ]
 
@@ -510,10 +553,11 @@ describe('issues-and-prs collector', () => {
       owner: 'acme',
       repo: 'app',
       number: 1,
-      title: 'Old closed issue',
+      title: 'Newer closed issue',
       state: 'CLOSED',
       url: 'https://github.com/acme/app/issues/1',
-      updatedAt: '2026-12-28T01:00:00Z',
+      createdAt: '2026-12-28T09:00:00Z',
+      updatedAt: '2026-12-28T09:00:00Z',
       commentCount: 2,
       assignees: [],
       fetchedAt: 100
@@ -523,10 +567,11 @@ describe('issues-and-prs collector', () => {
       owner: 'acme',
       repo: 'app',
       number: 2,
-      title: 'Unread thread issue',
+      title: 'Older created but recently updated issue',
       state: 'OPEN',
       url: 'https://github.com/acme/app/issues/2',
-      updatedAt: '2026-12-28T02:00:00Z',
+      createdAt: '2026-12-26T02:00:00Z',
+      updatedAt: '2026-12-28T23:00:00Z',
       commentCount: 8,
       assignees: ['alice-vance'],
       fetchedAt: 100
@@ -536,24 +581,40 @@ describe('issues-and-prs collector', () => {
       owner: 'acme',
       repo: 'app',
       number: 3,
-      title: 'Open workspace issue',
+      title: 'Newest created issue',
       state: 'OPEN',
       url: 'https://github.com/acme/app/issues/3',
+      createdAt: '2026-12-28T03:00:00Z',
       updatedAt: '2026-12-28T03:00:00Z',
       commentCount: 0,
       assignees: [],
       fetchedAt: 100
     })
-    items.set(makeGitHubItemKey('acme', 'app', 'issue', 4), {
+    items.set(makeGitHubItemKey('acme', 'app', 'issue', 5), {
       kind: 'issue',
       owner: 'acme',
       repo: 'app',
-      number: 4,
-      title: 'Unread workspace issue',
+      number: 5,
+      title: 'Same createdAt, newer updatedAt',
       state: 'OPEN',
-      url: 'https://github.com/acme/app/issues/4',
-      updatedAt: '2026-12-28T01:30:00Z',
+      url: 'https://github.com/acme/app/issues/5',
+      createdAt: '2026-12-26T02:00:00Z',
+      updatedAt: '2026-12-28T23:59:00Z',
       commentCount: 5,
+      assignees: [],
+      fetchedAt: 100
+    })
+    items.set(makeGitHubItemKey('acme', 'app', 'issue', 6), {
+      kind: 'issue',
+      owner: 'acme',
+      repo: 'app',
+      number: 6,
+      title: 'Older closed issue',
+      state: 'CLOSED',
+      url: 'https://github.com/acme/app/issues/6',
+      createdAt: '2026-12-20T01:00:00Z',
+      updatedAt: '2026-12-28T22:00:00Z',
+      commentCount: 1,
       assignees: [],
       fetchedAt: 100
     })
@@ -562,9 +623,10 @@ describe('issues-and-prs collector', () => {
       owner: 'acme',
       repo: 'app',
       number: 10,
-      title: 'Merged thread PR',
+      title: 'Merged PR',
       state: 'MERGED',
       url: 'https://github.com/acme/app/pull/10',
+      createdAt: '2026-12-28T05:00:00Z',
       updatedAt: '2026-12-28T05:00:00Z',
       headRefName: 'feat/merged',
       ciStatus: 'OK',
@@ -575,10 +637,11 @@ describe('issues-and-prs collector', () => {
       owner: 'acme',
       repo: 'app',
       number: 11,
-      title: 'Failing thread PR',
+      title: 'Older open PR',
       state: 'OPEN',
       url: 'https://github.com/acme/app/pull/11',
-      updatedAt: '2026-12-28T04:00:00Z',
+      createdAt: '2026-12-26T04:00:00Z',
+      updatedAt: '2026-12-28T23:00:00Z',
       headRefName: 'feat/fail',
       ciStatus: 'FAIL',
       fetchedAt: 100
@@ -588,9 +651,10 @@ describe('issues-and-prs collector', () => {
       owner: 'acme',
       repo: 'app',
       number: 12,
-      title: 'Open workspace PR',
-      state: 'OPEN',
+      title: 'Newest draft PR',
+      state: 'DRAFT',
       url: 'https://github.com/acme/app/pull/12',
+      createdAt: '2026-12-28T02:00:00Z',
       updatedAt: '2026-12-28T02:00:00Z',
       headRefName: 'feat/open',
       ciStatus: 'PEND',
@@ -601,9 +665,10 @@ describe('issues-and-prs collector', () => {
       owner: 'acme',
       repo: 'app',
       number: 13,
-      title: 'Closed workspace PR',
+      title: 'Older closed PR',
       state: 'CLOSED',
       url: 'https://github.com/acme/app/pull/13',
+      createdAt: '2026-12-21T06:00:00Z',
       updatedAt: '2026-12-28T06:00:00Z',
       headRefName: 'feat/closed',
       ciStatus: 'OK',
@@ -612,7 +677,7 @@ describe('issues-and-prs collector', () => {
 
     const readCounts: Record<string, number> = {
       'acme/app#2': 6,
-      'acme/app#4': 4
+      'acme/app#5': 4
     }
     const receivedRequests: GitHubBatchReadRequest[] = []
 
@@ -637,15 +702,132 @@ describe('issues-and-prs collector', () => {
     assert.equal(receivedRequests.length, 1)
     assert.equal(receivedRequests[0]?.manual, true)
     assert.equal(res.status, 'ready')
+    // Open issues first: #3 (newest createdAt), #5 (tie createdAt, newer updatedAt), #2, #4 (offline null), then closed #1, #6.
     assert.deepEqual(
       res.data?.issues.map((i) => i.number),
-      [2, 1, 4, 3]
+      [3, 5, 2, 4, 1, 6]
     )
-    assert.equal(res.data?.issues[0]?.unreadCount, 2)
-    assert.equal(res.data?.issues[2]?.unreadCount, 1)
+    assert.equal(res.data?.issues[1]?.unreadCount, 1)
+    assert.equal(res.data?.issues[2]?.unreadCount, 2)
+    assert.equal(res.data?.issues[0]?.createdAt, '2026-12-28T03:00:00Z')
+    // Open/draft/offline PRs first: #12 (newest draft), #11 (older open), #14 (offline null), then merged/closed #10, #13.
     assert.deepEqual(
       res.data?.prs.map((p) => p.number),
-      [11, 10, 12, 13]
+      [12, 11, 14, 10, 13]
+    )
+  })
+
+  it('falls back to updatedAt DESC when createdAt is missing, then number DESC, then id', async () => {
+    const refs: NormalizedReference[] = [
+      {
+        id: 'i-b',
+        canonicalKey: 'gh:acme/app#issue:10',
+        kind: 'issue',
+        provider: 'github',
+        number: 10,
+        label: '#10',
+        title: null,
+        url: 'https://github.com/acme/app/issues/10',
+        inCurrentThread: false,
+        githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 10 }
+      },
+      {
+        id: 'i-a',
+        canonicalKey: 'gh:acme/app#issue:10-dup',
+        kind: 'issue',
+        provider: 'github',
+        number: 10,
+        label: '#10',
+        title: null,
+        url: 'https://github.com/acme/app/issues/10',
+        inCurrentThread: false,
+        githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 10 }
+      },
+      {
+        id: 'i-newer-upd',
+        canonicalKey: 'gh:acme/app#issue:11',
+        kind: 'issue',
+        provider: 'github',
+        number: 11,
+        label: '#11',
+        title: null,
+        url: 'https://github.com/acme/app/issues/11',
+        inCurrentThread: false,
+        githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 11 }
+      },
+      {
+        id: 'i-higher-num',
+        canonicalKey: 'gh:acme/app#issue:12',
+        kind: 'issue',
+        provider: 'github',
+        number: 12,
+        label: '#12',
+        title: null,
+        url: 'https://github.com/acme/app/issues/12',
+        inCurrentThread: false,
+        githubRef: { owner: 'acme', repo: 'app', kind: 'issue', number: 12 }
+      }
+    ]
+    const items = new Map<string, GitHubItemMetadata>()
+    items.set(makeGitHubItemKey('acme', 'app', 'issue', 10), {
+      kind: 'issue',
+      owner: 'acme',
+      repo: 'app',
+      number: 10,
+      title: 'Ten',
+      state: 'OPEN',
+      url: 'https://github.com/acme/app/issues/10',
+      createdAt: null,
+      updatedAt: '2026-12-28T01:00:00Z',
+      commentCount: 0,
+      assignees: [],
+      fetchedAt: 100
+    })
+    items.set(makeGitHubItemKey('acme', 'app', 'issue', 11), {
+      kind: 'issue',
+      owner: 'acme',
+      repo: 'app',
+      number: 11,
+      title: 'Eleven',
+      state: 'OPEN',
+      url: 'https://github.com/acme/app/issues/11',
+      createdAt: null,
+      updatedAt: '2026-12-28T05:00:00Z',
+      commentCount: 0,
+      assignees: [],
+      fetchedAt: 100
+    })
+    items.set(makeGitHubItemKey('acme', 'app', 'issue', 12), {
+      kind: 'issue',
+      owner: 'acme',
+      repo: 'app',
+      number: 12,
+      title: 'Twelve',
+      state: 'OPEN',
+      url: 'https://github.com/acme/app/issues/12',
+      createdAt: null,
+      updatedAt: '2026-12-28T01:00:00Z',
+      commentCount: 0,
+      assignees: [],
+      fetchedAt: 100
+    })
+
+    const collector = createIssuesAndPrsCollector({
+      readReferences: async () => refs,
+      githubCache: {
+        readBatch: async () => ({
+          items,
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          lastFetchedAt: 100
+        })
+      }
+    })
+    const res = await collector.collect(makeCollectContext(makeScope()))
+    assert.deepEqual(
+      res.data?.issues.map((i) => i.id),
+      ['i-newer-upd', 'i-higher-num', 'i-a', 'i-b']
     )
   })
 
@@ -703,8 +885,8 @@ describe('issues-and-prs collector', () => {
 })
 
 describe('issues-and-prs view', () => {
-  it('renders Issues above PRs, collapses extra items, hides 0-comment badges, escapes XSS, and preserves PanelShell banners', () => {
-    const doc = makeFakeDocument()
+  it('keeps all open items expanded by default, folds only closed/merged, renders single-row 3-column layout with SVG icons, escapes XSS, and preserves PanelShell banners', () => {
+    const doc = makeFakeDocumentWithNs()
     const container = new FakeElement('div')
     const banner = new FakeElement('div')
     banner.className = 'sc-block-degraded'
@@ -735,9 +917,61 @@ describe('issues-and-prs view', () => {
           assignees: ['alice-vance'],
           commentCount: 8,
           unreadCount: 2,
+          createdAt: '2026-12-27T08:00:00Z',
           updatedAt: '2026-12-28T10:00:00Z',
           inCurrentThread: true,
           githubEnriched: true
+        },
+        {
+          id: 'i-open-2',
+          readKey: 'acme/app#13',
+          number: 13,
+          label: '#13',
+          provider: 'github',
+          title: 'Second open issue',
+          state: 'OPEN',
+          url: 'https://github.com/acme/app/issues/13',
+          assignees: [],
+          commentCount: 0,
+          unreadCount: 0,
+          createdAt: '2026-12-26T08:00:00Z',
+          updatedAt: '2026-12-28T09:30:00Z',
+          inCurrentThread: false,
+          githubEnriched: true
+        },
+        {
+          id: 'i-open-3',
+          readKey: 'acme/app#14',
+          number: 14,
+          label: '#14',
+          provider: 'github',
+          title: 'Third open issue',
+          state: 'OPEN',
+          url: 'https://github.com/acme/app/issues/14',
+          assignees: [],
+          commentCount: null,
+          unreadCount: 0,
+          createdAt: '2026-12-25T08:00:00Z',
+          updatedAt: '2026-12-28T09:15:00Z',
+          inCurrentThread: false,
+          githubEnriched: true
+        },
+        {
+          id: 'i-offline',
+          readKey: 'acme/app#15',
+          number: 15,
+          label: '#15',
+          provider: 'github',
+          title: null,
+          state: null,
+          url: 'https://github.com/acme/app/issues/15',
+          assignees: [],
+          commentCount: null,
+          unreadCount: 0,
+          createdAt: null,
+          updatedAt: null,
+          inCurrentThread: false,
+          githubEnriched: false
         },
         {
           id: 'i-2',
@@ -745,12 +979,13 @@ describe('issues-and-prs view', () => {
           number: 12,
           label: '#12',
           provider: 'github',
-          title: 'Zero comment issue',
+          title: 'Closed zero comment issue',
           state: 'CLOSED',
           url: 'https://github.com/acme/app/issues/12',
           assignees: [],
           commentCount: 0,
           unreadCount: 0,
+          createdAt: '2026-12-24T08:00:00Z',
           updatedAt: '2026-12-28T09:00:00Z',
           inCurrentThread: false,
           githubEnriched: true
@@ -766,8 +1001,23 @@ describe('issues-and-prs view', () => {
           state: 'DRAFT',
           ciStatus: 'FAIL',
           url: 'https://github.com/acme/app/pull/21',
+          createdAt: '2026-12-28T09:00:00Z',
           updatedAt: '2026-12-28T11:00:00Z',
           inCurrentThread: true,
+          githubEnriched: true
+        },
+        {
+          id: 'p-open-2',
+          number: 23,
+          label: '#23',
+          provider: 'github',
+          title: 'Second open PR',
+          state: 'OPEN',
+          ciStatus: null,
+          url: 'https://github.com/acme/app/pull/23',
+          createdAt: '2026-12-27T09:00:00Z',
+          updatedAt: '2026-12-28T10:30:00Z',
+          inCurrentThread: false,
           githubEnriched: true
         },
         {
@@ -779,6 +1029,7 @@ describe('issues-and-prs view', () => {
           state: 'MERGED',
           ciStatus: 'OK',
           url: null,
+          createdAt: '2026-12-25T08:00:00Z',
           updatedAt: '2026-12-28T08:00:00Z',
           inCurrentThread: false,
           githubEnriched: true
@@ -811,35 +1062,56 @@ describe('issues-and-prs view', () => {
       .filter((group): group is string => group !== null)
     assert.deepEqual(groups, ['issues', 'prs'])
 
-    // Default collapsed: 1 issue + 1 PR shown.
-    assert.equal(root.findAllByClass('sc-ip-issue').length, 1)
-    assert.equal(root.findAllByClass('sc-ip-pr').length, 1)
-    assert.equal(root.findByAttr('data-action', 'toggle-issues')?.textContent, 'v Show 1 more')
-    assert.equal(root.findByAttr('data-action', 'toggle-prs')?.textContent, 'v Show 1 more')
-
-    // XSS text rendered literally via textContent; tooltip includes title and updatedAt.
-    const issue1 = root.findByClass('sc-ip-issue')
-    assert.equal(issue1?.findByClass('sc-ip-title')?.textContent, '<img src=x onerror=alert(1)>')
-    assert.equal(
-      issue1?.getAttribute('title'),
-      '<img src=x onerror=alert(1)> (2026-12-28T10:00:00Z)'
-    )
-    assert.equal(issue1?.findByClass('sc-ip-platform')?.textContent, 'GH')
-    assert.equal(issue1?.findByClass('sc-ip-assignees')?.textContent, 'AV')
-    assert.equal(issue1?.findByClass('sc-ip-comments')?.textContent, 'Msg 8')
-    assert.equal(issue1?.findByClass('sc-ip-unread')?.textContent, '+2*')
-
-    // Expand issues: second issue has 0 comments so comment element is completely omitted.
-    root.findByAttr('data-action', 'toggle-issues')?.click()
-    assert.equal(root.findAllByClass('sc-ip-issue').length, 2)
-    assert.equal(root.findByAttr('data-action', 'toggle-issues')?.textContent, '^ Show less')
-    const issue2 = root.findByAttr('data-issue-id', 'i-2')
-    assert.equal(issue2?.findByClass('sc-ip-comments'), null)
-    assert.equal(issue2?.findByClass('sc-ip-assignees'), null)
-
-    // Expand PRs: missing URL PR is non-clickable disabled div.
-    root.findByAttr('data-action', 'toggle-prs')?.click()
+    // Default state: ALL 4 open/offline issues + ALL 2 open/draft PRs shown; only closed/merged folded.
+    assert.equal(root.findAllByClass('sc-ip-issue').length, 4)
     assert.equal(root.findAllByClass('sc-ip-pr').length, 2)
+    assert.equal(root.findByAttr('data-action', 'toggle-issues')?.textContent, 'Show 1 closed issue')
+    assert.equal(root.findByAttr('data-action', 'toggle-prs')?.textContent, 'Show 1 closed PR')
+
+    // Single-row 3-column layout: left SVG icon + badge text, middle title + pinned #N, right meta.
+    const issue1 = root.findByAttr('data-issue-id', 'i-1')
+    assert.ok(issue1)
+    assert.equal(issue1.findByClass('sc-ip-badge')?.findByClass('sc-ip-badge-text')?.textContent, 'Open')
+    const svgIcon = issue1.findByClass('sc-ip-badge')?.children[0]
+    assert.equal(svgIcon?.tagName, 'SVG')
+    assert.equal(svgIcon?.getAttribute('width'), '12')
+    assert.equal(issue1.findByClass('sc-ip-main')?.findByClass('sc-ip-title')?.textContent, '<img src=x onerror=alert(1)>')
+    assert.equal(issue1.findByClass('sc-ip-main')?.findByClass('sc-ip-num')?.textContent, '#11')
+    assert.equal(issue1.findByClass('sc-ip-meta')?.findByClass('sc-ip-comments')?.textContent, '8')
+    assert.equal(issue1.findByClass('sc-ip-meta')?.findByClass('sc-ip-unread')?.textContent, '+2*')
+    assert.equal(
+      issue1.getAttribute('title'),
+      '<img src=x onerror=alert(1)> (#11)\nPlatform: GH\nCreated: 2026-12-27T08:00:00Z\nUpdated: 2026-12-28T10:00:00Z\nAssignees: alice-vance'
+    )
+
+    // Offline issue without title omits duplicate #N and right meta.
+    const offlineIssue = root.findByAttr('data-issue-id', 'i-offline')
+    assert.equal(offlineIssue?.findByClass('sc-ip-title')?.textContent, '#15')
+    assert.equal(offlineIssue?.findByClass('sc-ip-num'), null)
+    assert.equal(offlineIssue?.findByClass('sc-ip-meta'), null)
+
+    // PR without ciStatus omits right meta column entirely.
+    const openPr2 = root.findByAttr('data-pr-id', 'p-open-2')
+    assert.equal(openPr2?.findByClass('sc-ip-meta'), null)
+    assert.equal(openPr2?.findByClass('sc-ip-num')?.textContent, '#23')
+
+    // PR with ciStatus renders right meta with data-ci attribute.
+    const draftPr = root.findByAttr('data-pr-id', 'p-1')
+    assert.equal(draftPr?.findByClass('sc-ip-ci')?.textContent, 'CI:FAIL')
+    assert.equal(draftPr?.findByClass('sc-ip-ci')?.getAttribute('data-ci'), 'FAIL')
+
+    // Expand closed issues: button says `Hide closed issues` (no ^ or v).
+    root.findByAttr('data-action', 'toggle-issues')?.click()
+    assert.equal(root.findAllByClass('sc-ip-issue').length, 5)
+    assert.equal(root.findByAttr('data-action', 'toggle-issues')?.textContent, 'Hide closed issues')
+    const issue2 = root.findByAttr('data-issue-id', 'i-2')
+    assert.equal(issue2?.findByClass('sc-ip-meta'), null)
+    assert.equal(issue2?.findByClass('sc-ip-comments'), null)
+
+    // Expand closed PRs: missing URL PR is non-clickable disabled div.
+    root.findByAttr('data-action', 'toggle-prs')?.click()
+    assert.equal(root.findAllByClass('sc-ip-pr').length, 3)
+    assert.equal(root.findByAttr('data-action', 'toggle-prs')?.textContent, 'Hide closed PRs')
     const pr2 = root.findByAttr('data-pr-id', 'p-2')
     assert.equal(pr2?.tagName, 'DIV')
     assert.equal(pr2?.getAttribute('aria-disabled'), 'true')
@@ -849,6 +1121,107 @@ describe('issues-and-prs view', () => {
     view.render(container as unknown as HTMLElement, snapshot, helpers)
     assert.equal(container.findAllByClass('sc-block-degraded').length, 1)
     assert.equal(container.findAllByClass('sc-ip-root').length, 1)
+  })
+
+  it('falls back to crisp symbol spans when document lacks createElementNS', () => {
+    const doc = makeFakeDocument()
+    const container = new FakeElement('div')
+    const view = createIssuesAndPrsView({ documentRef: doc })
+    view.render(
+      container as unknown as HTMLElement,
+      {
+        blockId: 'issues-and-prs',
+        status: 'ready',
+        scopeKey: 'local::ws-1::sess-ns',
+        generation: 1,
+        version: 1,
+        updatedAt: Date.now(),
+        data: {
+          offline: false,
+          offlineReason: null,
+          refreshing: false,
+          issues: [
+            {
+              id: 'i-open',
+              readKey: 'acme/app#1',
+              number: 1,
+              label: '#1',
+              provider: 'github',
+              title: 'Open issue',
+              state: 'OPEN',
+              url: 'https://github.com/acme/app/issues/1',
+              assignees: [],
+              commentCount: 0,
+              unreadCount: 0,
+              createdAt: null,
+              updatedAt: null,
+              inCurrentThread: false,
+              githubEnriched: true
+            },
+            {
+              id: 'i-closed',
+              readKey: 'acme/app#2',
+              number: 2,
+              label: '#2',
+              provider: 'github',
+              title: 'Closed issue',
+              state: 'CLOSED',
+              url: 'https://github.com/acme/app/issues/2',
+              assignees: [],
+              commentCount: 0,
+              unreadCount: 0,
+              createdAt: null,
+              updatedAt: null,
+              inCurrentThread: false,
+              githubEnriched: true
+            }
+          ],
+          prs: [
+            {
+              id: 'p-open',
+              number: 3,
+              label: '#3',
+              provider: 'github',
+              title: 'Open PR',
+              state: 'OPEN',
+              ciStatus: null,
+              url: 'https://github.com/acme/app/pull/3',
+              createdAt: null,
+              updatedAt: null,
+              inCurrentThread: false,
+              githubEnriched: true
+            },
+            {
+              id: 'p-merged',
+              number: 4,
+              label: '#4',
+              provider: 'github',
+              title: 'Merged PR',
+              state: 'MERGED',
+              ciStatus: null,
+              url: 'https://github.com/acme/app/pull/4',
+              createdAt: null,
+              updatedAt: null,
+              inCurrentThread: false,
+              githubEnriched: true
+            }
+          ]
+        }
+      },
+      {
+        openExternal: async () => ({ opened: true }),
+        requestRefresh: async () => {},
+        getStorage: async () => null,
+        setStorage: async () => {}
+      }
+    )
+
+    container.findByAttr('data-action', 'toggle-issues')?.click()
+    container.findByAttr('data-action', 'toggle-prs')?.click()
+    assert.equal(container.findByAttr('data-issue-id', 'i-open')?.findByClass('sc-ip-icon')?.textContent, '⊙')
+    assert.equal(container.findByAttr('data-issue-id', 'i-closed')?.findByClass('sc-ip-icon')?.textContent, '✓')
+    assert.equal(container.findByAttr('data-pr-id', 'p-open')?.findByClass('sc-ip-icon')?.textContent, '⎇')
+    assert.equal(container.findByAttr('data-pr-id', 'p-merged')?.findByClass('sc-ip-icon')?.textContent, '⑂')
   })
 
   it('calls openExternal synchronously and clears +K* ONLY when opened === true', async () => {
@@ -903,6 +1276,7 @@ describe('issues-and-prs view', () => {
             assignees: [],
             commentCount: 8,
             unreadCount: 2,
+            createdAt: null,
             updatedAt: null,
             inCurrentThread: true,
             githubEnriched: true
@@ -930,7 +1304,7 @@ describe('issues-and-prs view', () => {
     await flushMicrotasks()
     assert.deepEqual(storage.get(ISSUES_READ_STATE_STORAGE_KEY), { 'acme/app#11': 8 })
     assert.deepEqual(readCallbacks, [{ key: 'acme/app#11', count: 8 }])
-    assert.equal(container.findByClass('sc-ip-comments')?.textContent, 'Msg 8')
+    assert.equal(container.findByClass('sc-ip-comments')?.textContent, '8')
     assert.equal(container.findByClass('sc-ip-unread'), null)
   })
 
@@ -974,6 +1348,7 @@ describe('issues-and-prs view', () => {
               state: null,
               ciStatus: null,
               url: 'https://github.com/acme/app/pull/12',
+              createdAt: null,
               updatedAt: null,
               inCurrentThread: false,
               githubEnriched: false
@@ -987,7 +1362,8 @@ describe('issues-and-prs view', () => {
     assert.equal(container.findByAttr('data-group', 'issues'), null)
     assert.ok(container.findByAttr('data-group', 'prs'))
     assert.equal(container.findByAttr('data-offline-badge', 'true')?.textContent, 'GitHub offline')
-    assert.equal(container.findByClass('sc-ip-badge')?.textContent, 'PR')
+    assert.equal(container.findByClass('sc-ip-badge-text')?.textContent, 'PR')
+    assert.equal(container.findByClass('sc-ip-icon')?.textContent, '•')
     container.findByClass('sc-ip-pr')?.click()
     assert.deepEqual(openedUrls, ['https://github.com/acme/app/pull/12'])
   })
@@ -1107,6 +1483,7 @@ describe('issues-and-prs view', () => {
                 title: 'No URL ref',
                 state: 'OPEN',
                 url: 'https://github.com/acme/app/issues/55',
+                createdAt: '2026-12-27T10:00:00Z',
                 updatedAt: '2026-12-28T10:00:00Z',
                 commentCount: 3,
                 assignees: [],
@@ -1124,6 +1501,7 @@ describe('issues-and-prs view', () => {
                 state: 'CLOSED',
                 ciStatus: 'FAIL',
                 url: 'https://github.com/acme/app/pull/80',
+                createdAt: '2026-12-28T12:00:00Z',
                 updatedAt: '2026-12-28T12:00:00Z',
                 headRefName: 'old',
                 fetchedAt: 1_000
@@ -1140,6 +1518,7 @@ describe('issues-and-prs view', () => {
                 state: 'OPEN',
                 ciStatus: 'OK',
                 url: 'https://github.com/acme/app/pull/81',
+                createdAt: '2026-12-26T11:00:00Z',
                 updatedAt: '2026-12-28T11:00:00Z',
                 headRefName: 'feat/active',
                 fetchedAt: 1_000

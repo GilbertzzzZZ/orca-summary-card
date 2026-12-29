@@ -74,6 +74,7 @@ export interface IssueItemViewModel {
   readonly assignees: readonly string[]
   readonly commentCount: number | null
   readonly unreadCount: number
+  readonly createdAt: string | null
   readonly updatedAt: string | null
   readonly inCurrentThread: boolean
   readonly githubEnriched: boolean
@@ -88,6 +89,7 @@ export interface PrItemViewModel {
   readonly state: PrState | null
   readonly ciStatus: CiStatus | null
   readonly url: string | null
+  readonly createdAt: string | null
   readonly updatedAt: string | null
   readonly inCurrentThread: boolean
   readonly githubEnriched: boolean
@@ -99,4 +101,18 @@ export interface IssuesAndPrsBlockData {
   readonly offline: boolean
   readonly offlineReason: string | null
   readonly refreshing: boolean
+}
+
+/**
+ * Returns true for open or offline/unknown Issues (`OPEN` or `null`).
+ */
+export function isOpenIssue(issue: IssueItemViewModel): boolean {
+  return issue.state !== 'CLOSED'
+}
+
+/**
+ * Returns true for open, draft, or offline/unknown PRs (`OPEN`, `DRAFT`, or `null`).
+ */
+export function isOpenPr(pr: PrItemViewModel): boolean {
+  return pr.state !== 'MERGED' && pr.state !== 'CLOSED'
 }

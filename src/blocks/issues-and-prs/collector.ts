@@ -24,11 +24,13 @@ import {
 } from '../../core/github-cache.ts'
 import { computeUnreadComments, makeIssueReadKey } from './read-state.ts'
 import { readWorkspaceReferences } from './reference-reader.ts'
-import type {
-  IssueItemViewModel,
-  IssuesAndPrsBlockData,
-  NormalizedReference,
-  PrItemViewModel
+import {
+  isOpenIssue,
+  isOpenPr,
+  type IssueItemViewModel,
+  type IssuesAndPrsBlockData,
+  type NormalizedReference,
+  type PrItemViewModel
 } from './types.ts'
 
 export const DEFAULT_ISSUES_AND_PRS_POLL_INTERVAL_MS = 30_000
@@ -57,46 +59,60 @@ function parseTimestamp(raw: string | null): number {
   return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY
 }
 
+function compareTimestampsDesc(a: string | null, b: string | null): number {
+  const aMs = parseTimestamp(a)
+  const bMs = parseTimestamp(b)
+  if (aMs === bMs) {
+    return 0
+  }
+  return bMs > aMs ? 1 : -1
+}
+
+function compareItemsByRecency(
+  a: {
+    readonly createdAt: string | null
+    readonly updatedAt: string | null
+    readonly number: number | null
+    readonly id: string
+  },
+  b: {
+    readonly createdAt: string | null
+    readonly updatedAt: string | null
+    readonly number: number | null
+    readonly id: string
+  }
+): number {
+  const createdDiff = compareTimestampsDesc(a.createdAt, b.createdAt)
+  if (createdDiff !== 0) {
+    return createdDiff
+  }
+  const updatedDiff = compareTimestampsDesc(a.updatedAt, b.updatedAt)
+  if (updatedDiff !== 0) {
+    return updatedDiff
+  }
+  const numDiff = (b.number ?? -1) - (a.number ?? -1)
+  if (numDiff !== 0) {
+    return numDiff
+  }
+  return a.id.localeCompare(b.id)
+}
+
 function compareIssues(a: IssueItemViewModel, b: IssueItemViewModel): number {
-  if (a.inCurrentThread !== b.inCurrentThread) {
-    return a.inCurrentThread ? -1 : 1
-  }
-  const aUnread = a.unreadCount > 0
-  const bUnread = b.unreadCount > 0
-  if (aUnread !== bUnread) {
-    return aUnread ? -1 : 1
-  }
-  const aOpen = a.state === 'OPEN'
-  const bOpen = b.state === 'OPEN'
+  const aOpen = isOpenIssue(a)
+  const bOpen = isOpenIssue(b)
   if (aOpen !== bOpen) {
     return aOpen ? -1 : 1
   }
-  const timeDiff = parseTimestamp(b.updatedAt) - parseTimestamp(a.updatedAt)
-  if (timeDiff !== 0) {
-    return timeDiff
-  }
-  return (b.number ?? -1) - (a.number ?? -1)
+  return compareItemsByRecency(a, b)
 }
 
 function comparePrs(a: PrItemViewModel, b: PrItemViewModel): number {
-  if (a.inCurrentThread !== b.inCurrentThread) {
-    return a.inCurrentThread ? -1 : 1
+  const aOpen = isOpenPr(a)
+  const bOpen = isOpenPr(b)
+  if (aOpen !== bOpen) {
+    return aOpen ? -1 : 1
   }
-  const aUnmerged = a.state === 'OPEN' || a.state === 'DRAFT'
-  const bUnmerged = b.state === 'OPEN' || b.state === 'DRAFT'
-  if (aUnmerged !== bUnmerged) {
-    return aUnmerged ? -1 : 1
-  }
-  const aFail = a.ciStatus === 'FAIL'
-  const bFail = b.ciStatus === 'FAIL'
-  if (aFail !== bFail) {
-    return aFail ? -1 : 1
-  }
-  const timeDiff = parseTimestamp(b.updatedAt) - parseTimestamp(a.updatedAt)
-  if (timeDiff !== 0) {
-    return timeDiff
-  }
-  return (b.number ?? -1) - (a.number ?? -1)
+  return compareItemsByRecency(a, b)
 }
 
 function toIssueViewModel(
@@ -129,6 +145,7 @@ function toIssueViewModel(
       assignees: meta.assignees,
       commentCount: meta.commentCount,
       unreadCount: readKey ? computeUnreadComments(meta.commentCount, lastReadCount) : 0,
+      createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
       inCurrentThread: ref.inCurrentThread,
       githubEnriched: true
@@ -147,6 +164,7 @@ function toIssueViewModel(
     assignees: [],
     commentCount: null,
     unreadCount: 0,
+    createdAt: null,
     updatedAt: null,
     inCurrentThread: ref.inCurrentThread,
     githubEnriched: false
@@ -167,6 +185,7 @@ function toPrViewModel(
       state: meta.state,
       ciStatus: meta.ciStatus,
       url: ref.url ? (meta.url || ref.url) : null,
+      createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
       inCurrentThread: ref.inCurrentThread,
       githubEnriched: true
@@ -182,6 +201,7 @@ function toPrViewModel(
     state: null,
     ciStatus: null,
     url: ref.url,
+    createdAt: null,
     updatedAt: null,
     inCurrentThread: ref.inCurrentThread,
     githubEnriched: false

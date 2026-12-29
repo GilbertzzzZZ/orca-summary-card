@@ -12,6 +12,11 @@
   --sc-surface-hover: var(--orca-accent, rgba(255, 255, 255, 0.07));
   --sc-track-bg: rgba(255, 255, 255, 0.12);
   --sc-ok: #3fb950;
+  --sc-ok-bg: rgba(63, 185, 80, 0.14);
+  --sc-ok-border: rgba(63, 185, 80, 0.4);
+  --sc-merged: #a371f7;
+  --sc-merged-bg: rgba(163, 113, 247, 0.15);
+  --sc-merged-border: rgba(163, 113, 247, 0.42);
   --sc-warning: #e0a63b;
   --sc-warning-bg: rgba(224, 166, 59, 0.14);
   --sc-warning-border: rgba(224, 166, 59, 0.38);
@@ -35,6 +40,11 @@ html.light {
   --sc-surface-hover: var(--orca-accent, rgba(0, 0, 0, 0.06));
   --sc-track-bg: rgba(0, 0, 0, 0.1);
   --sc-ok: #1a7f37;
+  --sc-ok-bg: rgba(26, 127, 55, 0.1);
+  --sc-ok-border: rgba(26, 127, 55, 0.34);
+  --sc-merged: #8250df;
+  --sc-merged-bg: rgba(130, 80, 223, 0.11);
+  --sc-merged-border: rgba(130, 80, 223, 0.34);
   --sc-warning: #9a6700;
   --sc-warning-bg: rgba(154, 103, 0, 0.1);
   --sc-warning-border: rgba(154, 103, 0, 0.32);
@@ -73,6 +83,7 @@ body {
 
 /* Independent block shell */
 .sc-block {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -400,7 +411,8 @@ body {
 
 .sc-side-chats-toggle,
 .sc-current-task-header,
-.sc-tree-ancestors-toggle {
+.sc-tree-ancestors-toggle,
+.sc-tree-completed-toggle {
   appearance: none;
   display: flex;
   align-items: center;
@@ -417,7 +429,8 @@ body {
 
 .sc-side-chats-toggle:hover,
 .sc-current-task-header:hover,
-.sc-tree-ancestors-toggle:hover {
+.sc-tree-ancestors-toggle:hover,
+.sc-tree-completed-toggle:hover {
   color: var(--sc-fg);
   background: var(--sc-surface-hover);
 }
@@ -498,33 +511,15 @@ body {
 .sc-quota {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
 }
 
-/* Stacked 2-row full-width meter bars so long model-bucket labels and
-   varying countdown widths never squeeze or misalign bar tracks. */
+/* Compact single-row meter bars with fixed label and value columns so all
+   quota tracks align cleanly left-to-right alongside abbreviated labels. */
 .sc-quota .sc-meter-row {
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: auto auto;
-  row-gap: 4px;
+  grid-template-columns: 90px minmax(48px, 1fr) 92px;
   column-gap: 8px;
-}
-
-.sc-quota .sc-meter-label {
-  grid-column: 1;
-  grid-row: 1;
-}
-
-.sc-quota .sc-meter-value {
-  grid-column: 2;
-  grid-row: 1;
-}
-
-.sc-quota .sc-meter-track {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  height: 7px;
 }
 
 .sc-quota-identity {
@@ -676,21 +671,24 @@ body {
 .sc-ip-group {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
 }
 
+/* Align refresh button onto the ISSUES & PRS block heading row without an extra blank line. */
 .sc-ip-toolbar {
+  position: absolute;
+  top: 5px;
+  right: 10px;
   display: flex;
-  justify-content: flex-end;
-  margin-top: -2px;
+  align-items: center;
 }
 
 .sc-ip-refresh {
   appearance: none;
   padding: 0 5px;
   font-size: 11px;
-  line-height: 16px;
+  line-height: 18px;
   color: var(--sc-muted-fg);
   background: transparent;
   border: 1px solid transparent;
@@ -704,8 +702,9 @@ body {
   border-color: var(--sc-border);
 }
 
-.sc-ip-group-prs {
-  padding-top: 4px;
+/* Render divider ONLY when both Issues and PRs groups are present. */
+.sc-ip-group-issues + .sc-ip-group-prs {
+  padding-top: 5px;
   border-top: 1px solid var(--sc-border);
 }
 
@@ -717,15 +716,18 @@ body {
 .sc-ip-item {
   appearance: none;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
   width: 100%;
-  padding: 4px 5px;
+  padding: 3px 5px;
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
   border-radius: 5px;
   color: var(--sc-fg);
+  font-size: 11px;
+  line-height: 1.35;
   cursor: pointer;
   min-width: 0;
 }
@@ -740,50 +742,78 @@ body {
   opacity: 0.78;
 }
 
-.sc-ip-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  font-size: 11px;
-}
-
-.sc-ip-row-bottom {
-  font-family: var(--sc-font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: 10px;
-  color: var(--sc-muted-fg);
-}
-
 .sc-ip-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   flex-shrink: 0;
-  padding: 0 4px;
-  border-radius: 3px;
+  padding: 1px 6px 1px 4px;
+  border-radius: 999px;
   font-size: 10px;
   font-weight: 600;
+  line-height: 1.35;
   border: 1px solid var(--sc-border);
+  white-space: nowrap;
+}
+
+.sc-ip-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.sc-ip-badge-text {
+  line-height: 1.2;
 }
 
 .sc-ip-issue-open,
 .sc-ip-pr-open {
   color: var(--sc-ok);
-  border-color: color-mix(in srgb, var(--sc-ok) 40%, var(--sc-border));
+  background: var(--sc-ok-bg);
+  border-color: var(--sc-ok-border);
 }
 
 .sc-ip-pr-merged {
-  color: var(--sc-accent);
-  border-color: color-mix(in srgb, var(--sc-accent) 40%, var(--sc-border));
+  color: var(--sc-merged);
+  background: var(--sc-merged-bg);
+  border-color: var(--sc-merged-border);
+}
+
+.sc-ip-pr-closed {
+  color: var(--sc-danger);
+  background: var(--sc-danger-bg);
+  border-color: var(--sc-danger-border);
+}
+
+.sc-ip-issue-closed {
+  color: var(--sc-merged);
+  background: var(--sc-merged-bg);
+  border-color: var(--sc-merged-border);
 }
 
 .sc-ip-pr-draft,
-.sc-ip-issue-closed,
-.sc-ip-pr-closed,
 .sc-ip-issue-offline,
 .sc-ip-pr-offline {
   color: var(--sc-muted-fg);
+  background: transparent;
+}
+
+.sc-ip-main {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .sc-ip-title {
+  flex: 0 1 auto;
   color: var(--sc-fg);
   white-space: nowrap;
   overflow: hidden;
@@ -791,12 +821,27 @@ body {
   min-width: 0;
 }
 
-.sc-ip-label {
-  color: var(--sc-fg);
+.sc-ip-num {
+  flex-shrink: 0;
+  font-family: var(--sc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  color: var(--sc-muted-fg);
+  white-space: nowrap;
 }
 
-.sc-ip-platform,
-.sc-ip-assignees,
+.sc-ip-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+  font-family: var(--sc-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  white-space: nowrap;
+}
+
 .sc-ip-comments {
   color: var(--sc-muted-fg);
   white-space: nowrap;
@@ -809,7 +854,6 @@ body {
 }
 
 .sc-ip-ci {
-  margin-left: auto;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -828,7 +872,8 @@ body {
 
 .sc-ip-toggle {
   appearance: none;
-  padding: 2px 4px;
+  align-self: flex-start;
+  padding: 2px 5px;
   font-size: 11px;
   color: var(--sc-muted-fg);
   background: transparent;

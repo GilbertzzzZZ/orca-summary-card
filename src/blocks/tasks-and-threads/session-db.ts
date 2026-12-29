@@ -28,6 +28,7 @@ export const SESSION_DB_FORCE_RECHECK_MS = 30_000
 
 export interface SessionDbSchema {
   readonly hasChatState: boolean
+  readonly hasChatWorkspaceId: boolean
   readonly hasJournalItems: boolean
   readonly hasSessionRecords: boolean
   readonly hasAdoptedNativeId: boolean
@@ -160,6 +161,7 @@ export function probeSessionDbSchema(db: SqliteDatabaseLike): SessionDbSchema {
     hasNamedIndex(db, 'agent_session_records', 'agent_session_records_adopted_native')
   return {
     hasChatState: hasAllColumns(chatStateCols, REQUIRED_CHAT_STATE_COLS),
+    hasChatWorkspaceId: hasAllColumns(chatStateCols, ['session_id', 'workspace_id']),
     hasJournalItems,
     hasSessionRecords,
     hasAdoptedNativeId,
@@ -198,11 +200,13 @@ function toFiniteNumberOrNull(value: unknown): number | null {
  */
 export function readJournalChatState(
   db: SqliteDatabaseLike,
-  sessionId: string
+  sessionId: string,
+  includeWorkspaceId = true
 ): JournalChatStateRow | null {
   if (!sessionId) {
     return null
   }
+  const workspaceCol = includeWorkspaceId ? 'workspace_id' : 'NULL AS workspace_id'
   try {
     const result = queryBoundedRows<{
       session_id?: unknown
@@ -212,7 +216,7 @@ export function readJournalChatState(
       context_boundary?: unknown
     }>(
       db,
-      'SELECT session_id, workspace_id, epoch, last_sequence, context_boundary FROM journal_chat_state WHERE session_id = ?',
+      `SELECT session_id, ${workspaceCol}, epoch, last_sequence, context_boundary FROM journal_chat_state WHERE session_id = ?`,
       [sessionId],
       { maxRows: 1, maxPayloadBytes: 16 * 1024 }
     )
@@ -325,7 +329,9 @@ export class SessionDbReader {
       dbPath,
       (db) => {
         const schema = probeSessionDbSchema(db)
-        const chatState = schema.hasChatState ? readJournalChatState(db, sessionId) : null
+        const chatState = schema.hasChatState
+          ? readJournalChatState(db, sessionId, schema.hasChatWorkspaceId)
+          : null
         return reader({
           db,
           dbPath,

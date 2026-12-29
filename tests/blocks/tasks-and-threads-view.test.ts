@@ -17,6 +17,7 @@ import {
 import { ContextBus } from '../../src/core/context-bus.ts'
 import { FaultIsolator } from '../../src/core/fault-isolator.ts'
 import { createTasksAndThreadsCollector } from '../../src/blocks/tasks-and-threads/collector.ts'
+import { OrchestrationDbReader } from '../../src/blocks/tasks-and-threads/orchestration-db.ts'
 import { SessionDbReader } from '../../src/blocks/tasks-and-threads/session-db.ts'
 import { ForkReverseIndexCache } from '../../src/blocks/tasks-and-threads/thread-tree-collector.ts'
 import type {
@@ -261,7 +262,14 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         )
       writer
         .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
-        .run('sess-root', JSON.stringify({ sessionId: 'sess-root', conversationName: 'Root Leader' }))
+        .run(
+          'sess-root',
+          JSON.stringify({
+            sessionId: 'sess-root',
+            conversationName: 'Root Leader',
+            location: { workspaceId: 'ws-1' }
+          })
+        )
       writer
         .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
         .run(
@@ -269,6 +277,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
           JSON.stringify({
             sessionId: 'sess-cur',
             conversationName: 'Current Worker',
+            location: { workspaceId: 'ws-1' },
             forkedFrom: { sessionId: 'sess-root', plainName: 'Root Leader' }
           })
         )
@@ -279,6 +288,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
           JSON.stringify({
             sessionId: 'sess-child',
             conversationName: 'Child Subworker',
+            location: { workspaceId: 'ws-1' },
             forkedFrom: { sessionId: 'sess-cur', plainName: 'Current Worker' }
           })
         )
@@ -555,13 +565,17 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         .run('sess-cur', 'ws-1', 'epoch-deep', 5, 0)
       writer
         .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
-        .run('sess-cur', JSON.stringify({ conversationName: 'Root Current' }))
+        .run(
+          'sess-cur',
+          JSON.stringify({ conversationName: 'Root Current', location: { workspaceId: 'ws-1' } })
+        )
       writer
         .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
         .run(
           'sess-old-child',
           JSON.stringify({
             conversationName: 'Old Forked Child',
+            location: { workspaceId: 'ws-1' },
             forkedFrom: { sessionId: 'sess-cur' }
           })
         )
@@ -570,7 +584,14 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         const sid = `sess-depth-${d}`
         writer
           .prepare('INSERT INTO agent_session_records VALUES (?, ?)')
-          .run(sid, JSON.stringify({ conversationName: `Depth ${d}`, forkedFrom: { sessionId: prev } }))
+          .run(
+            sid,
+            JSON.stringify({
+              conversationName: `Depth ${d}`,
+              location: { workspaceId: 'ws-1' },
+              forkedFrom: { sessionId: prev }
+            })
+          )
         prev = sid
       }
 
@@ -730,6 +751,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
           'orca-cur',
           JSON.stringify({
             conversationName: 'Current Active Chat',
+            location: { workspaceId: 'ws-1' },
             providerHandleChain: [{ handle: { nativeId: 'native-cur-123' } }]
           })
         )
@@ -739,6 +761,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
           'orca-child',
           JSON.stringify({
             conversationName: 'Forked Child Chat',
+            location: { workspaceId: 'ws-1' },
             forkedFrom: { sessionId: 'orca-cur' },
             providerHandleChain: [{ handle: { nativeId: 'native-child-456' } }]
           })
@@ -749,6 +772,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
           'orca-sibling',
           JSON.stringify({
             conversationName: 'Real Sibling Chat',
+            location: { workspaceId: 'ws-1' },
             providerHandleChain: [{ handle: { nativeId: 'native-sibling-789' } }]
           })
         )
@@ -933,7 +957,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         .run('orca-root', 'ws-1', 'epoch-1', 5, 0)
       dbDup
         .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
-        .run('orca-root', JSON.stringify({ conversationName: 'Root' }))
+        .run('orca-root', JSON.stringify({ conversationName: 'Root', location: { workspaceId: 'ws-1' } }))
       // Forked child has BOTH a historical handle ('native-old') and a latest handle ('native-shared')
       dbDup
         .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
@@ -941,6 +965,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
           'orca-forked-child',
           JSON.stringify({
             conversationName: 'Forked Child',
+            location: { workspaceId: 'ws-1' },
             forkedFrom: { sessionId: 'orca-root' },
             providerHandleChain: [
               { handle: { nativeId: 'native-old' } },
@@ -955,6 +980,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
           'orca-unrelated',
           JSON.stringify({
             conversationName: 'Unrelated Collision',
+            location: { workspaceId: 'ws-1' },
             providerHandleChain: [{ handle: { nativeId: 'native-shared' } }]
           })
         )
@@ -979,6 +1005,708 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       collector.dispose?.()
     } finally {
       dbDup.close()
+    }
+  })
+
+  it('invalidates combined cache immediately on orchestration.db WAL-only changes, excludes >40 lineage members from Side chats, and skips orchestration.db on remote scopes', async () => {
+    const dir = makeTempDir('tt-dual-wal-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createFullSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(
+        'sess-lead',
+        'ws-1',
+        'epoch-1',
+        10,
+        0
+      )
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-lead',
+        JSON.stringify({ conversationName: 'Leader', location: { workspaceId: 'ws-1' } })
+      )
+
+      // Seed 50 completed children (> 40 display cap) plus 1 conflict child.
+      odb.exec('BEGIN')
+      for (let i = 1; i <= 50; i += 1) {
+        odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)').run(`t-done-${i}`, `Done ${i}`, `Done Worker ${i}`)
+        odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+          `d-done-${i}`,
+          `t-done-${i}`,
+          'sess-lead',
+          `sess-done-${i}`,
+          'succeeded'
+        )
+        odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+          `d-done-${i}`,
+          'ws-1',
+          'stopped'
+        )
+      }
+      odb.exec('COMMIT')
+
+      // Conflict child: wd.worktree_id === 'ws-1', missing record location, journal_chat_state.workspace_id === 'ws-other'.
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-conflict',
+        JSON.stringify({ conversationName: 'Other Workspace Child' })
+      )
+      sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(
+        'sess-conflict',
+        'ws-other',
+        'epoch-1',
+        5,
+        0
+      )
+      odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)').run('t-conf', 'Conflict', 'Conflict Worker')
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-conf',
+        't-conf',
+        'sess-lead',
+        'sess-conflict',
+        'dispatched'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run('d-conf', 'ws-1', 'ready')
+
+      const agents: AgentListEntry[] = [
+        { terminalId: 't-1', title: 'Done 1', agent: 'codex', state: 'done', stateStartedAt: 10, sessionId: 'sess-done-1' },
+        { terminalId: 't-2', title: 'Late Active', agent: 'codex', state: 'working', stateStartedAt: 20, sessionId: 'sess-wal-child' },
+        { terminalId: 't-3', title: 'True Sibling', agent: 'codex', state: 'done', stateStartedAt: 30, sessionId: 'sess-sibling' }
+      ]
+
+      let orchFpChecks = 0
+      const orchReader = new OrchestrationDbReader({
+        dbPath: orchDbPath,
+        fingerprintFn: (p) => {
+          orchFpChecks += 1
+          return `${orchFpChecks > 0 ? p : ''}:${odb.prepare('SELECT COUNT(*) AS c FROM dispatch_contexts').iterate().next().value?.c ?? 0}`
+        }
+      })
+      const sessionReader = new SessionDbReader({
+        dbPath: sessionDbPath,
+        fingerprintFn: () => 'session-db-unchanged'
+      })
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: { listAgents: async () => agents },
+        sessionDbReader: sessionReader,
+        orchestrationDbReader: orchReader
+      })
+
+      // First collect: sess-wal-child is NOT yet dispatched -> appears in Side chats!
+      // sess-done-1 IS beyond the 40-node cap -> MUST STILL be excluded from Side chats!
+      // sess-conflict MUST NOT appear in Thread Tree!
+      const r1 = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-lead' })))
+      assert.equal(r1.status, 'ready')
+      assert.equal(r1.data?.threadTree?.truncated, true)
+      assert.equal((r1.data?.threadTree?.current.children.length ?? 0) <= 39, true)
+      assert.equal(
+        r1.data?.threadTree?.current.children.some((c) => c.sessionId === 'sess-conflict'),
+        false
+      )
+      assert.deepEqual(
+        r1.data?.sideChats?.items.map((i) => i.sessionId).sort(),
+        ['sess-sibling', 'sess-wal-child']
+      )
+
+      // WAL-only commit on orchestration.db while agent-session-domain.db fingerprint is COMPLETELY UNCHANGED!
+      odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)').run('t-wal', 'WAL Active', 'WAL Worker')
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-wal',
+        't-wal',
+        'sess-lead',
+        'sess-wal-child',
+        'dispatched'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run('d-wal', 'ws-1', 'ready')
+
+      const r2 = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-lead' })))
+      assert.equal(r2.status, 'ready')
+      // Active child appears at TOP of Thread Tree immediately (zero 30s stale lag)!
+      assert.equal(r2.data?.threadTree?.current.children[0]?.sessionId, 'sess-wal-child')
+      assert.equal(r2.data?.threadTree?.current.children[0]?.state, 'working')
+      // AND Side chats IMMEDIATELY excludes sess-wal-child!
+      assert.deepEqual(
+        r2.data?.sideChats?.items.map((i) => i.sessionId),
+        ['sess-sibling']
+      )
+
+      // Remote workspace MUST make zero orchestration.db fingerprint checks or reads!
+      const checksBeforeRemote = orchFpChecks
+      const rRemote = await collector.collect(
+        makeCtx(makeScope({ sessionId: 'sess-lead', isRemote: true, hostConfirmedLocal: false }))
+      )
+      assert.equal(orchFpChecks, checksBeforeRemote)
+      assert.equal(rRemote.data?.threadTree, null)
+
+      collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
+
+  it('folds completed children behind Show N completed while keeping active children (and parents with active descendants) expanded, and renders crisp ▾/▸ arrows', () => {
+    const doc = makeFakeDocument()
+    const view = createTasksAndThreadsView(doc)
+    const container = new FakeElement('div')
+
+    const data: TasksAndThreadsData = {
+      currentTask: {
+        completed: 0,
+        total: 1,
+        currentStepTitle: 'Ship tree',
+        steps: [{ title: 'Ship tree', status: 'in_progress' }]
+      },
+      sideChats: null,
+      threadTree: {
+        depth: 1,
+        ancestors: [],
+        current: {
+          sessionId: 'cur-1',
+          title: 'Current Leader',
+          state: 'working',
+          isCurrent: true,
+          kind: 'session',
+          children: [
+            {
+              sessionId: 'child-working',
+              title: 'Working Child',
+              state: 'working',
+              kind: 'session',
+              children: []
+            },
+            {
+              sessionId: 'child-done-with-active-grandchild',
+              title: 'Done Parent With Active Grandchild',
+              state: 'done',
+              kind: 'session',
+              children: [
+                {
+                  sessionId: 'grandchild-waiting',
+                  title: 'Waiting Grandchild',
+                  state: 'waiting',
+                  kind: 'session',
+                  children: []
+                },
+                {
+                  sessionId: 'grandchild-done',
+                  title: 'Done Grandchild',
+                  state: 'done',
+                  kind: 'session',
+                  children: []
+                }
+              ]
+            },
+            {
+              sessionId: 'child-done-1',
+              title: 'Completed Child 1',
+              state: 'done',
+              kind: 'session',
+              children: []
+            },
+            {
+              sessionId: 'child-done-2',
+              title: 'Completed Child 2',
+              state: 'done',
+              kind: 'session',
+              children: []
+            }
+          ]
+        }
+      }
+    }
+
+    const snap: BlockSnapshot<TasksAndThreadsData> = {
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-1::cur-1',
+      generation: 1,
+      version: 1,
+      updatedAt: Date.now(),
+      data
+    }
+
+    const helpers = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {}
+    }
+
+    view.render(container as unknown as HTMLElement, snap, helpers)
+
+    // Current Task arrow uses crisp ▸ / ▾.
+    const arrow = container.findOne((el) => el.className === 'sc-current-task-arrow')
+    assert.equal(arrow?.textContent, '▸')
+    container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')?.click()
+    assert.equal(container.findOne((el) => el.className === 'sc-current-task-arrow')?.textContent, '▾')
+
+    // Active child & parent with active grandchild render immediately; purely done children are folded!
+    assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-working'))
+    assert.ok(
+      container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-with-active-grandchild')
+    )
+    assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'grandchild-waiting'))
+    assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-1'), null)
+    assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-2'), null)
+    assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'grandchild-done'), null)
+
+    // Expand root completed toggle -> shows 2 completed children and button flips to Hide completed.
+    const rootToggle = container.findOne(
+      (el) =>
+        el.getAttribute('data-action') === 'toggle-completed-children' &&
+        el.getAttribute('data-parent-session-id') === 'cur-1'
+    )
+    assert.ok(rootToggle)
+    assert.equal(rootToggle.textContent, 'Show 2 completed')
+    rootToggle.click()
+
+    assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-1'))
+    assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-2'))
+    // Grandchild done toggle is still independent & collapsed.
+    assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'grandchild-done'), null)
+
+    const rootToggleExpanded = container.findOne(
+      (el) =>
+        el.getAttribute('data-action') === 'toggle-completed-children' &&
+        el.getAttribute('data-parent-session-id') === 'cur-1'
+    )
+    assert.equal(rootToggleExpanded?.textContent, 'Hide completed')
+
+    // Changing scopeKey resets expandedCompletedParentIds!
+    view.render(
+      container as unknown as HTMLElement,
+      { ...snap, scopeKey: 'local::ws-1::cur-2', version: 2 },
+      helpers
+    )
+    assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-1'), null)
+  })
+
+  it('invalidates inner orchestration cache on session-DB conflict, preserves waiting oldest child among 50, traverses mixed dispatch/fork chains, excludes >100 & depth-11 dispatches, and supports workspacePath suffix fallback', async () => {
+    const dir = makeTempDir('tt-review-r1-regressions-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createFullSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      const canonicalWs = 'github:acme/app::/tmp/acme-app'
+      const insTask = odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+      const insRec = sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+      const insChat = sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+
+      // 1. Current session has NO workspaceId in session DB -> must resolve via exact ::workspacePath suffix fallback!
+      insRec.run('sess-lead', JSON.stringify({ conversationName: 'Leader NoWs' }))
+
+      // 2. Seed 120 historical completed dispatches so #1 is beyond LIMIT 100 AND beyond 40-node display cap,
+      // and #80 is within LIMIT 100 but older than 40 displayed children -> marked 'waiting' in agents.list!
+      odb.exec('BEGIN')
+      for (let i = 1; i <= 120; i += 1) {
+        insTask.run(`t-h-${i}`, `Hist ${i}`, `Hist ${i}`)
+        insDc.run(`d-h-${i}`, `t-h-${i}`, 'sess-lead', `sess-h-${i}`, 'succeeded')
+        insWd.run(`d-h-${i}`, canonicalWs, 'stopped')
+      }
+      odb.exec('COMMIT')
+
+      // 3. Depth-11 orchestration chain under sess-lead (depth 11 exceeds MAX_DESCENDANT_NEST_DEPTH=10).
+      let deepParent = 'sess-lead'
+      for (let d = 1; d <= 11; d += 1) {
+        const sid = `sess-d-${d}`
+        insTask.run(`t-d-${d}`, `Deep ${d}`, `Deep ${d}`)
+        insDc.run(`d-d-${d}`, `t-d-${d}`, deepParent, sid, 'succeeded')
+        insWd.run(`d-d-${d}`, canonicalWs, 'stopped')
+        deepParent = sid
+      }
+
+      // 4. Mixed downward chains:
+      //    (a) current --dispatched--> sess-disp-a --forked--> sess-disp-fork-grand
+      //    (b) current --forked--> sess-fork-b --dispatched--> sess-fork-disp-grand
+      insTask.run('t-da', 'Disp A', 'Disp A')
+      insDc.run('d-da', 't-da', 'sess-lead', 'sess-disp-a', 'dispatched')
+      insWd.run('d-da', canonicalWs, 'ready')
+      insRec.run(
+        'sess-disp-fork-grand',
+        JSON.stringify({
+          conversationName: 'Disp->Fork Grand',
+          location: { workspaceId: canonicalWs },
+          forkedFrom: { sessionId: 'sess-disp-a' }
+        })
+      )
+
+      insRec.run(
+        'sess-fork-b',
+        JSON.stringify({
+          conversationName: 'Fork B',
+          location: { workspaceId: canonicalWs },
+          forkedFrom: { sessionId: 'sess-lead' }
+        })
+      )
+      insTask.run('t-fd', 'Fork->Disp Grand', 'Fork->Disp Grand')
+      insDc.run('d-fd', 't-fd', 'sess-fork-b', 'sess-fork-disp-grand', 'dispatched')
+      insWd.run('d-fd', canonicalWs, 'ready')
+
+      // 5. Child that initially has no session-DB conflict (accepted on poll 1), then gets ws-other on poll 2!
+      insTask.run('t-flip', 'Flip Child', 'Flip Child')
+      insDc.run('d-flip', 't-flip', 'sess-lead', 'sess-flip-conflict', 'dispatched')
+      insWd.run('d-flip', canonicalWs, 'ready')
+
+      let sessionFp = 'sess-fp-1'
+      const sessionReader = new SessionDbReader({
+        dbPath: sessionDbPath,
+        fingerprintFn: () => sessionFp
+      })
+      const orchReader = new OrchestrationDbReader({
+        dbPath: orchDbPath,
+        fingerprintFn: () => 'orch-fp-constant'
+      })
+
+      let agentsList: AgentListEntry[] = [
+        // Oldest within LIMIT 100 (#71, older than 40 newest) is waiting -> MUST appear in Thread Tree!
+        { terminalId: 't-wait', title: 'Hist 71', agent: 'codex', state: 'waiting', stateStartedAt: 10, sessionId: 'sess-h-71' },
+        // #1 is beyond LIMIT 100 AND live waiting -> MUST be spliced into Thread Tree AND excluded from Side chats (never vanish from both!)
+        { terminalId: 't-h1', title: 'Hist 1 Oldest', agent: 'codex', state: 'waiting', stateStartedAt: 11, sessionId: 'sess-h-1' },
+        // Depth 11 descendant -> MUST STILL be excluded from Side chats!
+        { terminalId: 't-d11', title: 'Deep 11', agent: 'codex', state: 'done', stateStartedAt: 12, sessionId: 'sess-d-11' },
+        // Mixed grandchildren -> MUST be in Thread Tree AND excluded from Side chats!
+        { terminalId: 't-df', title: 'Disp->Fork Grand', agent: 'codex', state: 'working', stateStartedAt: 13, sessionId: 'sess-disp-fork-grand' },
+        { terminalId: 't-fd', title: 'Fork->Disp Grand', agent: 'codex', state: 'working', stateStartedAt: 14, sessionId: 'sess-fork-disp-grand' },
+        // True sibling -> MUST remain in Side chats!
+        { terminalId: 't-sib', title: 'True Sibling', agent: 'codex', state: 'done', stateStartedAt: 15, sessionId: 'sess-true-sib' }
+      ]
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: { listAgents: async () => agentsList },
+        sessionDbReader: sessionReader,
+        orchestrationDbReader: orchReader
+      })
+
+      const scope = makeScope({
+        sessionId: 'sess-lead',
+        workspacePath: '/tmp/acme-app'
+      })
+
+      // Poll 1:
+      const r1 = await collector.collect(makeCtx(scope, false))
+      assert.equal(r1.status, 'ready')
+      assert.ok(r1.data?.threadTree)
+      const topChildren1 = r1.data.threadTree.current.children
+
+      // High #3 & R2 High #1: BOTH waiting older child sess-h-71 AND beyond-LIMIT-100 waiting sess-h-1
+      // MUST be present in Thread Tree (never dropped from both Thread Tree and Side chats)!
+      const waiting71 = topChildren1.find((c) => c.sessionId === 'sess-h-71')
+      assert.ok(waiting71)
+      assert.equal(waiting71.state, 'waiting')
+      const waiting1 = topChildren1.find((c) => c.sessionId === 'sess-h-1')
+      assert.ok(waiting1)
+      assert.equal(waiting1.state, 'waiting')
+      assert.equal(waiting1.title, 'Hist 1 Oldest')
+
+      // High #4: BOTH mixed grandchildren MUST appear nested in Thread Tree!
+      const dispA = topChildren1.find((c) => c.sessionId === 'sess-disp-a')
+      assert.ok(dispA?.children.some((c) => c.sessionId === 'sess-disp-fork-grand'))
+      const forkB = topChildren1.find((c) => c.sessionId === 'sess-fork-b')
+      assert.ok(forkB?.children.some((c) => c.sessionId === 'sess-fork-disp-grand'))
+
+      // High #4 & Medium #2: ONLY sess-true-sib remains in Side chats (sess-h-1, sess-d-11, and both mixed grandchildren excluded!).
+      assert.deepEqual(
+        r1.data.sideChats?.items.map((i) => i.sessionId),
+        ['sess-true-sib']
+      )
+
+      // Initially sess-flip-conflict is accepted (no session-DB conflict yet).
+      assert.equal(
+        topChildren1.some((c) => c.sessionId === 'sess-flip-conflict'),
+        true
+      )
+
+      // High #1: Now write a conflicting workspace B record ONLY into agent-session-domain.db
+      // while orchestration.db fingerprint remains COMPLETELY UNCHANGED, and run a NORMAL poll (manual=false)!
+      insChat.run('sess-flip-conflict', 'github:other/repo::/tmp/other', 'epoch-1', 1, 0)
+      sessionFp = 'sess-fp-2'
+
+      const r2 = await collector.collect(makeCtx(scope, false))
+      assert.equal(r2.status, 'ready')
+      assert.equal(
+        r2.data?.threadTree?.current.children.some((c) => c.sessionId === 'sess-flip-conflict'),
+        false
+      )
+
+      // High #3 cache-hit transition: with NO DB changes at all, sess-h-72 flips to 'waiting' in agents.list
+      // and must IMMEDIATELY appear in Thread Tree without waiting for cache expiry!
+      agentsList = [
+        ...agentsList,
+        { terminalId: 't-wait-72', title: 'Hist 72', agent: 'codex', state: 'waiting', stateStartedAt: 20, sessionId: 'sess-h-72' }
+      ]
+      const r3 = await collector.collect(makeCtx(scope, false))
+      assert.equal(
+        r3.data?.threadTree?.current.children.some(
+          (c) => c.sessionId === 'sess-h-72' && c.state === 'waiting'
+        ),
+        true
+      )
+
+      collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
+
+  it('rejects ambiguous same-assignee path-suffix matches, preserves exact 10th descendant level, and rejects conflicting multi-round parent dispatches regardless of order', async () => {
+    const dir = makeTempDir('tt-review-r2-regressions-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createFullSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      // Case 1 (R2 High #2): Same assignee dispatched twice with A::/tmp/a and B::/tmp/a while session DB has NO workspaceId.
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-ambig',
+        JSON.stringify({ conversationName: 'Ambiguous Leader' })
+      )
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'sess-ambig-fork',
+        JSON.stringify({
+          conversationName: 'Should Not Appear',
+          location: { workspaceId: 'repo-B::/tmp/a' },
+          forkedFrom: { sessionId: 'sess-ambig' }
+        })
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ambig-1',
+        null,
+        'sess-ambig',
+        'sess-same-worker',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ambig-1',
+        'repo-A::/tmp/a',
+        'stopped'
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ambig-2',
+        null,
+        'sess-ambig',
+        'sess-same-worker',
+        'dispatched'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ambig-2',
+        'repo-B::/tmp/a',
+        'ready'
+      )
+
+      const ambigCollector = createTasksAndThreadsCollector({
+        sideChatsHost: { listAgents: async () => [] },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+      const ambigRes = await ambigCollector.collect(
+        makeCtx(makeScope({ sessionId: 'sess-ambig', workspacePath: '/tmp/a' }))
+      )
+      // Must NOT misidentify repo-B::/tmp/a as unique and must NOT show forked child!
+      assert.equal(ambigRes.data?.threadTree ?? null, null)
+      ambigCollector.dispose?.()
+
+      // Case 2 (R2 Medium #1): 10-level deep active chain must retain exact 10th level!
+      const ws10 = 'repo-X::/tmp/depth10'
+      sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(
+        'root-10',
+        ws10,
+        'ep-1',
+        1,
+        0
+      )
+      sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        'root-10',
+        JSON.stringify({ conversationName: 'Root 10', location: { workspaceId: ws10 } })
+      )
+      let prev10 = 'root-10'
+      for (let level = 1; level <= 10; level += 1) {
+        const sid = `lvl-${level}`
+        odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+          `d-lvl-${level}`,
+          null,
+          prev10,
+          sid,
+          'dispatched'
+        )
+        odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+          `d-lvl-${level}`,
+          ws10,
+          'ready'
+        )
+        prev10 = sid
+      }
+
+      // Case 3 (R2 Medium #2): Conflicting multi-round dispatches (ws-other then ws10, AND ws10 then ws-other)
+      // must BOTH be rejected consistently in upward lineage exclusion!
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ba-1',
+        null,
+        'root-10',
+        'sess-conflict-ba',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ba-1',
+        'repo-OTHER::/tmp/other',
+        'stopped'
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ba-2',
+        null,
+        'root-10',
+        'sess-conflict-ba',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ba-2',
+        ws10,
+        'stopped'
+      )
+
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ab-1',
+        null,
+        'root-10',
+        'sess-conflict-ab',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ab-1',
+        ws10,
+        'stopped'
+      )
+      odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)').run(
+        'd-ab-2',
+        null,
+        'root-10',
+        'sess-conflict-ab',
+        'succeeded'
+      )
+      odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)').run(
+        'd-ab-2',
+        'repo-OTHER::/tmp/other',
+        'stopped'
+      )
+
+      const depth10Collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: 't-ba', title: 'Conflict BA', agent: 'codex', state: 'done', stateStartedAt: 10, sessionId: 'sess-conflict-ba' },
+            { terminalId: 't-ab', title: 'Conflict AB', agent: 'codex', state: 'done', stateStartedAt: 11, sessionId: 'sess-conflict-ab' }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+      const depth10Res = await depth10Collector.collect(
+        makeCtx(makeScope({ sessionId: 'root-10', workspacePath: '/tmp/depth10' }))
+      )
+      assert.equal(depth10Res.status, 'ready')
+      // Walk down 10 levels from current -> lvl-1 -> ... -> lvl-10!
+      let cursor = depth10Res.data?.threadTree?.current
+      for (let level = 1; level <= 10; level += 1) {
+        cursor = cursor?.children.find((c) => c.sessionId === `lvl-${level}`)
+        assert.ok(cursor, `expected level ${level} node to be present in Thread Tree`)
+      }
+      // Both conflicting multi-round sessions remain untouched in Side chats regardless of row order!
+      assert.deepEqual(
+        depth10Res.data?.sideChats?.items.map((i) => i.sessionId).sort(),
+        ['sess-conflict-ab', 'sess-conflict-ba']
+      )
+      depth10Collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
     }
   })
 })
