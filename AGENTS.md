@@ -19,7 +19,7 @@
 插件采用 Orca 原生零构建 TypeScript 架构（`execution: "trusted-worker"` 承载单后台 Node 进程、原生 `.ts` HTML 沙箱面板与底部状态栏，Git 安装即可运行，无需构建产物入库）：
 
 - **底座调度层（`src/core/`）**：托管权威工作区与会话上下文总线（`context-bus.ts`，携带 `scopeKey` 与单调递增 `generation` 代次）、跨区块只读快照总线、按区块独立隔离壳（超时、按 `(blockId, scopeKey)` 防重入、退避熔断、单区块输出体积上限）、基于 `AbortSignal` 与 15–20 s 续租长轮询的面板存活探针（`whenHidden: "close"` 休眠机制）、动态 `node:sqlite` 只读工具（含 `.db` + `-wal` 双指纹与单次行/字节预算）与安全 CLI 执行器。
-- **独立积木层（`src/blocks/<block>/`）**：7 个区块各自独立封装采集（`collector.ts`）、契约类型（`types.ts`）与视图渲染（`view.ts`），区块间禁止直接读写彼此内部状态，只通过底座只读总线订阅上游只读快照；Context 区块仅为展示消费者，不充当其他区块的前置依赖。
+- **独立积木层（`src/blocks/<block>/`）**：由 6 个侧栏面板区块视图 + 1 个原生底部状态栏区块组成；每个区块独立封装采集（`collector.ts`）与契约类型（`types.ts`），其中 6 个侧栏区块额外包含 HTML 面板视图渲染（`view.ts`），底部状态栏区块通过 Orca 原生状态栏承载而非渲染在侧栏 HTML 面板内。区块间禁止直接读写彼此内部状态，只通过底座只读总线订阅上游只读快照；Context 区块仅为展示消费者，不充当其他区块的前置依赖。
 - **薄面板壳（`src/panel/`）**：纯 TypeScript 加原生 DOM 渲染，直接采用 Orca 主题 CSS 变量；初始化调用内存态 `snapshot.getAll`，实时更新接收分区块增量推送；每个区块包裹独立 DOM Error Boundary；外部链接点击一律在 Panel 用户点击同步链路内直调 `window.orca.shell.openExternal`。
 
 ## 目录结构
@@ -28,11 +28,14 @@
 orca-summary-card/
 ├── AGENTS.md                                  # 本文件：原则、架构、目录与公开边界
 ├── CLAUDE.md                                  # 引用 @AGENTS.md
+├── LICENSE                                    # MIT 开源许可证
 ├── README.md                                  # 仓库介绍与入口
+├── icon.png                                   # Orca 插件图标
 ├── orca-plugin.json                           # Orca 插件清单 v2（原生 .ts 零构建）
 ├── package.json                               # 开发期类型检查、测试与校验脚本
 ├── tsconfig.json                              # TypeScript 严格配置
 ├── docs/
+│   ├── _assets/                               # README 使用的脱敏公开截图（须遵守公开边界）
 │   ├── ADR/                                   # 重大决策记录
 │   ├── designs/                               # 长期设计文档（不带日期，不链接 Plan）
 │   │   ├── summary-card.md                    # 整体设计（Total Design）
@@ -166,4 +169,4 @@ orca-summary-card/
 
 - 公司、私有仓库和内部项目的名称。
 - 个人的机器名、本机绝对路径、邮箱和账号信息。
-- 带有以上内容的截图、日志和示例数据；文档与示意图一律使用本仓库或同系列公开插件仓库及脱敏标识。
+- 带有以上内容的截图、日志和示例数据；文档、`docs/_assets/` 中的 README 截图与示意图一律使用本仓库或同系列公开插件仓库及脱敏标识。
