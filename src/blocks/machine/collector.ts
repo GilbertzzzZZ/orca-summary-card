@@ -1,11 +1,11 @@
 /**
  * Block 6 (Host) collector.
- * Samples local CPU / GPU / Memory / Disk every 8 s while the panel is active and drops
- * immediately to 60 s background sampling when closed (recording into the 3-tier history store
- * without pushing snapshots to closed panels). Reuses the cached snapshot on same-host
- * same-volume scope changes within pollIntervalMs so thread switches never trigger CPU
- * micro-windows or push duplicate history points. Remote or unconfirmed hosts return a quiet
- * ready remote-unavailable state in 0 ms without running any local commands.
+ * Samples local CPU / GPU / Memory / Disk every 5 s while active (panel open or recent
+ * activity after closing) and steps down to 60 s idle sampling after 5 min of inactivity,
+ * recording into the 3-tier history store and emitting allowlisted `SC_HOST1` log beacons
+ * even while viewing a remote workspace. Remote paired hosts read the freshest `SC_HOST1`
+ * beacon within a shared 5 s deadline (Full tier + in-memory remote history), automatically
+ * falling back to `diagnostics memory` (Basic tier) or quiet `remote-unavailable`.
  */
 
 import os from 'node:os'
@@ -17,8 +17,15 @@ import type {
 } from '../../core/block-contract.ts'
 import {
   runOrcaJson as defaultRunOrcaJson,
-  withEnvironmentArgs
+  withEnvironmentArgs,
+  type SubprocessPriority
 } from '../../core/orca-cli.ts'
+import {
+  RemoteHostBeaconReader,
+  encodeHostBeacon,
+  type BeaconIntervalMs,
+  type ParsedHostBeacon
+} from './beacon.ts'
 import { HostHistoryStore, type HostHistoryStorageAdapter } from './history-store.ts'
 import {
   DEFAULT_MIN_CPU_ELAPSED_MS,
@@ -35,17 +42,110 @@ import {
   type MachineMetricKind,
   type SampleLocalVitalsOptions
 } from './local-vitals.ts'
-import type { HostChipInfo, MachineBlockData, MachineMetricBar } from './types.ts'
+import type {
+  HostChipInfo,
+  HostHistoryQueryResult,
+  HostTrendRange,
+  MachineBlockData,
+  MachineMetricBar
+} from './types.ts'
 
-export const MACHINE_POLL_INTERVAL_MS = 8_000
-export const MACHINE_CLOSED_POLL_INTERVAL_MS = 60_000
-export const MACHINE_COLLECTOR_TIMEOUT_MS = 3_000
+export const MACHINE_POLL_INTERVAL_MS = 5_000
+export const MACHINE_CLOSED_POLL_INTERVAL_MS = 5_000
+export const MACHINE_IDLE_POLL_INTERVAL_MS = 60_000
+export const MACHINE_COLLECTOR_TIMEOUT_MS = 5_000
 export const CPU_BASELINE_MAX_AGE_MS = 90_000
 export const REMOTE_UNAVAILABLE_MESSAGE = 'Remote machine vitals unavailable'
+
+const REMOTE_TOTAL_BUDGET_MS = 4_600
+const REMOTE_DISCOVERY_CAP_MS = 1_200
+const REMOTE_LOG_READ_CAP_MS = 1_500
+const REMOTE_FALLBACK_RESERVE_MS = 1_500
+const MAX_REMOTE_HISTORY_ENVS = 8
+
+/**
+ * Bounded in-memory LRU registry (max 8 remote environments) holding deduplicated
+ * `SC_HOST1` beacon trend history per paired `envId`. Never persisted to storage.
+ */
+export class RemoteHostHistoryRegistry {
+  private readonly maxEntries: number
+  private readonly stores = new Map<string, HostHistoryStore>()
+
+  constructor(maxEntries: number = MAX_REMOTE_HISTORY_ENVS) {
+    this.maxEntries = Math.max(1, maxEntries)
+  }
+
+  ingest(envId: string, samples: readonly ParsedHostBeacon[]): number {
+    const key = envId.trim()
+    if (!key || samples.length === 0) {
+      return 0
+    }
+    const store = this.getOrCreate(key)
+    const sorted = [...samples].sort((a, b) => a.ts - b.ts)
+    let added = 0
+    for (const beacon of sorted) {
+      const inserted = store.recordIfNew({
+        sampledAt: beacon.ts,
+        cpu: beacon.cpu.available ? beacon.cpu.percent : null,
+        gpu: beacon.gpu.available ? beacon.gpu.percent : null,
+        memory: beacon.memory.available ? beacon.memory.percent : null,
+        disk: beacon.disk.available ? beacon.disk.percent : null,
+        memTotalBytes: beacon.memory.totalBytes ?? null,
+        diskTotalBytes: beacon.disk.totalBytes ?? null
+      })
+      if (inserted) {
+        added += 1
+      }
+    }
+    return added
+  }
+
+  query(envId: string, range: HostTrendRange, nowMs?: number): HostHistoryQueryResult | null {
+    const key = envId.trim()
+    const store = this.stores.get(key)
+    if (!store) {
+      return null
+    }
+    // Touch LRU order.
+    this.stores.delete(key)
+    this.stores.set(key, store)
+    const latestTs = store.getLatestSampleMs() ?? 0
+    const effectiveNowMs = Math.max(nowMs ?? Date.now(), latestTs)
+    return store.query(range, effectiveNowMs)
+  }
+
+  hasHistory(envId: string): boolean {
+    const store = this.stores.get(envId.trim())
+    return store !== undefined && store.getLatestSampleMs() !== null
+  }
+
+  clear(): void {
+    this.stores.clear()
+  }
+
+  private getOrCreate(key: string): HostHistoryStore {
+    const existing = this.stores.get(key)
+    if (existing) {
+      this.stores.delete(key)
+      this.stores.set(key, existing)
+      return existing
+    }
+    if (this.stores.size >= this.maxEntries) {
+      const oldestKey = this.stores.keys().next().value
+      if (oldestKey !== undefined) {
+        this.stores.delete(oldestKey)
+      }
+    }
+    const created = new HostHistoryStore()
+    this.stores.set(key, created)
+    return created
+  }
+}
 
 export interface MachineCollectorOptions {
   readonly pollIntervalMs?: number
   readonly closedPollIntervalMs?: number
+  readonly idlePollIntervalMs?: number
   readonly timeoutMs?: number
   readonly commandTimeoutMs?: number
   readonly minCpuElapsedMs?: number
@@ -54,9 +154,18 @@ export interface MachineCollectorOptions {
   readonly readChipInfo?: () => Promise<HostChipInfo | null>
   readonly historyStore?: HostHistoryStore
   readonly historyStorage?: HostHistoryStorageAdapter
+  readonly isPanelActive?: () => boolean
+  readonly getCurrentPollIntervalMs?: () => number | null
+  readonly onBeaconLine?: (line: string) => void
+  readonly remoteBeaconReader?: RemoteHostBeaconReader
+  readonly remoteHistoryRegistry?: RemoteHostHistoryRegistry
   readonly runOrcaJson?: <T>(
     args: readonly string[],
-    opts?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
+    opts?: {
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+      readonly priority?: SubprocessPriority
+    }
   ) => Promise<T>
   readonly now?: () => number
 }
@@ -104,6 +213,7 @@ export function createMachineCollector(
 ): BlockCollector<MachineBlockData> {
   const pollIntervalMs = options.pollIntervalMs ?? MACHINE_POLL_INTERVAL_MS
   const closedPollIntervalMs = options.closedPollIntervalMs ?? MACHINE_CLOSED_POLL_INTERVAL_MS
+  const idlePollIntervalMs = options.idlePollIntervalMs ?? MACHINE_IDLE_POLL_INTERVAL_MS
   const sampleVitals = options.sampleVitals ?? sampleLocalVitals
   const now = options.now ?? options.deps?.now ?? Date.now
   const effectiveDeps: LocalVitalsDeps | undefined =
@@ -116,6 +226,16 @@ export function createMachineCollector(
   const statDevFn = options.deps?.statDev ?? defaultStatDev
   const historyStore = options.historyStore ?? new HostHistoryStore()
   const historyStorage = options.historyStorage
+  const runOrcaJsonFn = options.runOrcaJson ?? defaultRunOrcaJson
+  const remoteHistoryRegistry = options.remoteHistoryRegistry ?? new RemoteHostHistoryRegistry()
+  const remoteBeaconReader =
+    options.remoteBeaconReader ??
+    new RemoteHostBeaconReader({
+      runOrcaJson: runOrcaJsonFn,
+      now,
+      maxDiscoveryTimeoutMs: REMOTE_DISCOVERY_CAP_MS,
+      maxLogReadTimeoutMs: REMOTE_LOG_READ_CAP_MS
+    })
 
   let prevCpuSample: CpuTimesSample | null = null
   let prevCpuSampledAt: number | null = null
@@ -134,7 +254,149 @@ export function createMachineCollector(
   let remoteCachedSampledAt: number | null = null
   let remoteCachedHostKey: string | null = null
   let lastSeenHostIdentityKey: string | null = null
-  const runOrcaJsonFn = options.runOrcaJson ?? defaultRunOrcaJson
+  let lastLocalDiskTargetPath: string | null = null
+  let lastLocalSampledAt: number | null = null
+  let lastEmittedBeaconIv: number | null = null
+
+  const getCurrentBeaconIv = (): BeaconIntervalMs => {
+    const activeIv = options.getCurrentPollIntervalMs?.()
+    return activeIv === idlePollIntervalMs || activeIv === MACHINE_IDLE_POLL_INTERVAL_MS
+      ? 60_000
+      : 5_000
+  }
+
+  const emitBeacon = (
+    sample: LocalVitalsSample,
+    resolvedCpu: MachineMetricBar,
+    chip: HostChipInfo | null,
+    iv: BeaconIntervalMs
+  ): void => {
+    if (!options.onBeaconLine) {
+      return
+    }
+    const line = encodeHostBeacon({
+      ts: sample.sampledAt,
+      iv,
+      chip,
+      cpu: resolvedCpu,
+      gpu: sample.gpu,
+      memory: sample.memory,
+      disk: sample.disk,
+      loadAvg: sample.loadAvg
+    })
+    if (line === null) {
+      return
+    }
+    lastEmittedBeaconIv = iv
+    try {
+      options.onBeaconLine(line)
+    } catch {
+      // Swallow beacon logging errors so sampling is never disrupted.
+    }
+  }
+
+  interface LocalSampleOutcome {
+    readonly sample: LocalVitalsSample
+    readonly chip: HostChipInfo | null
+    readonly resolvedCpu: MachineMetricBar
+    readonly volumeKey: string
+    readonly baselineExpired: boolean
+    readonly cpuBaselineWarming: boolean
+  }
+
+  const sampleAndRecordLocal = async (
+    targetPath: string,
+    signal: AbortSignal,
+    isRemoteBackground: boolean,
+    currentTime: number,
+    iv: BeaconIntervalMs
+  ): Promise<LocalSampleOutcome | null> => {
+    if (signal.aborted) {
+      return null
+    }
+    const volumeKey = buildVolumeKey(targetPath, statDevFn)
+
+    // Expire stale CPU baselines (e.g. after panel sleep/wake) so post-wake
+    // CPU readings never reflect long-dormant averages.
+    const baselineExpired =
+      prevCpuSample !== null &&
+      prevCpuSampledAt !== null &&
+      currentTime - prevCpuSampledAt > CPU_BASELINE_MAX_AGE_MS
+    const activePrevCpuSample =
+      prevCpuSample !== null && !baselineExpired ? prevCpuSample : null
+    const cpuBaselineWarming = activePrevCpuSample === null
+
+    const [chip, sample] = await Promise.all([
+      ensureChipInfo(),
+      sampleVitals({
+        targetPath,
+        signal,
+        prevCpuSample: activePrevCpuSample,
+        lastValidCpuMetric,
+        minCpuElapsedMs,
+        commandTimeoutMs,
+        deps: effectiveDeps
+      })
+    ])
+
+    // Never commit cache, CPU baseline, beacon, or history points from an aborted sample.
+    if (signal.aborted) {
+      return null
+    }
+
+    if (!sample.cpuTooShort && sample.cpuSample) {
+      prevCpuSample = sample.cpuSample
+      prevCpuSampledAt = sample.cpuSample.sampledAt ?? sample.sampledAt
+    }
+
+    let resolvedCpu = sample.cpu
+    if (sample.cpu.available && !sample.cpuTooShort) {
+      lastValidCpuMetric = sample.cpu
+    } else if (baselineExpired || sample.cpuTooShort) {
+      resolvedCpu = lastValidCpuMetric ?? UNAVAILABLE_METRIC
+    }
+
+    lastLocalSampledAt = sample.sampledAt
+
+    // Cold-start direct remote boot protection: if homedir() resolves to a different
+    // volume than persisted 28-day disk history, omit disk fields so clearDiskSeries()
+    // is never triggered while CPU/GPU/Memory recording and beacon emission continue.
+    const persistedVolumeKey = historyStore.getDiskVolumeKey()
+    const skipDiskWrite =
+      isRemoteBackground &&
+      lastLocalDiskTargetPath === null &&
+      persistedVolumeKey !== null &&
+      volumeKey !== persistedVolumeKey
+
+    historyStore.record({
+      sampledAt: sample.sampledAt,
+      cpu: sample.cpu.available && !sample.cpuTooShort ? sample.cpu.percent : null,
+      gpu: sample.gpu.available ? sample.gpu.percent : null,
+      memory: sample.memory.available ? sample.memory.percent : null,
+      disk: skipDiskWrite ? null : sample.disk.available ? sample.disk.percent : null,
+      memTotalBytes: sample.memory.totalBytes ?? null,
+      ...(skipDiskWrite
+        ? {}
+        : {
+            diskTotalBytes: sample.disk.totalBytes ?? null,
+            diskVolumeKey: volumeKey
+          })
+    })
+    if (historyStorage) {
+      void historyStore.maybeFlush(historyStorage, false, sample.sampledAt)
+    }
+
+    emitBeacon(sample, resolvedCpu, chip, iv)
+
+    return {
+      sample,
+      chip,
+      resolvedCpu,
+      volumeKey,
+      baselineExpired,
+      cpuBaselineWarming
+    }
+  }
 
   // Decoupled from per-collect AbortSignal so rapid scope switches during startup
   // cannot abort sysctl/ioreg and permanently poison the static chip info cache.
@@ -204,6 +466,7 @@ export function createMachineCollector(
     id: 'machine',
     pollIntervalMs,
     closedPollIntervalMs,
+    idlePollIntervalMs,
     keepAliveWhenPanelClosed: true,
     refreshOnScopeChange: true,
     timeoutMs: options.timeoutMs ?? MACHINE_COLLECTOR_TIMEOUT_MS,
@@ -211,129 +474,33 @@ export function createMachineCollector(
     async collect(ctx: BlockCollectContext): Promise<BlockCollectResult<MachineBlockData>> {
       const hostIdentityKey = buildHostIdentityKey(ctx)
       const currentTime = now()
+      const currentIv = getCurrentBeaconIv()
+      const ivChanged = lastEmittedBeaconIv !== null && currentIv !== lastEmittedBeaconIv
 
       if (ctx.scope.isRemote || !ctx.scope.hostConfirmedLocal) {
         lastSeenHostIdentityKey = hostIdentityKey
         const envId = ctx.scope.environmentId?.trim() ?? ''
-        if (!envId) {
-          return {
-            status: 'ready',
-            data: {
-              state: 'remote-unavailable',
-              hostLabel: ctx.scope.hostLabel,
-              isRemoteHost: true,
-              supportsHistory: false,
-              cpu: UNAVAILABLE_METRIC,
-              gpu: UNAVAILABLE_METRIC,
-              memory: UNAVAILABLE_METRIC,
-              disk: UNAVAILABLE_METRIC,
-              chip: null,
-              history: null,
-              diskVolumeKey: null,
-              loadAvg: null,
-              sampledAt: currentTime
-            }
-          }
-        }
+        const localTargetPath = lastLocalDiskTargetPath ?? (homedirFn() || '/')
+        const localDue =
+          lastLocalSampledAt === null ||
+          currentTime < lastLocalSampledAt ||
+          currentTime - lastLocalSampledAt >= currentIv ||
+          ivChanged
 
-        const remoteCacheFresh =
-          !ctx.manual &&
-          remoteCachedResult !== null &&
-          remoteCachedSampledAt !== null &&
-          remoteCachedHostKey === hostIdentityKey &&
-          currentTime >= remoteCachedSampledAt &&
-          currentTime - remoteCachedSampledAt < pollIntervalMs
-        if (remoteCacheFresh && remoteCachedResult !== null) {
-          return remoteCachedResult
-        }
+        const runBackgroundLocal = (): Promise<LocalSampleOutcome | null> =>
+          localDue
+            ? sampleAndRecordLocal(localTargetPath, ctx.signal, true, currentTime, currentIv).catch(
+                () => null
+              )
+            : Promise.resolve(null)
 
-        try {
-          const resp = await runOrcaJsonFn<RemoteDiagnosticsMemoryResponse>(
-            withEnvironmentArgs(['diagnostics', 'memory', '--json'], envId),
-            {
-              timeoutMs: Math.min(2_500, options.timeoutMs ?? MACHINE_COLLECTOR_TIMEOUT_MS),
-              signal: ctx.signal
-            }
-          )
-          const hostObj = resp?.ok !== false ? resp?.result?.host : undefined
-          const totalMem =
-            typeof hostObj?.totalMemory === 'number' && Number.isFinite(hostObj.totalMemory)
-              ? hostObj.totalMemory
-              : null
-          const usedMem =
-            typeof hostObj?.usedMemory === 'number' && Number.isFinite(hostObj.usedMemory)
-              ? hostObj.usedMemory
-              : null
-          const memPct =
-            typeof hostObj?.memoryUsagePercent === 'number' &&
-            Number.isFinite(hostObj.memoryUsagePercent)
-              ? hostObj.memoryUsagePercent
-              : null
-          const cores =
-            typeof hostObj?.cpuCoreCount === 'number' &&
-            Number.isFinite(hostObj.cpuCoreCount) &&
-            hostObj.cpuCoreCount > 0
-              ? Math.round(hostObj.cpuCoreCount)
-              : null
-          const load1m =
-            typeof hostObj?.loadAverage1m === 'number' && Number.isFinite(hostObj.loadAverage1m)
-              ? hostObj.loadAverage1m
-              : null
-
-          const memoryMetric =
-            totalMem !== null && usedMem !== null
-              ? buildBytesMetricBar(usedMem, totalMem, memPct)
-              : UNAVAILABLE_METRIC
-
-          if (memoryMetric.available || cores !== null || load1m !== null) {
-            const chip: HostChipInfo | null =
-              cores !== null
-                ? {
-                    brand: null,
-                    summary: `${cores}C`,
-                    detail: `${cores} CPU cores`,
-                    cpuCores: cores,
-                    perfCores: null,
-                    effCores: null,
-                    gpuCores: null,
-                    arch: 'remote'
-                  }
-                : null
-            const result: BlockCollectResult<MachineBlockData> = {
-              status: 'ready',
-              data: {
-                state: 'local',
-                hostLabel: ctx.scope.hostLabel,
-                isRemoteHost: true,
-                supportsHistory: false,
-                cpu: UNAVAILABLE_METRIC,
-                gpu: UNAVAILABLE_METRIC,
-                memory: memoryMetric,
-                disk: UNAVAILABLE_METRIC,
-                chip,
-                history: null,
-                diskVolumeKey: null,
-                loadAvg: load1m !== null ? [load1m] : null,
-                sampledAt: currentTime
-              }
-            }
-            if (!ctx.signal.aborted) {
-              remoteCachedResult = result
-              remoteCachedSampledAt = currentTime
-              remoteCachedHostKey = hostIdentityKey
-            }
-            return result
-          }
-        } catch {
-          // Fall through to quiet remote-unavailable notice when paired host is offline.
-        }
-
-        return {
+        const makeUnavailableRemote = (): BlockCollectResult<MachineBlockData> => ({
           status: 'ready',
           data: {
             state: 'remote-unavailable',
             hostLabel: ctx.scope.hostLabel,
             isRemoteHost: true,
+            remoteTier: 'unavailable',
             supportsHistory: false,
             cpu: UNAVAILABLE_METRIC,
             gpu: UNAVAILABLE_METRIC,
@@ -345,12 +512,172 @@ export function createMachineCollector(
             loadAvg: null,
             sampledAt: currentTime
           }
+        })
+
+        // Panel closed on remote scope: 0 remote CLI calls, preserve cached remote snapshot
+        // (with its original sampledAt so onPanelWake never skips), keep local beacon alive.
+        if (options.isPanelActive?.() === false) {
+          await runBackgroundLocal()
+          if (remoteCachedResult !== null && remoteCachedHostKey === hostIdentityKey) {
+            return remoteCachedResult
+          }
+          return makeUnavailableRemote()
         }
+
+        if (!envId) {
+          await runBackgroundLocal()
+          return makeUnavailableRemote()
+        }
+
+        const remoteCacheFresh =
+          !ctx.manual &&
+          remoteCachedResult !== null &&
+          remoteCachedSampledAt !== null &&
+          remoteCachedHostKey === hostIdentityKey &&
+          currentTime >= remoteCachedSampledAt &&
+          currentTime - remoteCachedSampledAt < pollIntervalMs
+        if (remoteCacheFresh && remoteCachedResult !== null) {
+          await runBackgroundLocal()
+          return remoteCachedResult
+        }
+
+        const localPromise = runBackgroundLocal()
+        const deadlineAt = Date.now() + REMOTE_TOTAL_BUDGET_MS
+
+        let remoteResult: BlockCollectResult<MachineBlockData> | null = null
+
+        // Full tier: read freshest SC_HOST1 log beacon while reserving >= 1.5 s for Basic fallback.
+        try {
+          const beaconDeadline = deadlineAt - REMOTE_FALLBACK_RESERVE_MS
+          const beaconRead = await remoteBeaconReader.read(envId, {
+            signal: ctx.signal,
+            deadlineAt: beaconDeadline
+          })
+          if (beaconRead.latest) {
+            remoteHistoryRegistry.ingest(envId, beaconRead.samples)
+            remoteResult = {
+              status: 'ready',
+              data: {
+                state: 'local',
+                hostLabel: ctx.scope.hostLabel,
+                isRemoteHost: true,
+                remoteTier: 'full',
+                supportsHistory: true,
+                cpu: beaconRead.latest.cpu,
+                gpu: beaconRead.latest.gpu,
+                memory: beaconRead.latest.memory,
+                disk: beaconRead.latest.disk,
+                chip: beaconRead.latest.chip,
+                history: null,
+                diskVolumeKey: null,
+                loadAvg: beaconRead.latest.loadAvg,
+                sampledAt: beaconRead.latest.ts
+              }
+            }
+          }
+        } catch {
+          // Fall through to Basic tier diagnostics memory probe.
+        }
+
+        // Basic tier fallback: orca diagnostics memory --environment <envId> --json.
+        if (remoteResult === null && !ctx.signal.aborted) {
+          try {
+            const remainingBudgetMs = Math.max(1, Math.min(2_500, deadlineAt - Date.now()))
+            const resp = await runOrcaJsonFn<RemoteDiagnosticsMemoryResponse>(
+              withEnvironmentArgs(['diagnostics', 'memory', '--json'], envId),
+              {
+                timeoutMs: remainingBudgetMs,
+                signal: ctx.signal,
+                priority: 'high'
+              }
+            )
+            const hostObj = resp?.ok !== false ? resp?.result?.host : undefined
+            const totalMem =
+              typeof hostObj?.totalMemory === 'number' && Number.isFinite(hostObj.totalMemory)
+                ? hostObj.totalMemory
+                : null
+            const usedMem =
+              typeof hostObj?.usedMemory === 'number' && Number.isFinite(hostObj.usedMemory)
+                ? hostObj.usedMemory
+                : null
+            const memPct =
+              typeof hostObj?.memoryUsagePercent === 'number' &&
+              Number.isFinite(hostObj.memoryUsagePercent)
+                ? hostObj.memoryUsagePercent
+                : null
+            const cores =
+              typeof hostObj?.cpuCoreCount === 'number' &&
+              Number.isFinite(hostObj.cpuCoreCount) &&
+              hostObj.cpuCoreCount > 0
+                ? Math.round(hostObj.cpuCoreCount)
+                : null
+            const load1m =
+              typeof hostObj?.loadAverage1m === 'number' && Number.isFinite(hostObj.loadAverage1m)
+                ? hostObj.loadAverage1m
+                : null
+
+            const memoryMetric =
+              totalMem !== null && usedMem !== null
+                ? buildBytesMetricBar(usedMem, totalMem, memPct)
+                : UNAVAILABLE_METRIC
+
+            if (memoryMetric.available || cores !== null || load1m !== null) {
+              const chip: HostChipInfo | null =
+                cores !== null
+                  ? {
+                      brand: null,
+                      summary: `${cores}C`,
+                      detail: `${cores} CPU cores`,
+                      cpuCores: cores,
+                      perfCores: null,
+                      effCores: null,
+                      gpuCores: null,
+                      arch: 'remote'
+                    }
+                  : null
+              remoteResult = {
+                status: 'ready',
+                data: {
+                  state: 'local',
+                  hostLabel: ctx.scope.hostLabel,
+                  isRemoteHost: true,
+                  remoteTier: 'basic',
+                  supportsHistory: false,
+                  cpu: UNAVAILABLE_METRIC,
+                  gpu: UNAVAILABLE_METRIC,
+                  memory: memoryMetric,
+                  disk: UNAVAILABLE_METRIC,
+                  chip,
+                  history: null,
+                  diskVolumeKey: null,
+                  loadAvg: load1m !== null ? [load1m] : null,
+                  sampledAt: currentTime
+                }
+              }
+            }
+          } catch {
+            // Fall through to quiet remote-unavailable notice when paired host is offline.
+          }
+        }
+
+        await localPromise
+
+        if (remoteResult !== null) {
+          if (!ctx.signal.aborted) {
+            remoteCachedResult = remoteResult
+            remoteCachedSampledAt = currentTime
+            remoteCachedHostKey = hostIdentityKey
+          }
+          return remoteResult
+        }
+
+        return makeUnavailableRemote()
       }
 
       const rawTarget = ctx.scope.workspacePath?.trim()
       const targetPath = rawTarget && rawTarget.length > 0 ? rawTarget : (homedirFn() || '/')
       const volumeKey = buildVolumeKey(targetPath, statDevFn)
+      lastLocalDiskTargetPath = targetPath
 
       const hostChanged =
         lastSeenHostIdentityKey !== null && lastSeenHostIdentityKey !== hostIdentityKey
@@ -360,6 +687,7 @@ export function createMachineCollector(
         cachedHostIdentityKey === hostIdentityKey &&
         cachedVolumeKey === volumeKey &&
         !hostChanged &&
+        !ivChanged &&
         currentTime >= cachedSampledAt &&
         currentTime - cachedSampledAt < pollIntervalMs
 
@@ -371,62 +699,13 @@ export function createMachineCollector(
         return cachedResult
       }
 
-      // Expire stale CPU baselines (e.g. after panel sleep/wake) so post-wake
-      // CPU readings never reflect long-dormant averages.
-      const baselineExpired =
-        prevCpuSample !== null &&
-        prevCpuSampledAt !== null &&
-        currentTime - prevCpuSampledAt > CPU_BASELINE_MAX_AGE_MS
-      const activePrevCpuSample =
-        prevCpuSample !== null && !baselineExpired ? prevCpuSample : null
-      const cpuBaselineWarming = activePrevCpuSample === null
-
-      const [chip, sample] = await Promise.all([
-        ensureChipInfo(),
-        sampleVitals({
-          targetPath,
-          signal: ctx.signal,
-          prevCpuSample: activePrevCpuSample,
-          lastValidCpuMetric,
-          minCpuElapsedMs,
-          commandTimeoutMs,
-          deps: effectiveDeps
-        })
-      ])
-
-      // Never commit cache, CPU baseline, or history points from an aborted sample.
-      if (ctx.signal.aborted) {
+      const outcome = await sampleAndRecordLocal(targetPath, ctx.signal, false, currentTime, currentIv)
+      if (!outcome) {
         return { status: 'hidden', data: null }
       }
 
       lastSeenHostIdentityKey = hostIdentityKey
-
-      if (!sample.cpuTooShort && sample.cpuSample) {
-        prevCpuSample = sample.cpuSample
-        prevCpuSampledAt = sample.cpuSample.sampledAt ?? sample.sampledAt
-      }
-
-      let resolvedCpu = sample.cpu
-      if (sample.cpu.available && !sample.cpuTooShort) {
-        lastValidCpuMetric = sample.cpu
-      } else if (baselineExpired || sample.cpuTooShort) {
-        resolvedCpu = lastValidCpuMetric ?? UNAVAILABLE_METRIC
-      }
-
-      // Never record stale pre-sleep lastValidCpuMetric into history buckets.
-      historyStore.record({
-        sampledAt: sample.sampledAt,
-        cpu: sample.cpu.available && !sample.cpuTooShort ? sample.cpu.percent : null,
-        gpu: sample.gpu.available ? sample.gpu.percent : null,
-        memory: sample.memory.available ? sample.memory.percent : null,
-        disk: sample.disk.available ? sample.disk.percent : null,
-        memTotalBytes: sample.memory.totalBytes ?? null,
-        diskTotalBytes: sample.disk.totalBytes ?? null,
-        diskVolumeKey: volumeKey
-      })
-      if (historyStorage) {
-        void historyStore.maybeFlush(historyStorage, false, sample.sampledAt)
-      }
+      const { sample, chip, resolvedCpu, cpuBaselineWarming } = outcome
 
       const data: MachineBlockData = {
         state: 'local',
@@ -479,7 +758,7 @@ export function createMachineCollector(
         }
       }
 
-      // Only reuse healthy snapshots from the 8s cache so transient degraded/error states recover immediately.
+      // Only reuse healthy snapshots from the 5s cache so transient degraded/error states recover immediately.
       if (result.status === 'ready') {
         cachedResult = result
         cachedSampledAt = sample.sampledAt
@@ -501,7 +780,14 @@ export function createMachineCollector(
       cachedSampledAt = null
       cachedHostIdentityKey = null
       cachedVolumeKey = null
+      remoteCachedResult = null
+      remoteCachedSampledAt = null
+      remoteCachedHostKey = null
       lastSeenHostIdentityKey = null
+      lastLocalDiskTargetPath = null
+      lastLocalSampledAt = null
+      lastEmittedBeaconIv = null
+      remoteBeaconReader.clear()
     }
   }
 }

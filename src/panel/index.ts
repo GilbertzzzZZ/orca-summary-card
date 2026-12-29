@@ -809,6 +809,10 @@ export class PanelShell {
         if (this.disposed) {
           return null
         }
+        const activeBefore = isScopeStillActive()
+        if (!activeBefore.ok) {
+          return null
+        }
         try {
           const raw = await this.bridge.request(IPC_METHODS.HOST_GET_HISTORY, { range })
           if (this.disposed) {
@@ -819,6 +823,23 @@ export class PanelShell {
             return null
           }
           if (this.workerRuntimeId !== null && parsed.runtimeId !== this.workerRuntimeId) {
+            return null
+          }
+          const activeAfter = isScopeStillActive()
+          if (!activeAfter.ok) {
+            return null
+          }
+          const liveScope = this.currentScope
+          if (liveScope !== null) {
+            if (parsed.generation !== liveScope.generation || parsed.scopeKey !== liveScope.scopeKey) {
+              return null
+            }
+          }
+          if (
+            binding !== null &&
+            binding.scopeKey !== GLOBAL_SCOPE_KEY &&
+            (parsed.scopeKey !== binding.scopeKey || parsed.generation !== binding.generation)
+          ) {
             return null
           }
           return parsed

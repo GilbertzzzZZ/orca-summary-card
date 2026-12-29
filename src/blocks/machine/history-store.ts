@@ -441,6 +441,7 @@ export class HostHistoryStore {
   private memTotalBytes: number | null = null
   private diskTotalBytes: number | null = null
   private earliestSampleMs: number | null = null
+  private maxRecordedTs = 0
   private dirtyM1 = false
   private readonly dirtyM15Slots = new Set<number>()
   private unhydratedM1 = false
@@ -454,6 +455,26 @@ export class HostHistoryStore {
 
   getDiskVolumeKey(): string | null {
     return this.diskVolumeKey
+  }
+
+  getLatestSampleMs(): number | null {
+    return this.maxRecordedTs > 0 ? this.maxRecordedTs : null
+  }
+
+  recordIfNew(sample: HostHistorySampleInput, minSpacingMs: number = 2_000): boolean {
+    if (!Number.isFinite(sample.sampledAt) || sample.sampledAt <= 0) {
+      return false
+    }
+    const roundedTs = Math.round(sample.sampledAt)
+    if (
+      this.maxRecordedTs > 0 &&
+      (roundedTs <= this.maxRecordedTs || roundedTs - this.maxRecordedTs < minSpacingMs)
+    ) {
+      return false
+    }
+    const prevMax = this.maxRecordedTs
+    this.record(sample)
+    return this.maxRecordedTs > prevMax
   }
 
   hasDirtyShards(): boolean {
@@ -506,6 +527,9 @@ export class HostHistoryStore {
     const roundedSampledAt = Math.round(sampledAt)
     if (this.earliestSampleMs === null || roundedSampledAt < this.earliestSampleMs) {
       this.earliestSampleMs = roundedSampledAt
+    }
+    if (roundedSampledAt > this.maxRecordedTs) {
+      this.maxRecordedTs = roundedSampledAt
     }
 
     // Tier 1: raw points in memory (keep sorted by timestamp).

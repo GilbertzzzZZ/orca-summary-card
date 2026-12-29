@@ -9,6 +9,8 @@ import {
   measureHostPayloadCost,
   parseHostHistoryRequest
 } from '../../src/core/ipc.ts'
+import { RemoteHostHistoryRegistry } from '../../src/blocks/machine/collector.ts'
+import { encodeHostBeacon, parseHostBeaconLine } from '../../src/blocks/machine/beacon.ts'
 import {
   HOST_HISTORY_FLUSH_INTERVAL_MS,
   HOST_HISTORY_M15_KEYS,
@@ -538,5 +540,47 @@ describe('HostHistoryStore & IPC contracts', () => {
     })
     const q3 = freshAfterExpired.query('28d', t0 + 8_000)
     assert.ok(q3.recordedSec <= 15, `Expected ~8s after expired hydrate, got ${q3.recordedSec}`)
+  })
+
+  it('uses stepSec=5 for 10m range, deduplicates overlapping batches via recordIfNew, and handles fast remote clocks', () => {
+    assert.equal(HOST_TREND_RANGE_SPECS['10m'].stepSec, 5)
+
+    const store = new HostHistoryStore()
+    const t1 = Date.UTC(2026, 11, 29, 10, 0, 10)
+    const t2 = t1 + 5_000
+    const t3 = t2 + 5_000
+    const t4 = t3 + 5_000
+
+    assert.equal(store.recordIfNew({ sampledAt: t1, cpu: 10, gpu: 5, memory: 40, disk: 30 }), true)
+    assert.equal(store.recordIfNew({ sampledAt: t2, cpu: 20, gpu: 5, memory: 40, disk: 30 }), true)
+    assert.equal(store.recordIfNew({ sampledAt: t3, cpu: 30, gpu: 5, memory: 40, disk: 30 }), true)
+    // Overlapping batch [t2, t3, t4] skips t2 & t3 and records only t4.
+    assert.equal(store.recordIfNew({ sampledAt: t2, cpu: 99, gpu: 5, memory: 40, disk: 30 }), false)
+    assert.equal(store.recordIfNew({ sampledAt: t3, cpu: 99, gpu: 5, memory: 40, disk: 30 }), false)
+    assert.equal(store.recordIfNew({ sampledAt: t4, cpu: 40, gpu: 5, memory: 40, disk: 30 }), true)
+    assert.equal(store.getLatestSampleMs(), t4)
+
+    // Verify zero double counting in m1 bucket (4 samples: 10,20,30,40 -> sum10 = 1000, cnt = 4).
+    const m1 = store.serializeM1()
+    assert.equal(m1.cpuCnt[0], 4)
+    assert.equal(m1.cpuSum10[0], 1000)
+
+    // RemoteHostHistoryRegistry handles +20s fast remote clock without dropping latest 10m point.
+    const registry = new RemoteHostHistoryRegistry()
+    const localNow = Date.UTC(2026, 11, 29, 11, 0, 0)
+    const fastRemoteTs = localNow + 20_000
+    const beacon = parseHostBeaconLine(
+      encodeHostBeacon({
+        ts: fastRemoteTs,
+        iv: 5_000,
+        cpu: { available: true, percent: 33, valueText: '33%' }
+      })!
+    )!
+    registry.ingest('env-fast', [beacon])
+    assert.equal(registry.hasHistory('env-fast'), true)
+    const q = registry.query('env-fast', '10m', localNow)
+    assert.ok(q)
+    assert.deepEqual(q.cpu.avg, [33])
+    assert.equal(q.timestamps[0], fastRemoteTs)
   })
 })

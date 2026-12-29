@@ -55,7 +55,7 @@ export const HOST_TREND_RANGE_SPECS: Readonly<Record<HostTrendRange, HostTrendRa
     id: '10m',
     label: '10 Minutes',
     windowSec: 600,
-    stepSec: 8,
+    stepSec: 5,
     tickIntervalSec: 300,
     hoverFormat: 'HH:MM:SS'
   },
@@ -160,6 +160,8 @@ export interface MachineBlockData {
   readonly hostLabel: string
   /** True when metrics come from a paired remote Orca server (`diagnostics memory --environment`). */
   readonly isRemoteHost?: boolean
+  /** Remote capability tier: `full` (SC_HOST1 beacon), `basic` (diagnostics memory), or `unavailable`. */
+  readonly remoteTier?: 'full' | 'basic' | 'unavailable'
   /** False when local 3-tier trend history is not available for this host (hides trend controls). */
   readonly supportsHistory?: boolean
   readonly cpu: MachineMetricBar
