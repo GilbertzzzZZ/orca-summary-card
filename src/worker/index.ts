@@ -18,6 +18,7 @@ import {
   type StatusBarWorkspaceListResult
 } from '../blocks/status-bar/collector.ts'
 import { createTasksAndThreadsCollector } from '../blocks/tasks-and-threads/collector.ts'
+import { OrchestrationDbReader } from '../blocks/tasks-and-threads/orchestration-db.ts'
 import { SessionDbReader } from '../blocks/tasks-and-threads/session-db.ts'
 import type { SideChatsHostAdapter } from '../blocks/tasks-and-threads/side-chats-collector.ts'
 import { ForkReverseIndexCache } from '../blocks/tasks-and-threads/thread-tree-collector.ts'
@@ -174,6 +175,7 @@ export async function createWorkerRuntime(
   let statusBarController: StatusBarController | null = null
   let githubCache: GitHubCache | null = null
   let sessionDbReader: SessionDbReader | null = null
+  let orchestrationDbReader: OrchestrationDbReader | null = null
   let forkIndexCache: ForkReverseIndexCache | null = null
   let expandedReposMap: ExpandedByWorkspaceMap = {}
   let issueReadStateMap: IssueReadStateMap = {}
@@ -362,6 +364,7 @@ export async function createWorkerRuntime(
         })
         const sharedGitHubCache = githubCache
         sessionDbReader = new SessionDbReader()
+        orchestrationDbReader = new OrchestrationDbReader()
         forkIndexCache = new ForkReverseIndexCache()
         return [
           createContextCollector(),
@@ -380,6 +383,7 @@ export async function createWorkerRuntime(
           createTasksAndThreadsCollector({
             sideChatsHost,
             sessionDbReader,
+            orchestrationDbReader,
             forkIndexCache
           }),
           createQuotaCollector({
@@ -604,6 +608,7 @@ export async function createWorkerRuntime(
       statusBarController?.dispose()
       githubCache?.dispose()
       sessionDbReader?.invalidate()
+      orchestrationDbReader?.invalidate()
       forkIndexCache?.invalidate()
       scheduler.dispose()
       isolator.dispose()

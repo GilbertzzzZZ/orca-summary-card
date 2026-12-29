@@ -79,6 +79,7 @@ orca-summary-card/
 │   │   │   ├── types.ts
 │   │   │   ├── side-chats-collector.ts
 │   │   │   ├── session-db.ts
+│   │   │   ├── orchestration-db.ts
 │   │   │   ├── current-task-collector.ts
 │   │   │   ├── thread-tree-collector.ts
 │   │   │   ├── collector.ts
