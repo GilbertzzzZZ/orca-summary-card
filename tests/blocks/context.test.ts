@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -172,6 +172,7 @@ async function createStartedBus(params: {
 class FakeElement {
   readonly tagName: string
   className = ''
+  style: Record<string, string> = {}
   children: FakeElement[] = []
   private _textContent = ''
   private attrs = new Map<string, string>()
@@ -179,6 +180,10 @@ class FakeElement {
 
   constructor(tagName: string) {
     this.tagName = tagName.toUpperCase()
+  }
+
+  get firstChild(): FakeElement | null {
+    return this.children[0] ?? null
   }
 
   get textContent(): string {
@@ -199,6 +204,10 @@ class FakeElement {
 
   getAttribute(name: string): string | null {
     return this.attrs.get(name) ?? null
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name)
   }
 
   appendChild(child: FakeElement): FakeElement {
@@ -241,6 +250,9 @@ class FakeElement {
 function makeFakeDocument(): Document {
   return {
     createElement(tag: string) {
+      return new FakeElement(tag)
+    },
+    createElementNS(_ns: string, tag: string) {
       return new FakeElement(tag)
     }
   } as unknown as Document
@@ -1042,92 +1054,235 @@ describe('Block 1: Context', () => {
     emptyBus.dispose()
   })
 
-  it('escapes text in view and tolerates omitted legacy optional fields', async () => {
+  it('renders Claude categories/deferred, Codex & Antigravity summaries, /compact copy at >=80%, and zero-flicker patch()', async () => {
+    const viewSource = readFileSync(
+      path.join(process.cwd(), 'src/blocks/context/view.ts'),
+      'utf8'
+    )
+    assert.doesNotMatch(viewSource, /['"]node:/)
+    assert.doesNotMatch(viewSource, /\binnerHTML\b/)
+
     const doc = makeFakeDocument()
     const view = createContextView(doc)
     const container = doc.createElement('div') as unknown as HTMLElement
-    const xssTitle = '<img src=x onerror=alert(1)>'
+    const fakeContainer = container as unknown as FakeElement
 
-    let copied = ''
-    const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
-    Object.defineProperty(globalThis, 'navigator', {
-      configurable: true,
-      value: {
-        clipboard: {
-          writeText: async (text: string) => {
-            copied = text
-          }
-        }
-      }
-    })
+    // Preserve PanelShell degraded banner.
+    const banner = new FakeElement('div')
+    banner.className = 'sc-block-degraded'
+    banner.textContent = 'Notice'
+    fakeContainer.appendChild(banner)
 
-    try {
-      view.render(
-        container,
-        makeSnapshot({
-          hostLabel: 'dev-box',
-          workspaceName: 'acme-app',
-          branch: 'main',
-          mode: 'thread',
-          chatTitle: xssTitle,
-          sessionId: 'sess-xss',
-          agent: 'codex',
-          tabKind: 'agent-session',
-          usage: null
-        }),
-        makeViewHelpers()
-      )
-
-      const fakeContainer = container as unknown as FakeElement
-      const rows = fakeContainer.findAll((el) => el.className === 'sc-ctx-row')
-      assert.equal(rows.length, 3)
-      const imgEls = fakeContainer.findAll((el) => el.tagName === 'IMG')
-      assert.equal(imgEls.length, 0)
-
-      const valEls = fakeContainer.findAll((el) => el.className.includes('sc-ctx-val'))
-      assert.equal(valEls[2]?.textContent, xssTitle)
-      assert.equal(valEls[2]?.getAttribute('title'), `${xssTitle} (codex)`)
-
-      valEls[2]?.click()
-      assert.equal(copied, xssTitle)
-
-      // Omitted legacy optional fields must render without throwing.
-      view.render(
-        container,
-        makeSnapshot({
-          mode: 'thread',
-          sessionId: 'sess-only-usage',
-          agent: 'claude',
-          usage: null
-        }),
-        makeViewHelpers()
-      )
-      const minimalVals = fakeContainer.findAll((el) => el.className.includes('sc-ctx-val'))
-      assert.equal(minimalVals[0]?.textContent, '')
-      assert.equal(minimalVals[1]?.textContent, 'No active workspace')
-      assert.equal(minimalVals[2]?.textContent, 'sess-only-usage')
-
-      // Check editor-active label.
-      view.render(
-        container,
-        makeSnapshot({
-          mode: 'no-active-chat',
-          sessionId: null,
-          agent: null,
-          tabKind: 'editor',
-          usage: null
-        }),
-        makeViewHelpers()
-      )
-      const editorVals = fakeContainer.findAll((el) => el.className.includes('sc-ctx-val'))
-      assert.equal(editorVals[2]?.textContent, 'Editor active')
-    } finally {
-      if (prevNavigator) {
-        Object.defineProperty(globalThis, 'navigator', prevNavigator)
-      } else {
-        delete (globalThis as { navigator?: unknown }).navigator
+    const copiedTexts: string[] = []
+    const helpers: BlockViewHelpers = {
+      ...makeViewHelpers(),
+      copyText: async (text) => {
+        copiedTexts.push(text)
+        return true
       }
     }
+
+    const claudeData: ContextBlockData = {
+      mode: 'thread',
+      sessionId: 'sess-claude',
+      agent: 'claude',
+      usage: {
+        usedTokens: 145_600,
+        windowTokens: 700_000,
+        percent: 21,
+        autoCompactAtTokens: 665_000,
+        inputTokens: null,
+        outputTokens: null,
+        cacheReadTokens: null,
+        cacheCreationTokens: null,
+        durationMs: null,
+        model: 'Opus 5.6',
+        effort: 'high',
+        categories: [
+          { id: 'free_space', name: 'Free space', tokens: 521_500, percent: 74.5, deferred: false },
+          { id: 'messages', name: 'Messages', tokens: 81_900, percent: 11.7, deferred: false }
+        ],
+        deferredCategories: [
+          { id: 'mcp_tools_deferred', name: 'MCP tools (deferred)', tokens: 266_500, percent: null, deferred: true }
+        ],
+        freeSpaceTokens: 521_500,
+        freeSpacePercent: 74.5,
+        sourceKind: 'report',
+        capturedAt: 1_700_000_000_000
+      }
+    }
+
+    view.render(container, makeSnapshot(claudeData), helpers)
+    assert.ok(fakeContainer.findAll((el) => el.className === 'sc-block-degraded').length === 1)
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-model')[0]?.textContent, 'Opus 5.6 · High')
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-usage-text')[0]?.textContent,
+      '145.6k / 700k (21%)'
+    )
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
+      'Free 74.5%'
+    )
+    // Auto-compact marker positioned at 665k / 700k = 95%.
+    const marker = fakeContainer.findAll((el) => el.getAttribute('data-meter-part') === 'marker')[0]
+    assert.ok(marker)
+    assert.equal(marker.style.left, '95%')
+    // /compact hidden at 21% usage.
+    assert.equal(fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact').length, 0)
+    // Breakdown collapsed by default.
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-breakdown').length, 0)
+
+    // Clicking header expands Claude categories + Loaded on demand deferred section.
+    const headBtn = fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]
+    assert.ok(headBtn)
+    headBtn.click()
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-breakdown').length, 1)
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-deferred-caption')[0]?.textContent,
+      'Loaded on demand'
+    )
+    const detailRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
+    assert.equal(detailRows.length, 3)
+    assert.equal(detailRows[0]?.textContent, 'Free space74.5%')
+    assert.equal(detailRows[2]?.textContent, 'MCP tools (deferred)266.5k')
+
+    // Zero-flicker patch() preserves root DOM node, meter fill node, and expanded state while showing /compact at >=80%.
+    const rootBefore = fakeContainer.findAll((el) => el.getAttribute('data-context-root') === 'true')[0]
+    const fillBefore = fakeContainer.findAll((el) => el.getAttribute('data-meter-part') === 'fill')[0]
+    const highUsageData: ContextBlockData = {
+      ...claudeData,
+      usage: {
+        ...claudeData.usage!,
+        usedTokens: 574_000,
+        percent: 82,
+        freeSpaceTokens: 126_000,
+        freeSpacePercent: 18,
+        categories: [
+          { id: 'free_space', name: 'Free space', tokens: 126_000, percent: 18, deferred: false },
+          { id: 'messages', name: 'Messages', tokens: 448_000, percent: 64, deferred: false }
+        ]
+      }
+    }
+    const patched = view.patch!(container, { ...makeSnapshot(highUsageData), version: 2 }, helpers)
+    assert.equal(patched, true)
+    assert.strictEqual(
+      fakeContainer.findAll((el) => el.getAttribute('data-context-root') === 'true')[0],
+      rootBefore
+    )
+    assert.strictEqual(
+      fakeContainer.findAll((el) => el.getAttribute('data-meter-part') === 'fill')[0],
+      fillBefore
+    )
+    assert.equal(fillBefore?.style.width, '82%')
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-usage-text')[0]?.textContent,
+      '574k / 700k (82%)'
+    )
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
+      'Free 18%'
+    )
+    // Expanded breakdown stayed open and updated in place.
+    const updatedRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
+    assert.equal(updatedRows[0]?.textContent, 'Free space18%')
+
+    // /compact button is now visible and copies '/compact' via helpers.copyText.
+    const compactBtn = fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact')[0]
+    assert.ok(compactBtn)
+    assert.equal(compactBtn.children[0]?.getAttribute('data-icon'), 'copy')
+    compactBtn.click()
+    await Promise.resolve()
+    assert.deepEqual(copiedTexts, ['/compact'])
+
+    // patch() returns false on scopeKey change; render() resets expanded state.
+    assert.equal(
+      view.patch!(container, { ...makeSnapshot(highUsageData), scopeKey: 'local::ws::other', version: 3 }, helpers),
+      false
+    )
+
+    // Codex summary & Antigravity estimate summary + expanded token rows.
+    const codexData: ContextBlockData = {
+      mode: 'thread',
+      sessionId: 'sess-codex',
+      agent: 'codex',
+      usage: {
+        usedTokens: 62_000,
+        windowTokens: 400_000,
+        percent: 15.5,
+        autoCompactAtTokens: null,
+        inputTokens: null,
+        outputTokens: null,
+        cacheReadTokens: null,
+        cacheCreationTokens: null,
+        durationMs: 2_400,
+        model: null,
+        effort: 'medium',
+        categories: [],
+        deferredCategories: [],
+        freeSpaceTokens: 338_000,
+        freeSpacePercent: 84.5,
+        sourceKind: 'report',
+        capturedAt: 1_700_000_003_000
+      }
+    }
+    view.render(container, { ...makeSnapshot(codexData), scopeKey: 'local::ws::codex', version: 4 }, helpers)
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-breakdown').length, 0)
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-model')[0]?.textContent, 'codex · Medium')
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
+      'Free 84.5% · Duration 2.4s'
+    )
+
+    const agData: ContextBlockData = {
+      mode: 'thread',
+      sessionId: 'sess-ag',
+      agent: 'antigravity',
+      usage: {
+        usedTokens: 160_000,
+        windowTokens: 1_000_000,
+        percent: 16,
+        autoCompactAtTokens: null,
+        inputTokens: 100_000,
+        outputTokens: 5_000,
+        cacheReadTokens: 40_000,
+        cacheCreationTokens: 15_000,
+        durationMs: null,
+        model: '<img src=x onerror=alert(1)>',
+        effort: 'high',
+        categories: [],
+        deferredCategories: [],
+        freeSpaceTokens: 840_000,
+        freeSpacePercent: 84,
+        sourceKind: 'estimate',
+        capturedAt: 1_700_000_004_000
+      }
+    }
+    view.render(container, { ...makeSnapshot(agData), scopeKey: 'local::ws::ag', version: 5 }, helpers)
+    assert.equal(fakeContainer.findAll((el) => el.tagName === 'IMG').length, 0)
+    assert.equal(
+      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
+      'Input 100k · Output 5k · Cache 55k'
+    )
+    fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
+    const agRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
+    assert.deepEqual(
+      agRows.map((r) => r.getAttribute('data-metric-key')),
+      ['input', 'cache-read', 'cache-write', 'output', 'free-space']
+    )
+
+    // Near auto-compact threshold (92% of autoCompactAtTokens) shows /compact even if overall percent < 80%.
+    const nearCompactData: ContextBlockData = {
+      ...claudeData,
+      usage: {
+        ...claudeData.usage!,
+        usedTokens: 460_000,
+        windowTokens: 700_000,
+        percent: 66,
+        autoCompactAtTokens: 500_000
+      }
+    }
+    view.render(container, { ...makeSnapshot(nearCompactData), scopeKey: 'local::ws::near', version: 6 }, helpers)
+    assert.equal(fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact').length, 1)
   })
 
   it('clears stale bus thread identity on unmatched DB and resolves alias beyond 500 historical rows', async () => {

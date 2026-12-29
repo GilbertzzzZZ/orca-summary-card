@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -46,6 +46,7 @@ afterEach(() => {
 class FakeElement {
   readonly tagName: string
   className = ''
+  style: Record<string, string> = {}
   children: FakeElement[] = []
   private _textContent = ''
   private attrs = new Map<string, string>()
@@ -77,6 +78,10 @@ class FakeElement {
 
   getAttribute(name: string): string | null {
     return this.attrs.get(name) ?? null
+  }
+
+  removeAttribute(name: string): void {
+    this.attrs.delete(name)
   }
 
   appendChild(child: FakeElement): FakeElement {
@@ -125,7 +130,8 @@ class FakeElement {
 
 function makeFakeDocument(): Document {
   return {
-    createElement: (tag: string) => new FakeElement(tag) as unknown as HTMLElement
+    createElement: (tag: string) => new FakeElement(tag) as unknown as HTMLElement,
+    createElementNS: (_ns: string, tag: string) => new FakeElement(tag) as unknown as HTMLElement
   } as unknown as Document
 }
 
@@ -487,15 +493,34 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     foldBtn.click()
     assert.equal(container.findAll((el) => el.className === 'sc-tree-ancestor-row').length, 4)
 
-    // Clicking Current Task header expands all 3 steps including failed marker [!].
+    // Current Task is expanded by default with all 3 steps and SVG icons (no [x]/[ ]/[!] text markers).
+    const initialSteps = container.findAll(
+      (el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')
+    )
+    assert.equal(initialSteps.length, 3)
+    assert.equal(container.findOne((el) => el.className === 'sc-current-task-subtitle'), null)
+    assert.equal(initialSteps[0]?.findOne((el) => el.getAttribute('data-icon') === 'check')?.tagName, 'SVG')
+    assert.equal(initialSteps[1]?.findOne((el) => el.getAttribute('data-icon') === 'play')?.tagName, 'SVG')
+    assert.equal(initialSteps[2]?.findOne((el) => el.getAttribute('data-icon') === 'alert')?.tagName, 'SVG')
+    assert.equal(initialSteps[2]?.textContent.includes('[!]'), false)
+
+    // Collapsing Current Task hides the steps and shows the concise subtitle.
     const taskToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
     assert.ok(taskToggle)
     taskToggle.click()
-    const steps = container.findAll(
-      (el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')
+    assert.equal(
+      container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length,
+      0
     )
-    assert.equal(steps.length, 3)
-    assert.ok(steps[2]?.textContent.includes('[!]'))
+    assert.equal(
+      container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
+      'Verify fault isolation'
+    )
+    taskToggle.click()
+    assert.equal(
+      container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length,
+      3
+    )
 
     // When only lower group (Thread Tree) exists, divider is omitted.
     view.render(
@@ -634,7 +659,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       writer.close()
     }
 
-    // Truncated Current Task with all visible steps done must display "Summary incomplete", NOT "All done".
+    // Truncated Current Task collapsed shows "Summary incomplete", NOT "All done".
     const doc = makeFakeDocument()
     const view = createTasksAndThreadsView(doc)
     const container = new FakeElement('div')
@@ -667,6 +692,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         setStorage: async () => {}
       }
     )
+    container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')?.click()
     assert.equal(
       container.findOne((el) => el.className === 'sc-current-task-subtitle')?.textContent,
       'Summary incomplete'
@@ -1284,11 +1310,12 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
     view.render(container as unknown as HTMLElement, snap, helpers)
 
-    // Current Task arrow uses crisp ▸ / ▾.
-    const arrow = container.findOne((el) => el.className === 'sc-current-task-arrow')
-    assert.equal(arrow?.textContent, '▸')
+    // Current Task defaults to expanded (chevron-down SVG), collapsing flips to chevron-right SVG.
+    const arrowIcon = () =>
+      container.findOne((el) => el.className === 'sc-current-task-arrow')?.children[0]
+    assert.equal(arrowIcon()?.getAttribute('data-icon'), 'chevron-down')
     container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')?.click()
-    assert.equal(container.findOne((el) => el.className === 'sc-current-task-arrow')?.textContent, '▾')
+    assert.equal(arrowIcon()?.getAttribute('data-icon'), 'chevron-right')
 
     // Active child & parent with active grandchild render immediately; purely done children are folded!
     assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-working'))
@@ -1951,5 +1978,241 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       sdb.close()
       odb.close()
     }
+  })
+
+  it('supports Stage 2B-2 view interactions: view.tasks button, SVG step icons, Fork badge, focus/Resume/worktree buttons with native resumeSessionId, tree branches, and partial feedback', async () => {
+    const viewSource = readFileSync(
+      path.join(process.cwd(), 'src/blocks/tasks-and-threads/view.ts'),
+      'utf8'
+    )
+    assert.doesNotMatch(viewSource, /['"]node:/)
+    assert.doesNotMatch(viewSource, /\binnerHTML\b/)
+
+    const doc = makeFakeDocument()
+    const view = createTasksAndThreadsView(doc)
+    const container = new FakeElement('div')
+
+    const commands: string[] = []
+    const focused: string[] = []
+    const resumed: Array<{ agent: string; resumeSessionId: string }> = []
+    const worktreeResumed: Array<{ agent: string; resumeSessionId: string; title?: string | null }> = []
+
+    const helpers = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {},
+      runHostCommand: async (action: 'view.tasks' | 'sidebar.sourceControl.toggle' | 'sidebar.checks.toggle') => {
+        commands.push(action)
+        return { ok: true, ran: true }
+      },
+      focusTerminal: async (terminalId: string) => {
+        focused.push(terminalId)
+        return { ok: true, focused: true }
+      },
+      resumeSession: async (params: { agent: string; resumeSessionId: string }) => {
+        resumed.push(params)
+        return { ok: true, terminalId: 't-new', started: true }
+      },
+      resumeInNewWorktree: async (params: { agent: string; resumeSessionId: string; title?: string | null }) => {
+        worktreeResumed.push(params)
+        return {
+          ok: false,
+          status: 'partial-workspace-created' as const,
+          workspaceId: 'ws-created',
+          error: 'agent failed to start'
+        }
+      }
+    }
+
+    const snap: BlockSnapshot<TasksAndThreadsData> = {
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-1::s-cur',
+      generation: 1,
+      version: 1,
+      updatedAt: Date.now(),
+      data: {
+        currentTask: {
+          completed: 1,
+          total: 5,
+          currentStepTitle: 'In flight step',
+          steps: [
+            { title: 'Done step', status: 'done' },
+            { title: 'In flight step', status: 'in_progress' },
+            { title: 'Pending step', status: 'pending' },
+            { title: 'Skipped step', status: 'skipped' },
+            { title: 'Failed step', status: 'failed' }
+          ]
+        },
+        sideChats: {
+          items: [
+            {
+              id: 'sc-live',
+              title: 'Forked Live Chat',
+              agent: 'codex',
+              state: 'working',
+              stateStartedAt: 100,
+              sessionId: 'orca-sc-live',
+              terminalId: 'term-sc-live',
+              isFork: true,
+              forkedFromTitle: 'Main Leader'
+            },
+            {
+              id: 'sc-closed',
+              title: 'Closed Chat',
+              agent: 'claude',
+              state: 'done',
+              stateStartedAt: 50,
+              sessionId: 'orca-sc-closed',
+              terminalId: null,
+              resumeSessionId: 'native-closed-chat',
+              canResume: true
+            }
+          ],
+          totalCount: 2,
+          truncated: false
+        },
+        threadTree: {
+          depth: 2,
+          ancestors: [
+            {
+              sessionId: 'orca-parent',
+              title: 'Parent Leader',
+              terminalId: 'term-parent',
+              agent: 'claude',
+              resumeSessionId: 'native-parent',
+              canResume: true
+            }
+          ],
+          current: {
+            sessionId: 'orca-cur',
+            title: 'Current Worker',
+            state: 'working',
+            isCurrent: true,
+            kind: 'session',
+            children: [
+              {
+                sessionId: 'orca-child-live',
+                title: 'Live Child',
+                state: 'waiting',
+                kind: 'session',
+                terminalId: 'term-child-live',
+                agent: 'codex',
+                resumeSessionId: 'native-child-live',
+                canResume: true,
+                children: []
+              },
+              {
+                sessionId: 'orca-child-done',
+                title: 'Done Child',
+                state: 'done',
+                kind: 'session',
+                terminalId: null,
+                agent: 'gemini',
+                resumeSessionId: 'native-child-done',
+                canResume: true,
+                children: []
+              }
+            ]
+          }
+        }
+      }
+    }
+
+    view.render(container as unknown as HTMLElement, snap, helpers)
+
+    // All 5 step SVG icons match specification with zero bracket markers.
+    const stepIcons = container
+      .findAll((el) => el.className === 'sc-step-marker')
+      .map((el) => el.children[0]?.getAttribute('data-icon'))
+    assert.deepEqual(stepIcons, ['check', 'play', 'circle', 'minus', 'alert'])
+
+    // Open native Tasks view button calls helpers.runHostCommand('view.tasks').
+    const openTasksBtn = container.findOne((el) => el.getAttribute('data-action') === 'open-native-tasks')
+    assert.ok(openTasksBtn)
+    assert.equal(openTasksBtn.children[0]?.getAttribute('data-icon'), 'list-todo')
+    openTasksBtn.click()
+    await Promise.resolve()
+    assert.deepEqual(commands, ['view.tasks'])
+
+    // Side chat Fork badge displays git-fork SVG + Fork label + source tooltip.
+    const forkBadge = container.findOne((el) => el.className === 'sc-fork-badge')
+    assert.ok(forkBadge)
+    assert.equal(forkBadge.getAttribute('title'), 'Forked from Main Leader')
+    assert.equal(forkBadge.children[0]?.getAttribute('data-icon'), 'git-fork')
+    assert.equal(forkBadge.textContent, 'Fork')
+
+    // Side chat active row click focuses its terminal.
+    const focusChatBtn = container.findOne((el) => el.getAttribute('data-action') === 'focus-chat')
+    assert.ok(focusChatBtn)
+    focusChatBtn.click()
+    assert.deepEqual(focused, ['term-sc-live'])
+
+    // Side chat closed row Resume button passes native resumeSessionId and guards double-click.
+    let releaseSideResume: (() => void) | undefined
+    const origResume = helpers.resumeSession
+    helpers.resumeSession = async (params) => {
+      resumed.push(params)
+      if (params.resumeSessionId === 'native-closed-chat') {
+        await new Promise<void>((resolve) => {
+          releaseSideResume = resolve
+        })
+      }
+      return { ok: true, terminalId: 't-new', started: true }
+    }
+    const resumeChatBtn = container.findOne((el) => el.getAttribute('data-action') === 'resume-chat')
+    assert.ok(resumeChatBtn)
+    assert.equal(resumeChatBtn.children[0]?.getAttribute('data-icon'), 'play')
+    resumeChatBtn.click()
+    // Second rapid click while in flight is ignored.
+    resumeChatBtn.click()
+    assert.equal(resumed.length, 1)
+    assert.deepEqual(resumed[0], { agent: 'claude', resumeSessionId: 'native-closed-chat' })
+    const doneSideResume = releaseSideResume as (() => void) | undefined
+    assert.ok(doneSideResume)
+    doneSideResume()
+    await new Promise((r) => setTimeout(r, 10))
+    helpers.resumeSession = origResume
+
+    // Thread Tree branch connector classes: active child + completed toggle => last gets sc-tree-branch-last.
+    const branches = container.findAll((el) => el.className.includes('sc-tree-branch'))
+    assert.equal(branches.length, 2)
+    assert.equal(branches[0]?.className, 'sc-tree-branch')
+    assert.equal(branches[1]?.className, 'sc-tree-branch sc-tree-branch-last')
+
+    // Ancestor and active child title buttons focus terminals.
+    const focusThreadBtns = container.findAll((el) => el.getAttribute('data-action') === 'focus-thread')
+    assert.equal(focusThreadBtns.length, 2)
+    focusThreadBtns[0]?.click()
+    focusThreadBtns[1]?.click()
+    assert.deepEqual(focused, ['term-sc-live', 'term-parent', 'term-child-live'])
+
+    // Thread node Resume & Resume in new worktree pass native resumeSessionId (NOT internal sessionId).
+    const childNode = container.findOne((el) => el.getAttribute('data-session-id') === 'orca-child-live')
+    assert.ok(childNode)
+    const resumeThreadBtn = childNode.findOne((el) => el.getAttribute('data-action') === 'resume-thread')
+    const resumeWorktreeBtn = childNode.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')
+    assert.ok(resumeThreadBtn)
+    assert.ok(resumeWorktreeBtn)
+    assert.equal(resumeWorktreeBtn.children[0]?.getAttribute('data-icon'), 'plus-square')
+
+    resumeThreadBtn.click()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.deepEqual(resumed[1], { agent: 'codex', resumeSessionId: 'native-child-live' })
+
+    resumeWorktreeBtn.click()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.deepEqual(worktreeResumed[0], {
+      agent: 'codex',
+      resumeSessionId: 'native-child-live',
+      title: 'Live Child'
+    })
+
+    // Partial workspace creation surfaces feedback badge with status attribute.
+    const feedbackBadge = container.findOne((el) => el.className === 'sc-tree-action-feedback')
+    assert.ok(feedbackBadge)
+    assert.equal(feedbackBadge.getAttribute('data-feedback'), 'partial-workspace-created')
+    assert.match(feedbackBadge.textContent, /agent failed to start/)
   })
 })

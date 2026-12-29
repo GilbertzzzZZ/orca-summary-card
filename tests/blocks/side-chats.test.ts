@@ -750,8 +750,8 @@ describe('createTasksAndThreadsView', () => {
 
     const taskToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-current-task')
     assert.ok(taskToggle)
-    assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 0)
-    taskToggle.click()
     assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 2)
+    taskToggle.click()
+    assert.equal(container.findAll((el) => el.tagName === 'LI' && el.className.includes('sc-current-task-step')).length, 0)
   })
 })

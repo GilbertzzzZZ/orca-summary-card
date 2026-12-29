@@ -46,14 +46,4 @@ export interface ContextBlockData {
   readonly agent: string | null
   readonly usage: ContextWindowUsage | null
   readonly degradedNote?: string
-  /** @deprecated Transitional Stage 1 optional fields removed when view.ts is replaced in Stage 2. */
-  readonly hostLabel?: string
-  /** @deprecated Transitional Stage 1 optional fields removed when view.ts is replaced in Stage 2. */
-  readonly workspaceName?: string | null
-  /** @deprecated Transitional Stage 1 optional fields removed when view.ts is replaced in Stage 2. */
-  readonly branch?: string | null
-  /** @deprecated Transitional Stage 1 optional fields removed when view.ts is replaced in Stage 2. */
-  readonly chatTitle?: string | null
-  /** @deprecated Transitional Stage 1 optional fields removed when view.ts is replaced in Stage 2. */
-  readonly tabKind?: string | null
 }

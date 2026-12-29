@@ -1,11 +1,13 @@
 /**
  * Native-DOM view for Block 2 (Workspace Repos).
- * Renders each repository in a compact 2-row layout strictly via
- * `document.createElement` and `textContent` (zero `innerHTML`).
+ * Renders workspace/chat identity rows and each repository in a flat 2-row
+ * layout strictly via `document.createElement`, `document.createElementNS`,
+ * and `textContent` (no raw HTML injection, zero emoji).
  * Imports ONLY browser-safe modules (zero Node built-ins).
  */
 
 import type { BlockSnapshot, BlockView, BlockViewHelpers } from '../../core/block-contract.ts'
+import { createUiIcon } from '../../panel/components/icons.ts'
 import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
   MAX_EXPANDED_LRU_ENTRIES,
@@ -20,6 +22,9 @@ export interface WorkspaceReposViewOptions {
     expanded: boolean
   ) => Promise<void> | void
 }
+
+const COPIED_FEEDBACK_MS = 1_500
+const DEFAULT_REMOTE_NOTE = 'Local repository inspection unavailable for remote workspace'
 
 function isSafeExternalUrl(url: string): boolean {
   return url.startsWith('https://') || url.startsWith('http://')
@@ -38,6 +43,119 @@ function clearOwnRoot(container: HTMLElement): void {
       container.removeChild(node)
     }
   }
+}
+
+function attachCopyFeedback(
+  btn: HTMLElement,
+  valueToCopy: string,
+  defaultTooltip: string,
+  helpers: BlockViewHelpers
+): void {
+  let copySeq = 0
+  let resetTimer: ReturnType<typeof setTimeout> | null = null
+
+  btn.addEventListener('click', () => {
+    if (typeof helpers.copyText !== 'function' || !valueToCopy) {
+      return
+    }
+    const seq = ++copySeq
+    void Promise.resolve(helpers.copyText(valueToCopy)).then(
+      (ok) => {
+        if (!ok || seq !== copySeq) {
+          return
+        }
+        btn.setAttribute('data-copied', 'true')
+        btn.setAttribute('title', 'Copied')
+        if (resetTimer !== null) {
+          clearTimeout(resetTimer)
+        }
+        resetTimer = setTimeout(() => {
+          resetTimer = null
+          if (seq !== copySeq) {
+            return
+          }
+          if (typeof btn.removeAttribute === 'function') {
+            btn.removeAttribute('data-copied')
+          } else {
+            btn.setAttribute('data-copied', 'false')
+          }
+          btn.setAttribute('title', defaultTooltip)
+        }, COPIED_FEEDBACK_MS)
+        const timerHandle = resetTimer as unknown as { unref?: () => void }
+        if (typeof timerHandle.unref === 'function') {
+          timerHandle.unref()
+        }
+      },
+      () => {
+        // Clipboard access may fail quietly in restricted environments.
+      }
+    )
+  })
+}
+
+function renderIdentityRows(
+  doc: Document,
+  data: WorkspaceReposBlockData,
+  helpers: BlockViewHelpers
+): HTMLElement | null {
+  const workspaceName = data.workspaceName?.trim() ? data.workspaceName : null
+  const chatValue =
+    (data.chatTitle?.trim() ? data.chatTitle : null) ??
+    (data.sessionId?.trim() ? data.sessionId : null)
+
+  if (!workspaceName && !chatValue) {
+    return null
+  }
+
+  const identity = doc.createElement('div')
+  identity.className = 'sc-wr-identity'
+  identity.setAttribute('data-section', 'identity')
+
+  if (workspaceName) {
+    const wsRow = doc.createElement('div')
+    wsRow.className = 'sc-wr-id-row'
+    wsRow.setAttribute('data-identity', 'workspace')
+
+    const wsKey = doc.createElement('span')
+    wsKey.className = 'sc-wr-id-key'
+    wsKey.textContent = 'Workspace'
+
+    const wsVal = doc.createElement('span')
+    wsVal.className = 'sc-wr-id-val'
+    wsVal.textContent = workspaceName
+    wsVal.setAttribute('title', workspaceName)
+
+    wsRow.appendChild(wsKey)
+    wsRow.appendChild(wsVal)
+    identity.appendChild(wsRow)
+  }
+
+  if (chatValue) {
+    const chatRow = doc.createElement('div')
+    chatRow.className = 'sc-wr-id-row'
+    chatRow.setAttribute('data-identity', 'chat')
+
+    const chatKey = doc.createElement('span')
+    chatKey.className = 'sc-wr-id-key'
+    chatKey.textContent = 'Chat'
+
+    const chatTooltip = data.agent
+      ? `${chatValue} (${data.agent}) — click to copy`
+      : `${chatValue} — click to copy`
+    const chatBtn = doc.createElement('button')
+    chatBtn.className = 'sc-wr-chat-btn'
+    chatBtn.setAttribute('type', 'button')
+    chatBtn.setAttribute('data-action', 'copy-chat')
+    chatBtn.setAttribute('title', chatTooltip)
+    chatBtn.textContent = chatValue
+    attachCopyFeedback(chatBtn, chatValue, chatTooltip, helpers)
+
+    chatRow.appendChild(chatKey)
+    chatRow.appendChild(chatBtn)
+    identity.appendChild(chatRow)
+  }
+
+  return identity
 }
 
 function renderRepoEntry(
@@ -69,23 +187,35 @@ function renderRepoEntry(
     return item
   }
 
-  // Row 1: left = repo name, right = branch label (tooltip = full branch or SHA)
+  // Row 1: left = clickable repo name (Source Control), right = clickable branch label (copy)
   const topRow = doc.createElement('div')
   topRow.className = 'sc-wr-row sc-wr-row-top'
 
-  const nameEl = doc.createElement('span')
-  nameEl.className = 'sc-wr-name'
-  nameEl.textContent = repo.name
-  nameEl.setAttribute('title', repo.name)
-  topRow.appendChild(nameEl)
+  const nameBtn = doc.createElement('button')
+  nameBtn.className = 'sc-wr-name sc-wr-name-btn'
+  nameBtn.setAttribute('type', 'button')
+  nameBtn.setAttribute('data-action', 'open-source-control')
+  nameBtn.setAttribute('title', `${repo.name} — open Source Control`)
+  nameBtn.textContent = repo.name
+  nameBtn.addEventListener('click', () => {
+    void helpers.runHostCommand?.('sidebar.sourceControl.toggle')
+  })
+  topRow.appendChild(nameBtn)
 
-  const branchEl = doc.createElement('span')
-  branchEl.className = repo.isDetached ? 'sc-wr-branch sc-wr-detached' : 'sc-wr-branch'
-  branchEl.textContent = repo.branchLabel
-  if (repo.branchFull) {
-    branchEl.setAttribute('title', repo.branchFull)
-  }
-  topRow.appendChild(branchEl)
+  const branchValue = repo.branchFull || repo.branchLabel
+  const branchTooltip = branchValue
+    ? `${branchValue} — click to copy`
+    : 'Click to copy branch'
+  const branchBtn = doc.createElement('button')
+  branchBtn.className = repo.isDetached
+    ? 'sc-wr-branch sc-wr-branch-btn sc-wr-detached'
+    : 'sc-wr-branch sc-wr-branch-btn'
+  branchBtn.setAttribute('type', 'button')
+  branchBtn.setAttribute('data-action', 'copy-branch')
+  branchBtn.setAttribute('title', branchTooltip)
+  branchBtn.textContent = repo.branchLabel
+  attachCopyFeedback(branchBtn, branchValue, branchTooltip, helpers)
+  topRow.appendChild(branchBtn)
   item.appendChild(topRow)
 
   // Row 2: left = ahead/behind or degraded label, middle = optional [PR #N], right = +add -del or diff error
@@ -116,7 +246,10 @@ function renderRepoEntry(
     prBtn.setAttribute('data-action', 'open-branch-pr')
     prBtn.setAttribute('data-pr-number', String(pr.number))
     prBtn.textContent = `[PR #${pr.number}]`
-    prBtn.setAttribute('title', pr.state ? `PR #${pr.number} (${pr.state})` : `Open PR #${pr.number}`)
+    prBtn.setAttribute(
+      'title',
+      pr.state ? `PR #${pr.number} (${pr.state})` : `Open PR #${pr.number}`
+    )
     prBtn.addEventListener('click', () => {
       // Call openExternal synchronously inside the user-gesture click stack.
       if (isSafeExternalUrl(pr.url)) {
@@ -129,7 +262,24 @@ function renderRepoEntry(
   if (repo.additions !== null && repo.deletions !== null) {
     const diffEl = doc.createElement('span')
     diffEl.className = 'sc-wr-diff'
-    diffEl.textContent = `+${repo.additions} -${repo.deletions}`
+
+    const addEl = doc.createElement('span')
+    addEl.className = 'sc-wr-add'
+    addEl.textContent = `+${repo.additions}`
+
+    const sepEl = doc.createElement('span')
+    sepEl.className = 'sc-wr-diff-sep'
+    sepEl.setAttribute('aria-hidden', 'true')
+    sepEl.textContent = ' '
+
+    const delEl = doc.createElement('span')
+    delEl.className = 'sc-wr-del'
+    delEl.textContent = `-${repo.deletions}`
+
+    diffEl.appendChild(addEl)
+    diffEl.appendChild(sepEl)
+    diffEl.appendChild(delEl)
+
     const fileCount = repo.changedFiles ?? 0
     const baseline = repo.diffBaselineLabel ?? 'uncommitted'
     diffEl.setAttribute('title', `${fileCount} files changed (${baseline})`)
@@ -175,12 +325,23 @@ export function createWorkspaceReposView(
       root.setAttribute('data-workspace-repos-root', 'true')
       root.setAttribute('data-repo-count', String(data.totalCount))
 
-      const drawBody = (
-        bodyContainer: HTMLElement,
-        expanded: boolean
-      ): void => {
+      const identityEl = renderIdentityRows(doc, data, helpers)
+      if (identityEl) {
+        root.appendChild(identityEl)
+      }
+
+      const drawBody = (bodyContainer: HTMLElement, expanded: boolean): void => {
         while (bodyContainer.firstChild) {
           bodyContainer.removeChild(bodyContainer.firstChild)
+        }
+
+        if (data.isRemote) {
+          const remoteEl = doc.createElement('div')
+          remoteEl.className = 'sc-wr-remote-note'
+          remoteEl.setAttribute('data-remote-note', 'true')
+          remoteEl.textContent = data.remoteNote ?? DEFAULT_REMOTE_NOTE
+          bodyContainer.appendChild(remoteEl)
+          return
         }
 
         if (data.primary) {
@@ -193,7 +354,18 @@ export function createWorkspaceReposView(
           toggleBtn.setAttribute('type', 'button')
           toggleBtn.setAttribute('data-action', 'toggle-additional')
           toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
-          toggleBtn.textContent = `${expanded ? 'v' : '>'} Additional Repos (${data.additional.length})`
+          toggleBtn.appendChild(
+            createUiIcon(
+              doc,
+              expanded ? 'chevron-down' : 'chevron-right',
+              12,
+              'sc-wr-toggle-icon'
+            ) as unknown as HTMLElement
+          )
+          const labelEl = doc.createElement('span')
+          labelEl.className = 'sc-wr-toggle-label'
+          labelEl.textContent = `Additional Repos (${data.additional.length})`
+          toggleBtn.appendChild(labelEl)
           toggleBtn.addEventListener('click', () => {
             const wsId = data.workspaceId
             const nextExpanded = !expanded

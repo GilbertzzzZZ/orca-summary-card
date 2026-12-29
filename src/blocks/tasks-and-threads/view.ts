@@ -1,10 +1,16 @@
-import type { BlockSnapshot, BlockView } from '../../core/block-contract.ts'
+import type {
+  BlockSnapshot,
+  BlockView,
+  BlockViewHelpers
+} from '../../core/block-contract.ts'
+import { createUiIcon, type UiIconName } from '../../panel/components/icons.ts'
 import type {
   CurrentTaskData,
   CurrentTaskStep,
   SideChatState,
   SideChatsData,
   TasksAndThreadsData,
+  ThreadTreeAncestor,
   ThreadTreeData,
   ThreadTreeNode
 } from './types.ts'
@@ -19,12 +25,17 @@ const STATE_LABELS: Record<SideChatState | 'unknown', string> = {
   unknown: 'Unknown'
 }
 
-const STEP_STATUS_MARKERS: Record<CurrentTaskStep['status'], string> = {
-  done: '[x]',
-  in_progress: '[>]',
-  pending: '[ ]',
-  skipped: '[-]',
-  failed: '[!]'
+const STEP_STATUS_ICONS: Record<CurrentTaskStep['status'], UiIconName> = {
+  done: 'check',
+  in_progress: 'play',
+  pending: 'circle',
+  skipped: 'minus',
+  failed: 'alert'
+}
+
+interface ActionFeedback {
+  readonly status: 'failed' | 'partial-workspace-created' | 'already-running'
+  readonly message: string
 }
 
 interface ViewUiState {
@@ -33,6 +44,15 @@ interface ViewUiState {
   currentTaskExpanded: boolean
   ancestorsExpanded: boolean
   expandedCompletedParentIds: Set<string>
+  inFlightKeys: Set<string>
+  feedbackByKey: Map<string, ActionFeedback>
+}
+
+interface RenderRuntime {
+  readonly helpers: BlockViewHelpers
+  readonly state: ViewUiState
+  readonly isActiveRender: () => boolean
+  readonly rerender: () => void
 }
 
 function clearElement(el: HTMLElement): void {
@@ -57,15 +77,182 @@ function renderTruncatedIndicator(doc: Document, tooltip: string): HTMLElement {
   return badge
 }
 
+function runGuardedAction(
+  runtime: RenderRuntime,
+  key: string,
+  task: () => Promise<ActionFeedback | null>
+): void {
+  if (runtime.state.inFlightKeys.has(key)) {
+    return
+  }
+  const activeScope = runtime.state.scopeKey
+  runtime.state.inFlightKeys.add(key)
+  runtime.state.feedbackByKey.delete(key)
+  if (runtime.isActiveRender()) {
+    runtime.rerender()
+  }
+
+  void task()
+    .then((feedback) => {
+      if (runtime.state.scopeKey !== activeScope) {
+        return
+      }
+      if (feedback) {
+        runtime.state.feedbackByKey.set(key, feedback)
+      } else {
+        runtime.state.feedbackByKey.delete(key)
+      }
+    })
+    .catch((err: unknown) => {
+      if (runtime.state.scopeKey !== activeScope) {
+        return
+      }
+      const message = err instanceof Error ? err.message : String(err)
+      runtime.state.feedbackByKey.set(key, {
+        status: 'failed',
+        message: message || 'Action failed'
+      })
+    })
+    .finally(() => {
+      if (runtime.state.scopeKey === activeScope) {
+        runtime.state.inFlightKeys.delete(key)
+        if (runtime.isActiveRender()) {
+          runtime.rerender()
+        }
+      }
+    })
+}
+
+function renderFeedbackBadge(doc: Document, feedback: ActionFeedback): HTMLElement {
+  const badge = doc.createElement('span')
+  badge.className = 'sc-tree-action-feedback'
+  badge.setAttribute('data-feedback', feedback.status)
+  badge.setAttribute('title', feedback.message)
+  badge.textContent = feedback.message
+  return badge
+}
+
+function renderResumeActions(
+  doc: Document,
+  key: string,
+  params: {
+    readonly agent: string
+    readonly resumeSessionId: string
+    readonly title?: string | null
+  },
+  runtime: RenderRuntime,
+  options: { readonly includeWorktree: boolean }
+): HTMLElement {
+  const wrap = doc.createElement('span')
+  wrap.className = 'sc-tree-actions'
+  const isBusy = runtime.state.inFlightKeys.has(key)
+  if (isBusy) {
+    wrap.setAttribute('data-busy', 'true')
+  }
+
+  const resumeBtn = doc.createElement('button')
+  resumeBtn.className = 'sc-row-action-btn'
+  resumeBtn.setAttribute('type', 'button')
+  resumeBtn.setAttribute(
+    'data-action',
+    options.includeWorktree ? 'resume-thread' : 'resume-chat'
+  )
+  const resumeTitle = options.includeWorktree
+    ? 'Resume in current workspace'
+    : 'Resume session in current workspace'
+  resumeBtn.setAttribute('title', resumeTitle)
+  resumeBtn.setAttribute('aria-label', resumeTitle)
+  if (isBusy) {
+    resumeBtn.setAttribute('disabled', 'true')
+  }
+  resumeBtn.appendChild(createUiIcon(doc, 'play', 11) as unknown as HTMLElement)
+  resumeBtn.addEventListener('click', () => {
+    runGuardedAction(runtime, key, async () => {
+      const fn = runtime.helpers?.resumeSession
+      if (typeof fn !== 'function') {
+        return null
+      }
+      const res = await fn({
+        agent: params.agent,
+        resumeSessionId: params.resumeSessionId
+      })
+      if (res && !res.ok) {
+        return {
+          status: 'failed',
+          message: res.error ?? 'Failed to resume session'
+        }
+      }
+      return null
+    })
+  })
+  wrap.appendChild(resumeBtn)
+
+  if (options.includeWorktree) {
+    const worktreeBtn = doc.createElement('button')
+    worktreeBtn.className = 'sc-row-action-btn'
+    worktreeBtn.setAttribute('type', 'button')
+    worktreeBtn.setAttribute('data-action', 'resume-worktree')
+    worktreeBtn.setAttribute('title', 'Resume in new worktree')
+    worktreeBtn.setAttribute('aria-label', 'Resume in new worktree')
+    if (isBusy) {
+      worktreeBtn.setAttribute('disabled', 'true')
+    }
+    worktreeBtn.appendChild(createUiIcon(doc, 'plus-square', 11) as unknown as HTMLElement)
+    worktreeBtn.addEventListener('click', () => {
+      runGuardedAction(runtime, key, async () => {
+        const fn = runtime.helpers?.resumeInNewWorktree
+        if (typeof fn !== 'function') {
+          return null
+        }
+        const res = await fn({
+          agent: params.agent,
+          resumeSessionId: params.resumeSessionId,
+          title: params.title ?? null
+        })
+        if (!res) {
+          return null
+        }
+        if (res.status === 'partial-workspace-created') {
+          return {
+            status: 'partial-workspace-created',
+            message: res.error
+              ? `Worktree created: ${res.error}`
+              : 'Worktree created; resume failed'
+          }
+        }
+        if (res.status === 'already-running') {
+          return {
+            status: 'already-running',
+            message: 'Already running'
+          }
+        }
+        if (!res.ok || res.status === 'failed') {
+          return {
+            status: 'failed',
+            message: res.error ?? 'Failed to resume in new worktree'
+          }
+        }
+        return null
+      })
+    })
+    wrap.appendChild(worktreeBtn)
+  }
+
+  return wrap
+}
+
 function renderCurrentTaskSection(
   doc: Document,
   data: CurrentTaskData,
-  state: ViewUiState,
-  rerender: () => void
+  runtime: RenderRuntime
 ): HTMLElement {
+  const { state, rerender } = runtime
   const section = doc.createElement('div')
   section.className = 'sc-current-task'
   section.setAttribute('data-section', 'current-task')
+
+  const headRow = doc.createElement('div')
+  headRow.className = 'sc-current-task-head-row'
 
   const headerBtn = doc.createElement('button')
   headerBtn.className = 'sc-current-task-header'
@@ -89,27 +276,61 @@ function renderCurrentTaskSection(
   const arrowEl = doc.createElement('span')
   arrowEl.className = 'sc-current-task-arrow'
   arrowEl.setAttribute('aria-hidden', 'true')
-  arrowEl.textContent = state.currentTaskExpanded ? '▾' : '▸'
+  arrowEl.appendChild(
+    createUiIcon(
+      doc,
+      state.currentTaskExpanded ? 'chevron-down' : 'chevron-right',
+      12
+    ) as unknown as HTMLElement
+  )
   headerBtn.appendChild(arrowEl)
 
   headerBtn.addEventListener('click', () => {
     state.currentTaskExpanded = !state.currentTaskExpanded
     rerender()
   })
-  section.appendChild(headerBtn)
+  headRow.appendChild(headerBtn)
 
-  const subtitle = doc.createElement('div')
-  subtitle.className = 'sc-current-task-subtitle'
-  const subtitleText =
-    data.currentStepTitle ??
-    (data.truncated
-      ? 'Summary incomplete'
-      : data.total > 0 && data.completed >= data.total
-        ? 'All done'
-        : 'No active step')
-  subtitle.textContent = subtitleText
-  subtitle.setAttribute('title', subtitleText)
-  section.appendChild(subtitle)
+  const openTasksBtn = doc.createElement('button')
+  openTasksBtn.className = 'sc-icon-btn sc-open-tasks-btn'
+  openTasksBtn.setAttribute('type', 'button')
+  openTasksBtn.setAttribute('data-action', 'open-native-tasks')
+  openTasksBtn.setAttribute('title', 'Open Tasks view')
+  openTasksBtn.setAttribute('aria-label', 'Open Tasks view')
+  if (runtime.state.inFlightKeys.has('cmd:view.tasks')) {
+    openTasksBtn.setAttribute('disabled', 'true')
+  }
+  openTasksBtn.appendChild(createUiIcon(doc, 'list-todo', 12) as unknown as HTMLElement)
+  openTasksBtn.addEventListener('click', () => {
+    runGuardedAction(runtime, 'cmd:view.tasks', async () => {
+      const fn = runtime.helpers?.runHostCommand
+      if (typeof fn !== 'function') {
+        return null
+      }
+      await fn('view.tasks')
+      return null
+    })
+  })
+  headRow.appendChild(openTasksBtn)
+
+  section.appendChild(headRow)
+
+  // Only show the concise subtitle when collapsed (or when there are no step items to display).
+  const showSubtitle = !state.currentTaskExpanded || data.steps.length === 0
+  if (showSubtitle) {
+    const subtitle = doc.createElement('div')
+    subtitle.className = 'sc-current-task-subtitle'
+    const subtitleText =
+      data.currentStepTitle ??
+      (data.truncated
+        ? 'Summary incomplete'
+        : data.total > 0 && data.completed >= data.total
+          ? 'All done'
+          : 'No active step')
+    subtitle.textContent = subtitleText
+    subtitle.setAttribute('title', subtitleText)
+    section.appendChild(subtitle)
+  }
 
   if (state.currentTaskExpanded && data.steps.length > 0) {
     const list = doc.createElement('ul')
@@ -122,7 +343,9 @@ function renderCurrentTaskSection(
       const marker = doc.createElement('span')
       marker.className = 'sc-step-marker'
       marker.setAttribute('aria-hidden', 'true')
-      marker.textContent = STEP_STATUS_MARKERS[step.status]
+      marker.appendChild(
+        createUiIcon(doc, STEP_STATUS_ICONS[step.status], 12) as unknown as HTMLElement
+      )
 
       const label = doc.createElement('span')
       label.className = 'sc-step-title'
@@ -142,9 +365,9 @@ function renderCurrentTaskSection(
 function renderSideChatsSection(
   doc: Document,
   data: SideChatsData,
-  state: ViewUiState,
-  rerender: () => void
+  runtime: RenderRuntime
 ): HTMLElement {
+  const { state, rerender } = runtime
   const section = doc.createElement('div')
   section.className = 'sc-side-chats'
   section.setAttribute('data-section', 'side-chats')
@@ -179,25 +402,79 @@ function renderSideChatsSection(
       : data.items
 
   for (const item of visibleItems) {
+    const actionKey = `chat:${item.id}`
+    const feedback = state.feedbackByKey.get(actionKey)
     const row = doc.createElement('div')
     row.className = 'sc-side-chat-row'
     row.setAttribute('data-state', item.state)
     row.setAttribute('data-chat-id', item.id)
+    if (feedback) {
+      row.setAttribute('data-feedback', feedback.status)
+    }
 
-    row.appendChild(renderStatusDot(doc, item.state))
+    const mainEl = doc.createElement(item.terminalId ? 'button' : 'div')
+    mainEl.className = 'sc-side-chat-main'
+    if (item.terminalId) {
+      const terminalId = item.terminalId
+      mainEl.setAttribute('type', 'button')
+      mainEl.setAttribute('data-action', 'focus-chat')
+      mainEl.setAttribute('title', item.title)
+      mainEl.addEventListener('click', () => {
+        void runtime.helpers?.focusTerminal?.(terminalId)
+      })
+    }
+
+    mainEl.appendChild(renderStatusDot(doc, item.state))
 
     const titleEl = doc.createElement('span')
     titleEl.className = 'sc-side-chat-title'
     titleEl.textContent = item.title
     titleEl.setAttribute('title', item.title)
-    row.appendChild(titleEl)
+    mainEl.appendChild(titleEl)
+
+    if (item.isFork) {
+      const forkBadge = doc.createElement('span')
+      forkBadge.className = 'sc-fork-badge'
+      const forkTooltip = item.forkedFromTitle
+        ? `Forked from ${item.forkedFromTitle}`
+        : 'Forked chat'
+      forkBadge.setAttribute('title', forkTooltip)
+      forkBadge.setAttribute('aria-label', forkTooltip)
+      forkBadge.appendChild(createUiIcon(doc, 'git-fork', 10) as unknown as HTMLElement)
+      const forkLabel = doc.createElement('span')
+      forkLabel.textContent = 'Fork'
+      forkBadge.appendChild(forkLabel)
+      mainEl.appendChild(forkBadge)
+    }
+
+    row.appendChild(mainEl)
 
     const stateEl = doc.createElement('span')
     stateEl.className = 'sc-side-chat-state'
     stateEl.textContent = STATE_LABELS[item.state]
     row.appendChild(stateEl)
 
+    if (!item.terminalId && item.canResume && item.agent && item.resumeSessionId) {
+      row.appendChild(
+        renderResumeActions(
+          doc,
+          actionKey,
+          {
+            agent: item.agent,
+            resumeSessionId: item.resumeSessionId,
+            title: item.title
+          },
+          runtime,
+          { includeWorktree: false }
+        )
+      )
+    }
+
     list.appendChild(row)
+
+    if (feedback) {
+      list.appendChild(renderFeedbackBadge(doc, feedback))
+    }
   }
 
   section.appendChild(list)
@@ -227,7 +504,10 @@ function renderSideChatsSection(
   return section
 }
 
-function hasActiveDescendant(node: ThreadTreeNode, remainingDepth: number = MAX_TREE_RENDER_DEPTH): boolean {
+function hasActiveDescendant(
+  node: ThreadTreeNode,
+  remainingDepth: number = MAX_TREE_RENDER_DEPTH
+): boolean {
   if (node.state !== 'done') {
     return true
   }
@@ -242,13 +522,44 @@ function hasActiveDescendant(node: ThreadTreeNode, remainingDepth: number = MAX_
   return false
 }
 
+function appendTreeTitle(
+  doc: Document,
+  row: HTMLElement,
+  node: { readonly title: string; readonly terminalId?: string | null; readonly isCurrent?: boolean },
+  runtime: RenderRuntime
+): void {
+  if (!node.isCurrent && node.terminalId) {
+    const terminalId = node.terminalId
+    const titleBtn = doc.createElement('button')
+    titleBtn.className = 'sc-tree-title-btn'
+    titleBtn.setAttribute('type', 'button')
+    titleBtn.setAttribute('data-action', 'focus-thread')
+    titleBtn.setAttribute('title', node.title)
+    titleBtn.textContent = node.title
+    titleBtn.addEventListener('click', () => {
+      void runtime.helpers?.focusTerminal?.(terminalId)
+    })
+    row.appendChild(titleBtn)
+    return
+  }
+
+  const titleEl = doc.createElement('span')
+  titleEl.className = 'sc-tree-title'
+  titleEl.textContent = node.title
+  titleEl.setAttribute('title', node.title)
+  row.appendChild(titleEl)
+}
+
 function renderTreeNode(
   doc: Document,
   node: ThreadTreeNode,
   depth: number,
-  state: ViewUiState,
-  rerender: () => void
+  runtime: RenderRuntime
 ): HTMLElement {
+  const { state, rerender } = runtime
+  const actionKey = `node:${node.sessionId}`
+  const feedback = state.feedbackByKey.get(actionKey)
+
   const container = doc.createElement('div')
   container.className = 'sc-tree-node'
   container.setAttribute('data-session-id', node.sessionId)
@@ -257,29 +568,47 @@ function renderTreeNode(
 
   const row = doc.createElement('div')
   row.className = node.isCurrent ? 'sc-tree-row sc-tree-current' : 'sc-tree-row'
+  if (feedback) {
+    row.setAttribute('data-feedback', feedback.status)
+  }
 
   if (node.isCurrent) {
     const currentMarker = doc.createElement('span')
     currentMarker.className = 'sc-tree-current-dot'
     currentMarker.setAttribute('aria-hidden', 'true')
-    currentMarker.textContent = '●'
     row.appendChild(currentMarker)
   } else {
     row.appendChild(renderStatusDot(doc, node.state))
   }
 
-  const titleEl = doc.createElement('span')
-  titleEl.className = 'sc-tree-title'
-  titleEl.textContent = node.title
-  titleEl.setAttribute('title', node.title)
-  row.appendChild(titleEl)
+  appendTreeTitle(doc, row, node, runtime)
 
   const badgeEl = doc.createElement('span')
   badgeEl.className = 'sc-tree-state'
   badgeEl.textContent = node.isCurrent ? '(Now)' : STATE_LABELS[node.state]
   row.appendChild(badgeEl)
 
+  if (!node.isCurrent && node.canResume && node.agent && node.resumeSessionId) {
+    row.appendChild(
+      renderResumeActions(
+        doc,
+        actionKey,
+        {
+          agent: node.agent,
+          resumeSessionId: node.resumeSessionId,
+          title: node.title
+        },
+        runtime,
+        { includeWorktree: true }
+      )
+    )
+  }
+
   container.appendChild(row)
+
+  if (feedback) {
+    container.appendChild(renderFeedbackBadge(doc, feedback))
+  }
 
   if (node.children.length > 0 && depth < MAX_TREE_RENDER_DEPTH) {
     const activeChildren: ThreadTreeNode[] = []
@@ -292,17 +621,16 @@ function renderTreeNode(
       }
     }
 
-    const childrenWrap = doc.createElement('div')
-    childrenWrap.className = 'sc-tree-children'
+    const branchItems: HTMLElement[] = []
     for (const child of activeChildren) {
-      childrenWrap.appendChild(renderTreeNode(doc, child, depth + 1, state, rerender))
+      branchItems.push(renderTreeNode(doc, child, depth + 1, runtime))
     }
 
     if (completedChildren.length > 0) {
       const isExpanded = state.expandedCompletedParentIds.has(node.sessionId)
       if (isExpanded) {
         for (const child of completedChildren) {
-          childrenWrap.appendChild(renderTreeNode(doc, child, depth + 1, state, rerender))
+          branchItems.push(renderTreeNode(doc, child, depth + 1, runtime))
         }
       }
 
@@ -323,7 +651,19 @@ function renderTreeNode(
         }
         rerender()
       })
-      childrenWrap.appendChild(toggleBtn)
+      branchItems.push(toggleBtn)
+    }
+
+    const childrenWrap = doc.createElement('div')
+    childrenWrap.className = 'sc-tree-children'
+    for (let i = 0; i < branchItems.length; i += 1) {
+      const branch = doc.createElement('div')
+      branch.className =
+        i === branchItems.length - 1
+          ? 'sc-tree-branch sc-tree-branch-last'
+          : 'sc-tree-branch'
+      branch.appendChild(branchItems[i]!)
+      childrenWrap.appendChild(branch)
     }
 
     container.appendChild(childrenWrap)
@@ -332,12 +672,52 @@ function renderTreeNode(
   return container
 }
 
+function renderAncestorRow(
+  doc: Document,
+  ancestor: ThreadTreeAncestor,
+  runtime: RenderRuntime
+): HTMLElement {
+  const actionKey = `ancestor:${ancestor.sessionId}`
+  const feedback = runtime.state.feedbackByKey.get(actionKey)
+
+  const row = doc.createElement('div')
+  row.className = 'sc-tree-ancestor-row'
+  row.setAttribute('data-session-id', ancestor.sessionId)
+  if (feedback) {
+    row.setAttribute('data-feedback', feedback.status)
+  }
+
+  appendTreeTitle(doc, row, ancestor, runtime)
+
+  if (ancestor.canResume && ancestor.agent && ancestor.resumeSessionId) {
+    row.appendChild(
+      renderResumeActions(
+        doc,
+        actionKey,
+        {
+          agent: ancestor.agent,
+          resumeSessionId: ancestor.resumeSessionId,
+          title: ancestor.title
+        },
+        runtime,
+        { includeWorktree: true }
+      )
+    )
+  }
+
+  if (feedback) {
+    row.appendChild(renderFeedbackBadge(doc, feedback))
+  }
+
+  return row
+}
+
 function renderThreadTreeSection(
   doc: Document,
   data: ThreadTreeData,
-  state: ViewUiState,
-  rerender: () => void
+  runtime: RenderRuntime
 ): HTMLElement {
+  const { state, rerender } = runtime
   const section = doc.createElement('div')
   section.className = 'sc-thread-tree'
   section.setAttribute('data-section', 'thread-tree')
@@ -368,20 +748,11 @@ function renderThreadTreeSection(
     const ancestorsWrap = doc.createElement('div')
     ancestorsWrap.className = 'sc-tree-ancestors'
 
-    const appendAncestor = (ancestor: { readonly sessionId: string; readonly title: string }): void => {
-      const row = doc.createElement('div')
-      row.className = 'sc-tree-ancestor-row'
-      row.setAttribute('data-session-id', ancestor.sessionId)
-      row.textContent = ancestor.title
-      row.setAttribute('title', ancestor.title)
-      ancestorsWrap.appendChild(row)
-    }
-
     if (shouldFoldAncestors) {
       const rootAncestor = ancestors[0]
       const directParent = ancestors[ancestors.length - 1]
       if (rootAncestor) {
-        appendAncestor(rootAncestor)
+        ancestorsWrap.appendChild(renderAncestorRow(doc, rootAncestor, runtime))
       }
 
       const hiddenAncestors = ancestors.length - 2
@@ -398,24 +769,24 @@ function renderThreadTreeSection(
       ancestorsWrap.appendChild(expandBtn)
 
       if (directParent) {
-        appendAncestor(directParent)
+        ancestorsWrap.appendChild(renderAncestorRow(doc, directParent, runtime))
       }
     } else {
       for (const ancestor of ancestors) {
-        appendAncestor(ancestor)
+        ancestorsWrap.appendChild(renderAncestorRow(doc, ancestor, runtime))
       }
     }
 
     section.appendChild(ancestorsWrap)
   }
 
-  section.appendChild(renderTreeNode(doc, data.current, 0, state, rerender))
+  section.appendChild(renderTreeNode(doc, data.current, 0, runtime))
   return section
 }
 
 /**
- * Read-only view for Block 4 (Tasks & Threads).
- * Always writes dynamic strings via `textContent` and never uses `innerHTML`.
+ * View for Block 4 (Tasks & Threads).
+ * Always writes dynamic strings via `textContent` and vector SVG icons.
  */
 export function createTasksAndThreadsView(
   documentRef?: Document
@@ -423,26 +794,38 @@ export function createTasksAndThreadsView(
   const uiState: ViewUiState = {
     scopeKey: null,
     sideChatsExpanded: false,
-    currentTaskExpanded: false,
+    currentTaskExpanded: true,
     ancestorsExpanded: false,
-    expandedCompletedParentIds: new Set()
+    expandedCompletedParentIds: new Set(),
+    inFlightKeys: new Set(),
+    feedbackByKey: new Map()
   }
+  let renderSeq = 0
 
   return {
     id: 'tasks-and-threads',
     title: 'Tasks & Threads',
-    render(container: HTMLElement, snapshot: BlockSnapshot<TasksAndThreadsData>): void {
+    render(
+      container: HTMLElement,
+      snapshot: BlockSnapshot<TasksAndThreadsData>,
+      helpers: BlockViewHelpers
+    ): void {
       const data = snapshot.data
       if (!data) {
         return
       }
 
+      renderSeq += 1
+      const mySeq = renderSeq
+
       if (uiState.scopeKey !== snapshot.scopeKey) {
         uiState.scopeKey = snapshot.scopeKey
         uiState.sideChatsExpanded = false
-        uiState.currentTaskExpanded = false
+        uiState.currentTaskExpanded = true
         uiState.ancestorsExpanded = false
         uiState.expandedCompletedParentIds.clear()
+        uiState.inFlightKeys.clear()
+        uiState.feedbackByKey.clear()
       }
 
       const doc = documentRef ?? globalThis.document
@@ -468,6 +851,13 @@ export function createTasksAndThreadsView(
       const draw = (): void => {
         clearElement(root)
 
+        const runtime: RenderRuntime = {
+          helpers,
+          state: uiState,
+          isActiveRender: () => mySeq === renderSeq,
+          rerender: draw
+        }
+
         const hasCurrentTask = data.currentTask !== null
         const hasSideChats = data.sideChats !== null && data.sideChats.items.length > 0
         const hasUpper = hasCurrentTask || hasSideChats
@@ -482,10 +872,10 @@ export function createTasksAndThreadsView(
           upper.className = 'sc-tt-upper'
 
           if (data.currentTask !== null) {
-            upper.appendChild(renderCurrentTaskSection(doc, data.currentTask, uiState, draw))
+            upper.appendChild(renderCurrentTaskSection(doc, data.currentTask, runtime))
           }
           if (hasSideChats && data.sideChats !== null) {
-            upper.appendChild(renderSideChatsSection(doc, data.sideChats, uiState, draw))
+            upper.appendChild(renderSideChatsSection(doc, data.sideChats, runtime))
           }
 
           root.appendChild(upper)
@@ -500,7 +890,7 @@ export function createTasksAndThreadsView(
         if (hasLower && data.threadTree !== null) {
           const lower = doc.createElement('div')
           lower.className = 'sc-tt-lower'
-          lower.appendChild(renderThreadTreeSection(doc, data.threadTree, uiState, draw))
+          lower.appendChild(renderThreadTreeSection(doc, data.threadTree, runtime))
           root.appendChild(lower)
         }
       }

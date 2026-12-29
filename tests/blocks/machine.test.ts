@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import type os from 'node:os'
 import { describe, it } from 'node:test'
 import {
@@ -17,7 +18,6 @@ import {
   MACHINE_COLLECTOR_TIMEOUT_MS,
   MACHINE_POLL_INTERVAL_MS,
   MAX_HISTORY_POINTS,
-  REMOTE_UNAVAILABLE_MESSAGE,
   createMachineCollector
 } from '../../src/blocks/machine/collector.ts'
 import {
@@ -46,6 +46,7 @@ class FakeElement {
   parentNode: FakeElement | null = null
   private _textContent = ''
   private attrs = new Map<string, string>()
+  private listeners = new Map<string, Array<() => void>>()
 
   constructor(tagName: string) {
     this.tagName = tagName.toUpperCase()
@@ -93,6 +94,19 @@ class FakeElement {
     return child
   }
 
+  addEventListener(event: string, listener: () => void): void {
+    const list = this.listeners.get(event) ?? []
+    list.push(listener)
+    this.listeners.set(event, list)
+  }
+
+  click(): void {
+    const list = this.listeners.get('click') ?? []
+    for (const fn of list) {
+      fn()
+    }
+  }
+
   findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
     const out: FakeElement[] = []
     const walk = (node: FakeElement): void => {
@@ -115,6 +129,9 @@ class FakeElement {
 function createFakeDocument(): { doc: Document; createRoot: () => FakeElement } {
   const doc = {
     createElement(tag: string): FakeElement {
+      return new FakeElement(tag)
+    },
+    createElementNS(_ns: string, tag: string): FakeElement {
       return new FakeElement(tag)
     }
   } as unknown as Document
@@ -147,12 +164,13 @@ function makeScope(overrides: Partial<ActiveScope> = {}): ActiveScope {
   }
 }
 
-function makeHelpers(): BlockViewHelpers {
+function makeHelpers(overrides: Partial<BlockViewHelpers> = {}): BlockViewHelpers {
   return {
     openExternal: async () => ({ opened: true }),
     requestRefresh: async () => {},
     getStorage: async () => null,
-    setStorage: async () => {}
+    setStorage: async () => {},
+    ...overrides
   }
 }
 
@@ -900,11 +918,14 @@ describe('Block 6: Machine collector & fault isolation', () => {
   })
 })
 
-describe('Block 6: Machine view', () => {
-  it('renders 3 MeterBar rows with correct warning/danger thresholds, tooltip, and textContent escaping', () => {
+describe('Block 6: Host view', () => {
+  it('renders Host title, identity+chip copy button, 4 metrics in CPU->GPU->Memory->Disk order with ratio slots, and quiet remote state', () => {
     assert.equal(getMachineMetricTone('cpu', 79.9), 'normal')
     assert.equal(getMachineMetricTone('cpu', 80), 'warning')
     assert.equal(getMachineMetricTone('cpu', 90), 'danger')
+    assert.equal(getMachineMetricTone('gpu', 84.9), 'normal')
+    assert.equal(getMachineMetricTone('gpu', 85), 'warning')
+    assert.equal(getMachineMetricTone('gpu', 92), 'danger')
     assert.equal(getMachineMetricTone('memory', 84.9), 'normal')
     assert.equal(getMachineMetricTone('memory', 85), 'warning')
     assert.equal(getMachineMetricTone('memory', 92), 'danger')
@@ -913,7 +934,9 @@ describe('Block 6: Machine view', () => {
     assert.equal(getMachineMetricTone('disk', 95), 'danger')
 
     const { doc, createRoot } = createFakeDocument()
+    const copied: string[] = []
     const view = createMachineView({ documentRef: doc })
+    assert.equal(view.title, 'Host')
     const container = createRoot()
 
     // Simulate an existing PanelShell degraded banner that view must preserve
@@ -922,39 +945,82 @@ describe('Block 6: Machine view', () => {
     banner.textContent = 'Degraded banner'
     container.appendChild(banner)
 
+    const chip: HostChipInfo = {
+      brand: 'Apple M4',
+      summary: 'Apple M4 · 10C (4P+6E) / 10G',
+      detail: 'Apple M4 · 10C (4P+6E) / 10G · arm64 · 16 GB',
+      cpuCores: 10,
+      perfCores: 4,
+      effCores: 6,
+      gpuCores: 10,
+      arch: 'arm64'
+    }
+
     const data: MachineBlockData = {
       state: 'local',
-      hostLabel: '<img src=x onerror=alert(1)>',
+      hostLabel: 'dev-mac',
       cpu: { available: true, percent: 84, valueText: '84%' },
-      gpu: { available: false, percent: null, valueText: 'N/A' },
+      gpu: { available: true, percent: 87, valueText: '87%' },
       memory: { available: true, percent: 94, valueText: '15.0 / 16 GB', usedText: '15.0', totalText: '16', unit: 'GB' },
       disk: { available: false, percent: null, valueText: '<script>N/A</script>' },
-      chip: null,
+      chip,
       history: null,
       loadAvg: [2.15, 1.8, 1.4],
       sampledAt: Date.UTC(2026, 11, 28, 12, 34, 56)
     }
 
-    view.render(container as unknown as HTMLElement, makeSnapshot(data, { status: 'degraded' }), makeHelpers())
+    view.render(
+      container as unknown as HTMLElement,
+      makeSnapshot(data, { status: 'degraded' }),
+      makeHelpers({
+        copyText: async (text) => {
+          copied.push(text)
+          return true
+        }
+      })
+    )
 
     // Existing PanelShell banner preserved
     assert.ok(container.findOne((el) => el.getAttribute('data-shell-banner') === 'true'))
     assert.ok(container.findOne((el) => el.getAttribute('data-machine-root') === 'true'))
 
-    const rows = container.findAll((el) => el.className.includes('sc-meter-row'))
-    assert.equal(rows.length, 3)
+    // Host identity button with chip summary, detail tooltip, and click copy
+    const identityBtn = container.findOne((el) => el.getAttribute('data-action') === 'copy-host')
+    assert.ok(identityBtn)
+    assert.equal(identityBtn.textContent, 'dev-mac · Apple M4 · 10C (4P+6E) / 10G')
+    assert.equal(identityBtn.getAttribute('title'), chip.detail)
+    identityBtn.click()
+    assert.deepEqual(copied, ['dev-mac · Apple M4 · 10C (4P+6E) / 10G'])
 
+    // 4 metric groups in strict order CPU -> GPU -> Memory -> Disk
+    const groups = container.findAll((el) => el.className.includes('sc-host-metric-group'))
+    assert.deepEqual(
+      groups.map((g) => g.getAttribute('data-metric')),
+      ['cpu', 'gpu', 'memory', 'disk']
+    )
+
+    const rows = container.findAll((el) => el.className.includes('sc-meter-row'))
+    assert.equal(rows.length, 4)
     assert.equal(rows[0]?.getAttribute('data-tone'), 'warning')
-    assert.equal(rows[1]?.getAttribute('data-tone'), 'danger')
-    assert.equal(rows[2]?.getAttribute('data-tone'), 'normal')
-    assert.equal(rows[2]?.findOne((el) => el.className === 'sc-meter-fill')?.style.width, '0%')
-    assert.equal(rows[2]?.findOne((el) => el.className === 'sc-meter-value')?.textContent, '<script>N/A</script>')
+    assert.equal(rows[1]?.getAttribute('data-tone'), 'warning')
+    assert.equal(rows[2]?.getAttribute('data-tone'), 'danger')
+    assert.equal(rows[3]?.getAttribute('data-tone'), 'normal')
+    assert.equal(rows[3]?.findOne((el) => el.className === 'sc-meter-fill')?.style.width, '0%')
+    assert.equal(rows[3]?.findOne((el) => el.className === 'sc-meter-value')?.textContent, '<script>N/A</script>')
+
+    // Memory uses spaced fixed-width ratio slots
+    const memRatio = rows[2]?.findOne((el) => el.className.includes('sc-meter-value-ratio'))
+    assert.ok(memRatio)
+    assert.equal(memRatio.findOne((el) => el.getAttribute('data-slot') === 'used')?.textContent, '15.0')
+    assert.equal(memRatio.findOne((el) => el.getAttribute('data-slot') === 'slash')?.textContent, ' / ')
+    assert.equal(memRatio.findOne((el) => el.getAttribute('data-slot') === 'total')?.textContent, '16')
+    assert.equal(memRatio.findOne((el) => el.getAttribute('data-slot') === 'unit')?.textContent, ' GB')
 
     const tooltip = rows[0]?.getAttribute('title') ?? ''
     assert.ok(tooltip.includes('Load: 2.15 / 1.80 / 1.40'))
     assert.ok(tooltip.includes('2026-12-28 12:34:56 UTC'))
 
-    // Remote state displays honest muted notice
+    // Remote state displays single quiet line with resolved hostLabel
     view.render(
       container as unknown as HTMLElement,
       makeSnapshot({
@@ -973,6 +1039,124 @@ describe('Block 6: Machine view', () => {
     )
     assert.equal(container.findAll((el) => el.className.includes('sc-meter-row')).length, 0)
     const remoteEl = container.findOne((el) => el.className.includes('sc-machine-remote'))
-    assert.equal(remoteEl?.textContent, REMOTE_UNAVAILABLE_MESSAGE)
+    assert.equal(remoteEl?.textContent, 'remote-box · Remote host vitals unavailable')
+  })
+
+  it('toggles individual and all trend sparklines and patches bars + expanded sparklines in place', () => {
+    const { doc, createRoot } = createFakeDocument()
+    const view = createMachineView({ documentRef: doc })
+    const container = createRoot()
+    assert.equal(typeof view.patch, 'function')
+
+    const makeData = (cpuPct: number, gpuPct: number, historyPts: number[]): MachineBlockData => ({
+      state: 'local',
+      hostLabel: 'dev-mac',
+      cpu: { available: true, percent: cpuPct, valueText: `${cpuPct}%` },
+      gpu: { available: true, percent: gpuPct, valueText: `${gpuPct}%` },
+      memory: { available: true, percent: 68, valueText: '11 / 16 GB', usedText: '11', totalText: '16', unit: 'GB' },
+      disk: { available: true, percent: 73, valueText: '682 / 931 GB', usedText: '682', totalText: '931', unit: 'GB' },
+      chip: {
+        brand: 'Apple M4',
+        summary: 'Apple M4 · 10C (4P+6E) / 10G',
+        detail: 'Apple M4 · 10C (4P+6E) / 10G · arm64 · 16 GB',
+        cpuCores: 10,
+        perfCores: 4,
+        effCores: 6,
+        gpuCores: 10,
+        arch: 'arm64'
+      },
+      history: {
+        timestamps: historyPts.map((_, i) => 1_700_000_000_000 + i * 8_000),
+        cpu: historyPts,
+        gpu: historyPts.map((v) => Math.max(0, v - 5)),
+        memory: historyPts.map(() => 68),
+        disk: historyPts.map(() => 73),
+        windowMinutes: 32
+      },
+      loadAvg: [1.2, 1.1, 1.0],
+      sampledAt: 1_700_000_000_000
+    })
+
+    view.render(container as unknown as HTMLElement, makeSnapshot(makeData(14, 6, [10, 14])), makeHelpers())
+
+    // All sparklines collapsed by default
+    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 0)
+    const trendsAllBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-all-trends')
+    assert.ok(trendsAllBtn)
+    assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'false')
+    assert.equal(trendsAllBtn.findOne((el) => el.getAttribute('data-icon') === 'trending-up')?.tagName, 'SVG')
+
+    // Click CPU row -> only CPU sparkline expands
+    const cpuGroup = container.findOne((el) => el.getAttribute('data-metric') === 'cpu')!
+    const cpuBar = cpuGroup.findOne((el) => el.getAttribute('data-meter-key') === 'cpu')!
+    const initialFill = cpuBar.findOne((el) => el.className === 'sc-meter-fill')!
+    cpuBar.click()
+    assert.equal(cpuBar.getAttribute('aria-expanded'), 'true')
+    assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'false')
+    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 1)
+    const cpuSpark = cpuGroup.findOne((el) => el.getAttribute('data-sparkline') === 'true')!
+    const cpuLine = cpuSpark.findOne((el) => el.getAttribute('data-spark-part') === 'line')!
+    const initialPoints = cpuLine.getAttribute('points')
+    assert.equal(cpuSpark.findOne((el) => el.getAttribute('data-spark-part') === 'caption')?.textContent, '~32m')
+
+    // patch() updates bar width AND expanded sparkline points in place without losing expand state
+    const patched = view.patch!(
+      container as unknown as HTMLElement,
+      makeSnapshot(makeData(91, 20, [10, 14, 91]), { version: 2 }),
+      makeHelpers()
+    )
+    assert.equal(patched, true)
+    assert.equal(cpuGroup.findOne((el) => el.getAttribute('data-meter-key') === 'cpu'), cpuBar)
+    assert.equal(cpuBar.getAttribute('aria-expanded'), 'true')
+    assert.equal(cpuBar.getAttribute('data-tone'), 'danger')
+    assert.equal(initialFill.style.width, '91%')
+    assert.equal(cpuGroup.findOne((el) => el.getAttribute('data-sparkline') === 'true'), cpuSpark)
+    assert.notEqual(cpuLine.getAttribute('points'), initialPoints)
+
+    // Expand-all toggles all 4 on, then clicking again collapses all 4
+    trendsAllBtn.click()
+    assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'true')
+    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 4)
+
+    trendsAllBtn.click()
+    assert.equal(trendsAllBtn.getAttribute('aria-expanded'), 'false')
+    assert.equal(container.findAll((el) => el.getAttribute('data-sparkline') === 'true').length, 0)
+
+    // Empty history shows "Collecting samples..." placeholder when expanded
+    view.patch!(
+      container as unknown as HTMLElement,
+      makeSnapshot({ ...makeData(12, 4, []), history: null }, { version: 3 }),
+      makeHelpers()
+    )
+    cpuBar.click()
+    const emptySpark = cpuGroup.findOne((el) => el.getAttribute('data-sparkline') === 'true')
+    assert.ok(emptySpark?.textContent.includes('Collecting samples...'))
+
+    // State transition local -> remote-unavailable forces patch() to return false
+    assert.equal(
+      view.patch!(
+        container as unknown as HTMLElement,
+        makeSnapshot({
+          state: 'remote-unavailable',
+          hostLabel: 'remote-box',
+          cpu: { available: false, percent: null, valueText: 'N/A' },
+          gpu: { available: false, percent: null, valueText: 'N/A' },
+          memory: { available: false, percent: null, valueText: 'N/A' },
+          disk: { available: false, percent: null, valueText: 'N/A' },
+          chip: null,
+          history: null,
+          loadAvg: null,
+          sampledAt: 1_700_000_016_000
+        }, { version: 4 }),
+        makeHelpers()
+      ),
+      false
+    )
+  })
+
+  it('keeps machine view strictly browser-safe (zero node:* imports, zero innerHTML)', async () => {
+    const source = await readFile(new URL('../../src/blocks/machine/view.ts', import.meta.url), 'utf8')
+    assert.ok(!/from\s+['"]node:/.test(source), 'machine/view.ts must not import node:* modules')
+    assert.ok(!/\binnerHTML\b/.test(source), 'machine/view.ts must not use innerHTML')
   })
 })

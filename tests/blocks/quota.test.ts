@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import { describe, it } from 'node:test'
 import {
   buildScopeKey,
@@ -124,6 +125,9 @@ class FakeElement {
 function createFakeDocument(): { doc: Document; createRoot: () => FakeElement } {
   const doc = {
     createElement(tag: string): FakeElement {
+      return new FakeElement(tag)
+    },
+    createElementNS(_ns: string, tag: string): FakeElement {
       return new FakeElement(tag)
     }
   } as unknown as Document
@@ -807,7 +811,7 @@ describe('Block 5: Quota collector', () => {
 })
 
 describe('Block 5: Quota view', () => {
-  it('renders MeterBar with countdown marker, toggles Remaining <-> Used instantaneously, and persists to storage', async () => {
+  it('renders provider SVG icon, full email, refresh SVG icon, dual fixed-width columns, and toggles Remaining <-> Used in place', async () => {
     const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
     const { doc, createRoot } = createFakeDocument()
     const storage = new Map<string, unknown>()
@@ -833,12 +837,26 @@ describe('Block 5: Quota view', () => {
     view.render(root as unknown as HTMLElement, makeSnapshot(data), helpers)
     await Promise.resolve()
 
+    // Provider SVG icon and plain badge (no square brackets)
+    const providerIcon = root.findOne((el) => el.getAttribute('data-provider-icon') === 'codex')
+    assert.ok(providerIcon)
+    assert.equal(providerIcon.tagName, 'SVG')
+    const badgeEl = root.findOne((el) => el.className === 'sc-quota-provider')
+    assert.equal(badgeEl?.textContent, 'Codex · ProLite')
+    const accountEl = root.findOne((el) => el.className.includes('sc-quota-account'))
+    assert.equal(accountEl?.textContent, 'user-c@example.com')
+    assert.equal(accountEl?.getAttribute('title'), 'user-c@example.com')
+
+    // Structured dual fixed-width right column
     const meterRow = root.findOne((el) => el.className.includes('sc-meter-row'))
     assert.ok(meterRow)
     const marker = meterRow.findOne((el) => el.className === 'sc-meter-marker')
     assert.ok(marker)
-    const valueEl = meterRow.findOne((el) => el.className === 'sc-meter-value')
-    assert.equal(valueEl?.textContent, '97% · 6D 14H')
+    const valueEl = meterRow.findOne((el) => el.className.includes('sc-meter-value-dual'))
+    assert.ok(valueEl)
+    assert.equal(valueEl.findOne((el) => el.getAttribute('data-slot') === 'pct')?.textContent, '97%')
+    assert.equal(valueEl.findOne((el) => el.getAttribute('data-slot') === 'sep')?.textContent, '·')
+    assert.equal(valueEl.findOne((el) => el.getAttribute('data-slot') === 'time')?.textContent, '6D 14H')
     const creditsEl = root.findOne((el) => el.className.includes('sc-quota-reset-credits'))
     assert.equal(creditsEl?.textContent, 'Reset credits: 2 available (expires in 12D)')
 
@@ -847,22 +865,27 @@ describe('Block 5: Quota view', () => {
     assert.ok(modeBtn)
     assert.equal(modeBtn.textContent, 'Remaining')
 
-    // Click to toggle instantaneously to Used mode
+    // Click to toggle instantaneously to Used mode in place (same node preserved)
     modeBtn.click()
     assert.equal(storage.get(QUOTA_DISPLAY_MODE_STORAGE_KEY), 'used')
     const updatedModeBtn = root.findOne((el) => el.className.includes('sc-quota-mode-btn'))
+    assert.equal(updatedModeBtn, modeBtn)
     assert.equal(updatedModeBtn?.textContent, 'Used')
-    const updatedValue = root.findOne((el) => el.className === 'sc-meter-value')
-    assert.equal(updatedValue?.textContent, '3% · 6D 14H')
+    const updatedValue = root.findOne((el) => el.className.includes('sc-meter-value-dual'))
+    assert.equal(updatedValue?.findOne((el) => el.getAttribute('data-slot') === 'pct')?.textContent, '3%')
+    assert.equal(updatedValue?.findOne((el) => el.getAttribute('data-slot') === 'time')?.textContent, '6D 14H')
     const updatedMarker = Number(
       root.findOne((el) => el.className === 'sc-meter-marker')?.getAttribute('data-marker-percent')
     )
     assert.equal(updatedMarker, Math.round((100 - remainingMarker) * 10) / 10)
     assert.equal(refreshCount, 0)
 
-    // Refresh button triggers requestRefresh with debounce
+    // Refresh button uses Lucide SVG icon and triggers requestRefresh with debounce
     const refreshBtn = root.findOne((el) => el.className.includes('sc-quota-refresh-btn'))
     assert.ok(refreshBtn)
+    const refreshIcon = refreshBtn.findOne((el) => el.getAttribute('data-icon') === 'refresh')
+    assert.ok(refreshIcon)
+    assert.equal(refreshIcon.tagName, 'SVG')
     refreshBtn.click()
     refreshBtn.click()
     assert.equal(refreshCount, 1)
@@ -904,10 +927,11 @@ describe('Block 5: Quota view', () => {
     await new Promise((resolve) => setTimeout(resolve, 0))
 
     assert.equal(root.findOne((el) => el.className.includes('sc-quota-mode-btn'))?.textContent, 'Used')
-    assert.ok(root.textContent.includes('[Codex · ProLite]'))
+    assert.equal(root.findOne((el) => el.className === 'sc-quota-provider')?.textContent, 'Codex · ProLite')
+    assert.ok(root.findOne((el) => el.getAttribute('data-provider-icon') === 'codex'))
   })
 
-  it('escapes untrusted text via textContent and renders prepaid, unsupported, and remote states', async () => {
+  it('escapes untrusted text via textContent and renders quiet remote and unsupported states', async () => {
     const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
     const { doc, createRoot } = createFakeDocument()
     const helpers = makeHelpers()
@@ -946,8 +970,11 @@ describe('Block 5: Quota view', () => {
       fetchedAt: null,
       activeProvider: null
     }
-    view.render(root as unknown as HTMLElement, makeSnapshot(remoteData, { status: 'degraded', version: 2 }), helpers)
-    assert.ok(root.textContent.includes('Unavailable for remote account'))
+    view.render(root as unknown as HTMLElement, makeSnapshot(remoteData, { status: 'ready', version: 2 }), helpers)
+    const remoteLines = root.findAll((el) => el.className.includes('sc-quota-remote'))
+    assert.equal(remoteLines.length, 1)
+    assert.equal(remoteLines[0]?.textContent, 'Unavailable for remote account')
+    assert.equal(root.findOne((el) => el.className.includes('sc-quota-refresh-btn')), null)
 
     const unsupportedData: QuotaBlockData = {
       state: 'unsupported',
@@ -961,16 +988,16 @@ describe('Block 5: Quota view', () => {
     assert.ok(root.textContent.includes('Quota not supported by Orca (mystery-agent)'))
   })
 
-  it('abbreviates long provider bucket labels while preserving full labels in aria-label and tooltip', () => {
-    assert.equal(formatCompactQuotaLabel('Gemini Models · Five Hour'), 'Gemini 5h')
-    assert.equal(formatCompactQuotaLabel('Gemini Models · Weekly'), 'Gemini 7d')
-    assert.equal(formatCompactQuotaLabel('Claude and GPT models · Five Hour'), 'Claude/GPT 5h')
-    assert.equal(formatCompactQuotaLabel('Claude and GPT models · Weekly'), 'Claude/GPT 7d')
-    assert.equal(formatCompactQuotaLabel('Custom Bucket · Five Hour'), 'Custom Bucket 5h')
-    assert.equal(formatCompactQuotaLabel('Custom Bucket · Weekly'), 'Custom Bucket 7d')
-    assert.equal(formatCompactQuotaLabel('5h'), '5h')
-    assert.equal(formatCompactQuotaLabel('Weekly'), 'Weekly')
-    assert.equal(formatCompactQuotaLabel('7d'), '7d')
+  it('abbreviates long provider bucket labels to uppercase 5H/7D and aligns dual slots even without countdown', () => {
+    assert.equal(formatCompactQuotaLabel('Gemini Models · Five Hour'), 'Gemini 5H')
+    assert.equal(formatCompactQuotaLabel('Gemini Models · Weekly'), 'Gemini 7D')
+    assert.equal(formatCompactQuotaLabel('Claude and GPT models · Five Hour'), 'Claude/GPT 5H')
+    assert.equal(formatCompactQuotaLabel('Claude and GPT models · Weekly'), 'Claude/GPT 7D')
+    assert.equal(formatCompactQuotaLabel('Custom Bucket · Five Hour'), 'Custom Bucket 5H')
+    assert.equal(formatCompactQuotaLabel('Custom Bucket · Weekly'), 'Custom Bucket 7D')
+    assert.equal(formatCompactQuotaLabel('5h'), '5H')
+    assert.equal(formatCompactQuotaLabel('Weekly'), '7D')
+    assert.equal(formatCompactQuotaLabel('7d'), '7D')
     assert.equal(formatCompactQuotaLabel('Daily'), 'Daily')
 
     const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
@@ -988,7 +1015,7 @@ describe('Block 5: Quota view', () => {
         providerKey: 'antigravity',
         displayName: 'Antigravity',
         planType: null,
-        accountLabel: 'user-a',
+        accountLabel: 'alice.smith@example.com',
         status: 'ok',
         errorMessage: null,
         kind: 'windows',
@@ -1014,8 +1041,8 @@ describe('Block 5: Quota view', () => {
           {
             id: 'weekly-plain',
             label: 'Weekly',
-            usedPercent: 5,
-            remainingPercent: 95,
+            usedPercent: 0,
+            remainingPercent: 100,
             windowMinutes: 10_080,
             resetsAt: null,
             resetDescription: null
@@ -1033,20 +1060,114 @@ describe('Block 5: Quota view', () => {
 
     const row0Label = rows[0]?.findOne((el) => el.className === 'sc-meter-label')
     const row0Track = rows[0]?.findOne((el) => el.className === 'sc-meter-track')
-    assert.equal(row0Label?.textContent, 'Gemini 5h')
+    assert.equal(row0Label?.textContent, 'Gemini 5H')
     assert.equal(row0Track?.getAttribute('aria-label'), 'Gemini Models · Five Hour')
     assert.ok(rows[0]?.getAttribute('title')?.startsWith('Gemini Models · Five Hour · Resets: '))
 
     const row1Label = rows[1]?.findOne((el) => el.className === 'sc-meter-label')
     const row1Track = rows[1]?.findOne((el) => el.className === 'sc-meter-track')
-    assert.equal(row1Label?.textContent, 'Claude/GPT 7d')
+    assert.equal(row1Label?.textContent, 'Claude/GPT 7D')
     assert.equal(row1Track?.getAttribute('aria-label'), 'Claude and GPT models · Weekly')
     assert.ok(rows[1]?.getAttribute('title')?.startsWith('Claude and GPT models · Weekly · Resets: '))
 
     const row2Label = rows[2]?.findOne((el) => el.className === 'sc-meter-label')
     const row2Track = rows[2]?.findOne((el) => el.className === 'sc-meter-track')
-    assert.equal(row2Label?.textContent, 'Weekly')
+    assert.equal(row2Label?.textContent, '7D')
     assert.equal(row2Track?.getAttribute('aria-label'), 'Weekly')
     assert.ok(rows[2]?.getAttribute('title')?.startsWith('Weekly · Local active account'))
+
+    // Even without countdown, row 2 still keeps dual slots for vertical alignment
+    const row2Dual = rows[2]?.findOne((el) => el.className.includes('sc-meter-value-dual'))
+    assert.ok(row2Dual)
+    assert.equal(row2Dual.findOne((el) => el.getAttribute('data-slot') === 'pct')?.textContent, '100%')
+    assert.equal(row2Dual.findOne((el) => el.getAttribute('data-slot') === 'sep')?.textContent, '')
+    assert.equal(row2Dual.findOne((el) => el.getAttribute('data-slot') === 'time')?.textContent, '')
+  })
+
+  it('patches bar widths, footnote, and reset credits in place and falls back on structural changes', async () => {
+    const nowMs = Date.UTC(2026, 11, 28, 12, 0, 0)
+    const { doc, createRoot } = createFakeDocument()
+    let refreshCalls = 0
+    const helpers1 = makeHelpers({ onRefresh: () => { refreshCalls += 1 } })
+    const helpers2 = makeHelpers({ onRefresh: () => { refreshCalls += 10 } })
+    const view = createQuotaView({ documentRef: doc, now: () => nowMs })
+    const root = createRoot()
+    assert.equal(typeof view.patch, 'function')
+
+    const parsed = parseAccountListRateLimits(createSampleAccountListPayload(nowMs), nowMs)
+    const codex1 = parsed.providers.codex!
+    const data1: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs,
+      activeProvider: codex1
+    }
+
+    view.render(root as unknown as HTMLElement, makeSnapshot(data1, { version: 1 }), helpers1)
+    const initialRoot = root.findOne((el) => el.getAttribute('data-quota-root') === 'true')
+    const initialBar = root.findOne((el) => el.className.includes('sc-meter-row'))
+    const initialFill = initialBar?.findOne((el) => el.className === 'sc-meter-fill')
+    const initialCredits = root.findOne((el) => el.className.includes('sc-quota-reset-credits'))
+    const initialFoot = root.findOne((el) => el.className.includes('sc-quota-footnote'))
+
+    const updatedBar = { ...codex1.bars[0]!, usedPercent: 54, remainingPercent: 46 }
+    const data2: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: true,
+      fetchedAt: nowMs + 60_000,
+      activeProvider: {
+        ...codex1,
+        bars: [updatedBar],
+        resetCredits: { availableCount: 1, nextExpiresAt: nowMs + 5 * 86_400_000 }
+      }
+    }
+
+    const patched = view.patch!(root as unknown as HTMLElement, makeSnapshot(data2, { version: 2 }), helpers2)
+    assert.equal(patched, true)
+    assert.equal(root.findOne((el) => el.getAttribute('data-quota-root') === 'true'), initialRoot)
+    assert.equal(root.findOne((el) => el.className.includes('sc-meter-row')), initialBar)
+    assert.equal(initialFill?.style.width, '46%')
+    assert.equal(initialBar?.findOne((el) => el.getAttribute('data-slot') === 'pct')?.textContent, '46%')
+    assert.equal(initialCredits?.textContent, 'Reset credits: 1 available (expires in 5D)')
+    assert.equal(initialFoot?.textContent, 'Local active account · stale')
+
+    // Refresh click after patch uses updated helpers2
+    const refreshBtn = root.findOne((el) => el.className.includes('sc-quota-refresh-btn'))
+    refreshBtn?.click()
+    assert.equal(refreshCalls, 10)
+
+    // Provider switch forces patch() to return false
+    const claudeData: QuotaBlockData = {
+      state: 'provider',
+      scopeHonestyNote: 'Local active account',
+      stale: false,
+      fetchedAt: nowMs + 70_000,
+      activeProvider: parsed.providers.claude ?? null
+    }
+    assert.equal(
+      view.patch!(root as unknown as HTMLElement, makeSnapshot(claudeData, { version: 3 }), helpers2),
+      false
+    )
+
+    // State change forces patch() to return false
+    const remoteData: QuotaBlockData = {
+      state: 'remote-unavailable',
+      scopeHonestyNote: 'Unavailable for remote account',
+      stale: false,
+      fetchedAt: null,
+      activeProvider: null
+    }
+    assert.equal(
+      view.patch!(root as unknown as HTMLElement, makeSnapshot(remoteData, { version: 4 }), helpers2),
+      false
+    )
+  })
+
+  it('keeps quota view strictly browser-safe (zero node:* imports, zero innerHTML)', async () => {
+    const source = await readFile(new URL('../../src/blocks/quota/view.ts', import.meta.url), 'utf8')
+    assert.ok(!/from\s+['"]node:/.test(source), 'quota/view.ts must not import node:* modules')
+    assert.ok(!/\binnerHTML\b/.test(source), 'quota/view.ts must not use innerHTML')
   })
 })

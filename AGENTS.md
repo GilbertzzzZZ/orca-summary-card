@@ -36,13 +36,14 @@ orca-summary-card/
 │   ├── ADR/                                   # 重大决策记录
 │   ├── designs/                               # 长期设计文档（不带日期，不链接 Plan）
 │   │   ├── summary-card.md                    # 整体设计（Total Design）
+│   │   ├── ui-and-interaction.md              # 跨区块 UI 呈现、防抖动刷新与全卡交互矩阵
 │   │   └── blocks/                            # 7 份区块独立设计文档
-│   │       ├── context.md                     # 区块 1：环境与跟随身份
-│   │       ├── workspace-repos.md             # 区块 2：工作区与多仓库状态
+│   │       ├── context.md                     # 区块 1：对话上下文窗口与 Token 指标
+│   │       ├── workspace-repos.md             # 区块 2：工作区身份与多仓库状态
 │   │       ├── issues-and-prs.md              # 区块 3：关联 Issue 与 PR
 │   │       ├── tasks-and-threads.md           # 区块 4：当前任务、同工作区对话与家族树
 │   │       ├── quota.md                       # 区块 5：Provider 额度与重置
-│   │       ├── machine.md                     # 区块 6：宿主机忙闲与资源指标
+│   │       ├── machine.md                     # 区块 6：Host 宿主机信息、资源与趋势
 │   │       └── status-bar.md                  # 区块 7：底部状态栏
 │   ├── guides/                                # 开发、测试与发布操作手册
 │   ├── plans/                                 # 一次性实施计划（总纲 + 5 份分批 Plan）
@@ -58,9 +59,10 @@ orca-summary-card/
 │   │   ├── sqlite-readonly.ts                 # 动态 node:sqlite、db+wal 双指纹与活跃 Profile 路径解析
 │   │   └── github-cache.ts                    # 共享批量 GraphQL 异步缓存与离线退避
 │   ├── blocks/                                # 7 块独立积木
-│   │   ├── context/                           # 区块 1：环境与本机跟随展示消费者
+│   │   ├── context/                           # 区块 1：对话上下文窗口与本机跟随
 │   │   │   ├── types.ts
 │   │   │   ├── profile-state-reader.ts
+│   │   │   ├── context-usage-reader.ts
 │   │   │   ├── collector.ts
 │   │   │   └── view.ts
 │   │   ├── workspace-repos/                   # 区块 2：多仓库与本地 Git 状态
@@ -99,10 +101,11 @@ orca-summary-card/
 │   │       └── collector.ts
 │   ├── worker/                                # 单后台进程入口（export default function activate）
 │   │   └── index.ts
-│   └── panel/                                 # 薄面板入口、样式、独立错误边界与共用横条
+│   └── panel/                                 # 薄面板入口、样式、图标库、错误边界与共用横条
 │       ├── index.ts
 │       ├── styles.css
 │       └── components/
+│           ├── icons.ts
 │           └── meter-bar.ts
 └── tests/                                     # 按 core / panel / blocks 分层的单元测试与故障注入测试
     ├── core/
@@ -114,7 +117,8 @@ orca-summary-card/
     │   ├── ipc-integration.test.ts
     │   └── github-cache.test.ts
     ├── panel/
-    │   └── error-boundary.test.ts
+    │   ├── error-boundary.test.ts
+    │   └── icons-and-shell.test.ts
     └── blocks/
         ├── context.test.ts
         ├── side-chats.test.ts
