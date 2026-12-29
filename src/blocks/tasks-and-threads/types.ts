@@ -109,6 +109,8 @@ export interface ThreadTreeNode {
   readonly title: string
   readonly state: SideChatState | 'unknown'
   readonly isCurrent?: boolean
+  readonly isOpen?: boolean
+  readonly lastActiveAt?: number | null
   readonly kind: 'session' | 'subagent'
   readonly terminalId?: string | null
   readonly agent?: string | null

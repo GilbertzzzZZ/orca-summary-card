@@ -122,8 +122,13 @@ function buildResetCreditsText(
   return countdown ? `${base} (expires in ${countdown})` : base
 }
 
-function formatFootnoteText(data: QuotaBlockData): string {
-  return data.stale ? `${data.scopeHonestyNote} · stale` : data.scopeHonestyNote
+function formatFootnoteText(data: QuotaBlockData): string | null {
+  const note = data.scopeHonestyNote.trim()
+  const isRedundantLocal = note.length === 0 || note === 'Local active account'
+  if (data.stale) {
+    return isRedundantLocal ? 'Stale' : `${note} · stale`
+  }
+  return isRedundantLocal ? null : note
 }
 
 interface QuotaActiveRefs {
@@ -327,8 +332,12 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
             : nextRow.displayName
         }
       }
-      if (refs.footnoteEl) {
-        refs.footnoteEl.textContent = formatFootnoteText(nextData)
+      const nextFootnote = formatFootnoteText(nextData)
+      if (Boolean(refs.footnoteEl) !== Boolean(nextFootnote)) {
+        return false
+      }
+      if (refs.footnoteEl && nextFootnote) {
+        refs.footnoteEl.textContent = nextFootnote
       }
       syncModeButton(refs)
       refs.data = nextData
@@ -397,6 +406,11 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
       return false
     }
 
+    const nextFootnote = formatFootnoteText(nextData)
+    if (Boolean(refs.footnoteEl) !== Boolean(nextFootnote)) {
+      return false
+    }
+
     // All structural invariants match — update every node in place.
     if (refs.badgeEl) {
       refs.badgeEl.textContent = buildProviderBadgeText(nextProvider)
@@ -446,8 +460,8 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
       )
     }
 
-    if (refs.footnoteEl) {
-      refs.footnoteEl.textContent = formatFootnoteText(nextData)
+    if (refs.footnoteEl && nextFootnote) {
+      refs.footnoteEl.textContent = nextFootnote
     }
 
     syncModeButton(refs)
@@ -552,11 +566,14 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
         }
       }
 
-      const foot = doc.createElement('div')
-      foot.className = 'sc-placeholder-meta sc-quota-footnote'
-      foot.textContent = formatFootnoteText(data)
-      root.appendChild(foot)
-      refs.footnoteEl = foot
+      const footnoteText = formatFootnoteText(data)
+      if (footnoteText) {
+        const foot = doc.createElement('div')
+        foot.className = 'sc-placeholder-meta sc-quota-footnote'
+        foot.textContent = footnoteText
+        root.appendChild(foot)
+        refs.footnoteEl = foot
+      }
       return
     }
 
@@ -662,11 +679,14 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
       refs.resetCreditsEl = creditsEl
     }
 
-    const footnote = doc.createElement('div')
-    footnote.className = 'sc-placeholder-meta sc-quota-footnote'
-    footnote.textContent = formatFootnoteText(data)
-    root.appendChild(footnote)
-    refs.footnoteEl = footnote
+    const footnoteText = formatFootnoteText(data)
+    if (footnoteText) {
+      const footnote = doc.createElement('div')
+      footnote.className = 'sc-placeholder-meta sc-quota-footnote'
+      footnote.textContent = footnoteText
+      root.appendChild(footnote)
+      refs.footnoteEl = footnote
+    }
   }
 
   return {

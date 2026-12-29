@@ -158,6 +158,23 @@ function renderIdentityRows(
   return identity
 }
 
+function prPillMeta(state?: string | null): {
+  readonly className: string
+  readonly icon: 'pr-open' | 'pr-merged' | 'pr-closed'
+} {
+  const normalized = state ? state.trim().toUpperCase() : ''
+  if (normalized === 'MERGED') {
+    return { className: 'sc-wr-pr-merged', icon: 'pr-merged' }
+  }
+  if (normalized === 'CLOSED') {
+    return { className: 'sc-wr-pr-closed', icon: 'pr-closed' }
+  }
+  if (normalized === 'DRAFT') {
+    return { className: 'sc-wr-pr-draft', icon: 'pr-open' }
+  }
+  return { className: 'sc-wr-pr-open', icon: 'pr-open' }
+}
+
 function renderRepoEntry(
   doc: Document,
   repo: RepoEntryStatus,
@@ -187,7 +204,26 @@ function renderRepoEntry(
     return item
   }
 
-  // Row 1: left = clickable repo name (Source Control), right = always-colored ahead/behind with vector arrow icons
+  const hasSyncValues = repo.ahead !== null && repo.behind !== null
+  const hasAhead = hasSyncValues && repo.ahead! > 0
+  const hasBehind = hasSyncValues && repo.behind! > 0
+  const hasSyncFallback = !hasSyncValues
+  const hasSyncSegment = hasAhead || hasBehind || hasSyncFallback
+
+  const hasDiffValues = repo.additions !== null && repo.deletions !== null
+  const hasAdditions = hasDiffValues && repo.additions! > 0
+  const hasDeletions = hasDiffValues && repo.deletions! > 0
+  const hasDiffError = !hasDiffValues && hasSyncValues && Boolean(repo.errorMessage)
+  const hasDiffSegment = hasAdditions || hasDeletions || hasDiffError
+
+  const hasPr = Boolean(repo.branchPr)
+  const hasBottomRow = hasPr || hasSyncSegment || hasDiffSegment
+  if (!hasBottomRow) {
+    item.className += ' sc-wr-repo-clean'
+    item.setAttribute('data-clean', 'true')
+  }
+
+  // Row 1 (fixed 1:2 grid): left = clickable repo name, right = clickable branch label
   const topRow = doc.createElement('div')
   topRow.className = 'sc-wr-row sc-wr-row-top'
 
@@ -202,45 +238,6 @@ function renderRepoEntry(
   })
   topRow.appendChild(nameBtn)
 
-  const syncEl = doc.createElement('span')
-  if (repo.ahead !== null && repo.behind !== null) {
-    syncEl.className = 'sc-wr-sync'
-
-    const aheadEl = doc.createElement('span')
-    aheadEl.className = 'sc-wr-ahead'
-    aheadEl.appendChild(createUiIcon(doc, 'arrow-up', 12, 'sc-wr-sync-icon') as unknown as HTMLElement)
-    const aheadCount = doc.createElement('span')
-    aheadCount.className = 'sc-wr-sync-num'
-    aheadCount.textContent = String(repo.ahead)
-    aheadEl.appendChild(aheadCount)
-
-    const behindEl = doc.createElement('span')
-    behindEl.className = 'sc-wr-behind'
-    behindEl.appendChild(createUiIcon(doc, 'arrow-down', 12, 'sc-wr-sync-icon') as unknown as HTMLElement)
-    const behindCount = doc.createElement('span')
-    behindCount.className = 'sc-wr-sync-num'
-    behindCount.textContent = String(repo.behind)
-    behindEl.appendChild(behindCount)
-
-    syncEl.appendChild(aheadEl)
-    syncEl.appendChild(behindEl)
-    syncEl.setAttribute(
-      'title',
-      repo.baseRef ? `vs ${repo.baseRef}` : repo.errorMessage ?? 'base unknown'
-    )
-  } else {
-    syncEl.className = repo.errorMessage ? 'sc-wr-sync sc-wr-error' : 'sc-wr-sync sc-muted'
-    const fallbackLabel = repo.errorMessage ?? 'base unknown'
-    syncEl.textContent = fallbackLabel
-    syncEl.setAttribute('title', fallbackLabel)
-  }
-  topRow.appendChild(syncEl)
-  item.appendChild(topRow)
-
-  // Row 2: left = clickable branch label (copy) + optional [PR #N], right = +add -del or diff error
-  const bottomRow = doc.createElement('div')
-  bottomRow.className = 'sc-wr-row sc-wr-row-bottom'
-
   const branchValue = repo.branchFull || repo.branchLabel
   const branchTooltip = branchValue
     ? `${branchValue} — click to copy`
@@ -254,16 +251,33 @@ function renderRepoEntry(
   branchBtn.setAttribute('title', branchTooltip)
   branchBtn.textContent = repo.branchLabel
   attachCopyFeedback(branchBtn, branchValue, branchTooltip, helpers)
-  bottomRow.appendChild(branchBtn)
+  topRow.appendChild(branchBtn)
+
+  item.appendChild(topRow)
+
+  if (!hasBottomRow) {
+    return item
+  }
+
+  // Row 2 (Option A signal-only): left = optimized PR pill, right = non-zero ahead/behind + non-zero diff
+  const bottomRow = doc.createElement('div')
+  bottomRow.className = 'sc-wr-row sc-wr-row-bottom'
 
   if (repo.branchPr) {
     const pr = repo.branchPr
+    const pill = prPillMeta(pr.state)
     const prBtn = doc.createElement('button')
-    prBtn.className = 'sc-ctrl-btn sc-wr-pr-btn'
+    prBtn.className = `sc-wr-pr-btn ${pill.className}`
     prBtn.setAttribute('type', 'button')
     prBtn.setAttribute('data-action', 'open-branch-pr')
     prBtn.setAttribute('data-pr-number', String(pr.number))
-    prBtn.textContent = `[PR #${pr.number}]`
+    prBtn.appendChild(
+      createUiIcon(doc, pill.icon, 11, 'sc-wr-pr-icon') as unknown as HTMLElement
+    )
+    const prText = doc.createElement('span')
+    prText.className = 'sc-wr-pr-label'
+    prText.textContent = `PR #${pr.number}`
+    prBtn.appendChild(prText)
     prBtn.setAttribute(
       'title',
       pr.state ? `PR #${pr.number} (${pr.state})` : `Open PR #${pr.number}`
@@ -277,37 +291,86 @@ function renderRepoEntry(
     bottomRow.appendChild(prBtn)
   }
 
-  if (repo.additions !== null && repo.deletions !== null) {
-    const diffEl = doc.createElement('span')
-    diffEl.className = 'sc-wr-diff'
+  if (hasSyncSegment || hasDiffSegment) {
+    const metricsEl = doc.createElement('span')
+    metricsEl.className = 'sc-wr-metrics'
 
-    const addEl = doc.createElement('span')
-    addEl.className = 'sc-wr-add'
-    addEl.textContent = `+${repo.additions}`
+    if (hasSyncSegment) {
+      const syncEl = doc.createElement('span')
+      if (hasSyncValues) {
+        syncEl.className = 'sc-wr-sync'
+        if (hasAhead) {
+          const aheadEl = doc.createElement('span')
+          aheadEl.className = 'sc-wr-ahead'
+          aheadEl.appendChild(
+            createUiIcon(doc, 'arrow-up', 11, 'sc-wr-sync-icon') as unknown as HTMLElement
+          )
+          const aheadCount = doc.createElement('span')
+          aheadCount.className = 'sc-wr-sync-num'
+          aheadCount.textContent = String(repo.ahead)
+          aheadEl.appendChild(aheadCount)
+          syncEl.appendChild(aheadEl)
+        }
+        if (hasBehind) {
+          const behindEl = doc.createElement('span')
+          behindEl.className = 'sc-wr-behind'
+          behindEl.appendChild(
+            createUiIcon(doc, 'arrow-down', 11, 'sc-wr-sync-icon') as unknown as HTMLElement
+          )
+          const behindCount = doc.createElement('span')
+          behindCount.className = 'sc-wr-sync-num'
+          behindCount.textContent = String(repo.behind)
+          behindEl.appendChild(behindCount)
+          syncEl.appendChild(behindEl)
+        }
+        syncEl.setAttribute(
+          'title',
+          repo.baseRef ? `vs ${repo.baseRef}` : repo.errorMessage ?? 'base unknown'
+        )
+      } else {
+        syncEl.className = repo.errorMessage ? 'sc-wr-sync sc-wr-error' : 'sc-wr-sync sc-muted'
+        const fallbackLabel = repo.errorMessage ?? 'base unknown'
+        syncEl.textContent = fallbackLabel
+        syncEl.setAttribute('title', fallbackLabel)
+      }
+      metricsEl.appendChild(syncEl)
+    }
 
-    const sepEl = doc.createElement('span')
-    sepEl.className = 'sc-wr-diff-sep'
-    sepEl.setAttribute('aria-hidden', 'true')
-    sepEl.textContent = ' '
+    if (hasDiffSegment) {
+      const diffEl = doc.createElement('span')
+      if (hasDiffValues) {
+        diffEl.className = 'sc-wr-diff'
+        if (hasAdditions) {
+          const addEl = doc.createElement('span')
+          addEl.className = 'sc-wr-add'
+          addEl.textContent = `+${repo.additions}`
+          diffEl.appendChild(addEl)
+        }
+        if (hasAdditions && hasDeletions) {
+          const sepEl = doc.createElement('span')
+          sepEl.className = 'sc-wr-diff-sep'
+          sepEl.setAttribute('aria-hidden', 'true')
+          sepEl.textContent = ' '
+          diffEl.appendChild(sepEl)
+        }
+        if (hasDeletions) {
+          const delEl = doc.createElement('span')
+          delEl.className = 'sc-wr-del'
+          delEl.textContent = `-${repo.deletions}`
+          diffEl.appendChild(delEl)
+        }
+        const fileCount = repo.changedFiles ?? 0
+        const baseline = repo.diffBaselineLabel ?? 'uncommitted'
+        diffEl.setAttribute('title', `${fileCount} files changed (${baseline})`)
+      } else if (hasDiffError && repo.errorMessage) {
+        diffEl.className = 'sc-wr-diff sc-wr-error'
+        diffEl.textContent = repo.errorMessage
+        diffEl.setAttribute('title', repo.errorMessage)
+      }
+      metricsEl.appendChild(diffEl)
+    }
 
-    const delEl = doc.createElement('span')
-    delEl.className = 'sc-wr-del'
-    delEl.textContent = `-${repo.deletions}`
-
-    diffEl.appendChild(addEl)
-    diffEl.appendChild(sepEl)
-    diffEl.appendChild(delEl)
-
-    const fileCount = repo.changedFiles ?? 0
-    const baseline = repo.diffBaselineLabel ?? 'uncommitted'
-    diffEl.setAttribute('title', `${fileCount} files changed (${baseline})`)
-    bottomRow.appendChild(diffEl)
-  } else if (repo.ahead !== null && repo.behind !== null && repo.errorMessage) {
-    const diffErrEl = doc.createElement('span')
-    diffErrEl.className = 'sc-wr-diff sc-wr-error'
-    diffErrEl.textContent = repo.errorMessage
-    diffErrEl.setAttribute('title', repo.errorMessage)
-    bottomRow.appendChild(diffErrEl)
+    bottomRow.appendChild(metricsEl)
   }
 
   item.appendChild(bottomRow)

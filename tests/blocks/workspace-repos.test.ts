@@ -1135,13 +1135,14 @@ describe('Block 2: workspace-repos collector & view', () => {
     nameBtn.click()
     assert.deepEqual(hostCommands, ['sidebar.sourceControl.toggle'])
 
-    // Row 1 holds repo name + always-colored ahead/behind with vector arrow icons; Row 2 holds branch + PR + diff.
+    // Row 1 holds repo name + branch (1:2 fixed grid); Row 2 holds optimized PR pill + non-zero sync & diff.
     const topRow = container.findByClass('sc-wr-row-top')
     const bottomRow = container.findByClass('sc-wr-row-bottom')
     assert.ok(topRow?.findByClass('sc-wr-name-btn'))
-    assert.ok(topRow?.findByClass('sc-wr-sync'))
-    assert.equal(topRow?.findByClass('sc-wr-branch-btn'), null)
-    assert.ok(bottomRow?.findByClass('sc-wr-branch-btn'))
+    assert.ok(topRow?.findByClass('sc-wr-branch-btn'))
+    assert.equal(topRow?.findByClass('sc-wr-sync'), null)
+    assert.ok(bottomRow?.findByClass('sc-wr-pr-btn'))
+    assert.ok(bottomRow?.findByClass('sc-wr-sync'))
     assert.ok(bottomRow?.findByClass('sc-wr-diff'))
 
     const branchBtn = container.findByClass('sc-wr-branch-btn')
@@ -1170,11 +1171,12 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(diffEl?.findByClass('sc-wr-del')?.textContent, '-24')
     assert.equal(diffEl?.getAttribute('title'), '4 files changed (vs origin/main)')
 
-    // PR button invokes openExternal synchronously inside click handler and uses unified .sc-ctrl-btn class.
+    // PR pill button invokes openExternal synchronously inside click handler and renders vector PR icon + PR #N.
     const prBtn = container.findByClass('sc-wr-pr-btn')
     assert.ok(prBtn)
-    assert.ok(prBtn.className.split(/\s+/).includes('sc-ctrl-btn'))
-    assert.equal(prBtn.textContent, '[PR #12]')
+    assert.ok(prBtn.className.split(/\s+/).includes('sc-wr-pr-open'))
+    assert.equal(prBtn.queryAll((el) => el.getAttribute('data-icon') === 'pr-open').length, 1)
+    assert.equal(prBtn.findByClass('sc-wr-pr-label')?.textContent, 'PR #12')
     prBtn.click()
     assert.deepEqual(openedUrls, ['https://github.com/acme/app/pull/12'])
 
@@ -1203,7 +1205,7 @@ describe('Block 2: workspace-repos collector & view', () => {
       'Hide additional repos button must appear BELOW the expanded additional repos list'
     )
 
-    // Zero ahead/behind STILL uses .sc-wr-ahead (green) and .sc-wr-behind (red) with vector icons, matching +0 -0.
+    // Option A (Signal-Only): 100% clean repo (no PR, 0 ahead/behind, 0 additions/deletions) hides zeros & omits Row 2.
     const zeroDiffContainer = new FakeElement('div')
     createWorkspaceReposView({ documentRef: doc }).render(
       zeroDiffContainer as unknown as HTMLElement,
@@ -1215,6 +1217,7 @@ describe('Block 2: workspace-repos collector & view', () => {
           ...data,
           primary: {
             ...data.primary!,
+            branchPr: undefined,
             ahead: 0,
             behind: 0,
             additions: 0,
@@ -1227,18 +1230,42 @@ describe('Block 2: workspace-repos collector & view', () => {
       },
       helpers
     )
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-add')?.textContent, '+0')
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-del')?.textContent, '-0')
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-ahead')?.findByClass('sc-wr-sync-num')?.textContent, '0')
-    assert.equal(zeroDiffContainer.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '0')
-    assert.equal(
-      zeroDiffContainer.findByClass('sc-wr-ahead')?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-up').length,
-      1
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-row-bottom'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-add'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-del'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-ahead'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-behind'), null)
+    assert.equal(zeroDiffContainer.findByClass('sc-wr-repo')?.getAttribute('data-clean'), 'true')
+
+    // Partial non-zero (only behind > 0, zero ahead/add/del) shows ONLY red ↓18 on Row 2 right.
+    const behindOnlyContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      behindOnlyContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          primary: {
+            ...data.primary!,
+            branchPr: undefined,
+            ahead: 0,
+            behind: 18,
+            additions: 0,
+            deletions: 0,
+            changedFiles: 0,
+            diffBaselineLabel: 'uncommitted'
+          },
+          additional: []
+        }
+      },
+      helpers
     )
-    assert.equal(
-      zeroDiffContainer.findByClass('sc-wr-behind')?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-down').length,
-      1
-    )
+    assert.ok(behindOnlyContainer.findByClass('sc-wr-row-bottom'))
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-ahead'), null)
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-behind')?.findByClass('sc-wr-sync-num')?.textContent, '18')
+    assert.equal(behindOnlyContainer.findByClass('sc-wr-diff'), null)
 
     // Partial diff failure (ahead/behind succeeded, diff failed) surfaces error on row 2.
     const partialErrView = createWorkspaceReposView({ documentRef: doc })
@@ -1508,8 +1535,8 @@ describe('Block 2: workspace-repos collector & view', () => {
     )
     const prButtons = container.findAllByClass('sc-wr-pr-btn')
     assert.equal(prButtons.length, 2)
-    assert.equal(prButtons[0]?.textContent, '[PR #42]')
-    assert.equal(prButtons[1]?.textContent, '[PR #7]')
+    assert.equal(prButtons[0]?.findByClass('sc-wr-pr-label')?.textContent, 'PR #42')
+    assert.equal(prButtons[1]?.findByClass('sc-wr-pr-label')?.textContent, 'PR #7')
     prButtons[0]?.click()
     prButtons[1]?.click()
     assert.deepEqual(openedUrls, [

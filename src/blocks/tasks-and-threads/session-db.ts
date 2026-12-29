@@ -29,6 +29,8 @@ export const SESSION_DB_FORCE_RECHECK_MS = 30_000
 export interface SessionDbSchema {
   readonly hasChatState: boolean
   readonly hasChatWorkspaceId: boolean
+  readonly hasChatLastActivityAt: boolean
+  readonly hasSessionTabs: boolean
   readonly hasJournalItems: boolean
   readonly hasSessionRecords: boolean
   readonly hasAdoptedNativeId: boolean
@@ -149,6 +151,7 @@ function hasAllColumns(actual: ReadonlySet<string>, required: readonly string[])
  */
 export function probeSessionDbSchema(db: SqliteDatabaseLike): SessionDbSchema {
   const chatStateCols = readTableColumns(db, 'journal_chat_state')
+  const sessionTabsCols = readTableColumns(db, 'agent_session_tabs')
   const journalItemsCols = readTableColumns(db, 'journal_items')
   const sessionRecordsCols = readTableColumns(db, 'agent_session_records', true)
   const subagentNamesCols = readTableColumns(db, 'journal_item_subagent_names')
@@ -159,9 +162,14 @@ export function probeSessionDbSchema(db: SqliteDatabaseLike): SessionDbSchema {
   const hasAdoptedNativeIndex =
     hasAdoptedNativeId &&
     hasNamedIndex(db, 'agent_session_records', 'agent_session_records_adopted_native')
+  const hasSessionTabs =
+    hasAllColumns(sessionTabsCols, ['session_id']) &&
+    hasNamedIndex(db, 'agent_session_tabs', 'agent_session_tabs_session')
   return {
     hasChatState: hasAllColumns(chatStateCols, REQUIRED_CHAT_STATE_COLS),
     hasChatWorkspaceId: hasAllColumns(chatStateCols, ['session_id', 'workspace_id']),
+    hasChatLastActivityAt: hasAllColumns(chatStateCols, ['session_id', 'last_activity_at']),
+    hasSessionTabs,
     hasJournalItems,
     hasSessionRecords,
     hasAdoptedNativeId,
@@ -234,6 +242,91 @@ export function readJournalChatState(
   } catch {
     return null
   }
+}
+
+const MAX_BATCH_SESSION_IDS = 250
+
+/**
+ * Indexed lookup on `agent_session_tabs(session_id)` matching Orca's native
+ * left-sidebar open-page set without performing a full-table scan.
+ */
+export function readOpenSessionTabIds(
+  db: SqliteDatabaseLike,
+  sessionIds: readonly string[],
+  schema: SessionDbSchema
+): ReadonlySet<string> {
+  const openIds = new Set<string>()
+  if (!schema.hasSessionTabs || sessionIds.length === 0) {
+    return openIds
+  }
+  const unique = Array.from(new Set(sessionIds.filter((s) => s.length > 0))).slice(
+    0,
+    MAX_BATCH_SESSION_IDS
+  )
+  if (unique.length === 0) {
+    return openIds
+  }
+  const placeholders = unique.map(() => '?').join(', ')
+  try {
+    const res = queryBoundedRows<{ session_id?: unknown }>(
+      db,
+      `SELECT DISTINCT session_id
+       FROM agent_session_tabs INDEXED BY agent_session_tabs_session
+       WHERE session_id IN (${placeholders})`,
+      unique,
+      { maxRows: unique.length, maxPayloadBytes: 64 * 1024 }
+    )
+    for (const row of res.rows) {
+      if (typeof row.session_id === 'string' && row.session_id.length > 0) {
+        openIds.add(row.session_id)
+      }
+    }
+  } catch {
+    return openIds
+  }
+  return openIds
+}
+
+/**
+ * Primary-key batch lookup on `journal_chat_state.last_activity_at` matching
+ * Orca's native sidebar `last active` timestamp ordering.
+ */
+export function readSessionLastActivityMap(
+  db: SqliteDatabaseLike,
+  sessionIds: readonly string[],
+  schema: SessionDbSchema
+): ReadonlyMap<string, number> {
+  const out = new Map<string, number>()
+  if (!schema.hasChatLastActivityAt || sessionIds.length === 0) {
+    return out
+  }
+  const unique = Array.from(new Set(sessionIds.filter((s) => s.length > 0))).slice(
+    0,
+    MAX_BATCH_SESSION_IDS
+  )
+  if (unique.length === 0) {
+    return out
+  }
+  const placeholders = unique.map(() => '?').join(', ')
+  try {
+    const res = queryBoundedRows<{ session_id?: unknown; last_activity_at?: unknown }>(
+      db,
+      `SELECT session_id, last_activity_at
+       FROM journal_chat_state
+       WHERE session_id IN (${placeholders})`,
+      unique,
+      { maxRows: unique.length, maxPayloadBytes: 64 * 1024 }
+    )
+    for (const row of res.rows) {
+      const ts = toFiniteNumberOrNull(row.last_activity_at)
+      if (typeof row.session_id === 'string' && row.session_id.length > 0 && ts !== null && ts > 0) {
+        out.set(row.session_id, ts)
+      }
+    }
+  } catch {
+    return out
+  }
+  return out
 }
 
 interface CycleCacheEntry {

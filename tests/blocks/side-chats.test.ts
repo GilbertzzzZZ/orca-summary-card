@@ -472,6 +472,8 @@ describe('createTasksAndThreadsCollector', () => {
           title: 'Current session',
           state: 'working',
           isCurrent: true,
+          isOpen: true,
+          lastActiveAt: null,
           kind: 'session',
           terminalId: null,
           agent: 'codex',

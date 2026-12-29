@@ -16,7 +16,12 @@ import {
   type OrchestrationDbReader,
   type OrchestrationLineageResult
 } from './orchestration-db.ts'
-import { SESSION_DB_POLL_INTERVAL_MS, type SessionDbReader } from './session-db.ts'
+import {
+  readOpenSessionTabIds,
+  readSessionLastActivityMap,
+  SESSION_DB_POLL_INTERVAL_MS,
+  type SessionDbReader
+} from './session-db.ts'
 import {
   collectSideChats,
   listWorkspaceAgentsWithFallback,
@@ -35,6 +40,8 @@ import {
   MAX_LINEAGE_DEPTH,
   MAX_TREE_NODES,
   nodeSubtreeHasActive,
+  nodeSubtreeHasOpen,
+  nodeSubtreeLastActiveAt,
   readSessionRecordById,
   resolveAgentNativeSessions,
   resolveCurrentWorkspaceStatus,
@@ -78,6 +85,8 @@ const SUB_COLLECTOR_TIMEOUT_MS = Math.max(500, DEFAULT_BLOCK_TIMEOUT_MS - 500)
 interface DbNodeResumeMeta {
   readonly agent: string | null
   readonly resumeSessionId: string | null
+  readonly isOpenTab: boolean | null
+  readonly lastActiveAt: number | null
 }
 
 interface LiveSessionMeta {
@@ -85,6 +94,7 @@ interface LiveSessionMeta {
   readonly terminalId: string | null
   readonly agent: string | null
   readonly nativeId: string | null
+  readonly stateStartedAt: number
 }
 
 interface SharedDbCycleOutput {
@@ -556,6 +566,10 @@ function buildLiveSessionMaps(
     const normalized = normalizeSideChatState(entry.state)
     const terminalId = nonEmptyString(entry.terminalId)
     const agent = nonEmptyString(entry.agent)
+    const stateStartedAt =
+      typeof entry.stateStartedAt === 'number' && Number.isFinite(entry.stateStartedAt)
+        ? entry.stateStartedAt
+        : 0
     sessionStates.set(sid, normalized)
 
     const matches = resolvedByNativeId?.get(sid)
@@ -572,7 +586,8 @@ function buildLiveSessionMaps(
             state: normalized,
             terminalId,
             agent,
-            nativeId: sid
+            nativeId: sid,
+            stateStartedAt
           })
         }
       }
@@ -581,7 +596,8 @@ function buildLiveSessionMaps(
           state: normalized,
           terminalId,
           agent,
-          nativeId: sid
+          nativeId: sid,
+          stateStartedAt
         })
       }
     } else if (!liveMetaByOrcaId.has(sid)) {
@@ -590,7 +606,8 @@ function buildLiveSessionMaps(
         state: normalized,
         terminalId,
         agent,
-        nativeId: null
+        nativeId: null,
+        stateStartedAt
       })
     }
   }
@@ -618,18 +635,25 @@ function overlayStatesAndMetaOnNode(
   )
   if (sortActiveFirst && nextChildren.length > 1) {
     nextChildren = [...nextChildren].sort((a, b) => {
-      const aActive = nodeSubtreeHasActive(a)
-      const bActive = nodeSubtreeHasActive(b)
-      if (aActive !== bActive) {
-        return aActive ? -1 : 1
+      const aOpen = nodeSubtreeHasOpen(a)
+      const bOpen = nodeSubtreeHasOpen(b)
+      if (aOpen !== bOpen) {
+        return aOpen ? -1 : 1
+      }
+      const aLastActive = nodeSubtreeLastActiveAt(a)
+      const bLastActive = nodeSubtreeLastActiveAt(b)
+      if (aLastActive !== bLastActive) {
+        return bLastActive - aLastActive
       }
       return 0
     })
   }
 
   if (node.kind !== 'session') {
+    const subagentOpen = node.state === 'working' || node.state === 'waiting'
     return {
       ...node,
+      isOpen: subagentOpen,
       canResume: false,
       children: nextChildren
     }
@@ -658,10 +682,22 @@ function overlayStatesAndMetaOnNode(
     null
   const resumeSessionId = dbMeta?.resumeSessionId ?? live?.nativeId ?? node.resumeSessionId ?? null
   const canResume = Boolean(resumeSessionId) && isResumeSupportedAgent(agent)
+  const isOpen = node.isCurrent
+    ? true
+    : dbMeta && dbMeta.isOpenTab !== null
+      ? dbMeta.isOpenTab || Boolean(terminalId)
+      : nextState === 'working' || nextState === 'waiting' || Boolean(terminalId)
+  const lastActiveAt =
+    dbMeta?.lastActiveAt ??
+    (live && live.stateStartedAt > 0 ? live.stateStartedAt : null) ??
+    node.lastActiveAt ??
+    null
 
   return {
     ...node,
     state: nextState,
+    isOpen,
+    lastActiveAt,
     terminalId,
     agent,
     resumeSessionId,
@@ -1107,33 +1143,51 @@ export function createTasksAndThreadsCollector(
                     if (!tree) {
                       return []
                     }
-                    const out = new Map<string, DbNodeResumeMeta>()
-                    const recordMeta = (sid: string, title?: string): void => {
+                    const sessionIds: string[] = []
+                    const seenIds = new Set<string>()
+                    const collectId = (sid: string, title?: string): void => {
                       if (title && !treeTitleBySessionId.has(sid)) {
                         treeTitleBySessionId.set(sid, title)
                       }
-                      if (out.has(sid)) {
-                        return
+                      if (!seenIds.has(sid)) {
+                        seenIds.add(sid)
+                        sessionIds.push(sid)
                       }
-                      const rec = lookupRecordMemo(sid)
-                      out.set(sid, {
-                        agent: rec?.agent ?? null,
-                        resumeSessionId: rec?.resumeSessionId ?? null
-                      })
                     }
                     for (const anc of tree.ancestors) {
-                      recordMeta(anc.sessionId, anc.title)
+                      collectId(anc.sessionId, anc.title)
                     }
                     const visit = (node: ThreadTreeNode): void => {
                       if (node.kind === 'session') {
-                        recordMeta(node.sessionId, node.title)
+                        collectId(node.sessionId, node.title)
                       }
                       for (const child of node.children) {
                         visit(child)
                       }
                     }
                     visit(tree.current)
-                    return Array.from(out.entries())
+
+                    const openTabIds = dbCtx.schema.hasSessionTabs
+                      ? readOpenSessionTabIds(dbCtx.db, sessionIds, dbCtx.schema)
+                      : null
+                    const lastActivityBySid = dbCtx.schema.hasChatLastActivityAt
+                      ? readSessionLastActivityMap(dbCtx.db, sessionIds, dbCtx.schema)
+                      : null
+
+                    const out: Array<readonly [string, DbNodeResumeMeta]> = []
+                    for (const sid of sessionIds) {
+                      const rec = lookupRecordMemo(sid)
+                      out.push([
+                        sid,
+                        {
+                          agent: rec?.agent ?? null,
+                          resumeSessionId: rec?.resumeSessionId ?? null,
+                          isOpenTab: openTabIds !== null ? openTabIds.has(sid) : null,
+                          lastActiveAt: lastActivityBySid?.get(sid) ?? null
+                        }
+                      ])
+                    }
+                    return out
                   }
                   const dbNodeMetaEntries = collectDbNodeMeta(tt)
 

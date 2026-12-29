@@ -1327,19 +1327,19 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-2'), null)
     assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'grandchild-done'), null)
 
-    // Expand root completed toggle -> shows 2 completed children and button flips to Hide completed.
+    // Expand root closed toggle -> shows 2 closed children and button flips to Hide closed.
     const rootToggle = container.findOne(
       (el) =>
         el.getAttribute('data-action') === 'toggle-completed-children' &&
         el.getAttribute('data-parent-session-id') === 'cur-1'
     )
     assert.ok(rootToggle)
-    assert.equal(rootToggle.textContent, 'Show 2 completed')
+    assert.equal(rootToggle.textContent, 'Show 2 closed')
     rootToggle.click()
 
     assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-1'))
     assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'child-done-2'))
-    // Grandchild done toggle is still independent & collapsed.
+    // Grandchild closed toggle is still independent & collapsed.
     assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'grandchild-done'), null)
 
     const rootToggleExpanded = container.findOne(
@@ -1347,7 +1347,56 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         el.getAttribute('data-action') === 'toggle-completed-children' &&
         el.getAttribute('data-parent-session-id') === 'cur-1'
     )
-    assert.equal(rootToggleExpanded?.textContent, 'Hide completed')
+    assert.equal(rootToggleExpanded?.textContent, 'Hide closed')
+
+    // Open completed node (`state: 'done', isOpen: true`) stays visible while closed node (`isOpen: false`) folds.
+    const openDoneTree: TasksAndThreadsData = {
+      currentTask: null,
+      sideChats: null,
+      threadTree: {
+        depth: 1,
+        ancestors: [],
+        current: {
+          sessionId: 'cur-open-check',
+          title: 'Leader',
+          state: 'working',
+          isCurrent: true,
+          isOpen: true,
+          kind: 'session',
+          children: [
+            {
+              sessionId: 'done-but-open',
+              title: 'Done But Open Tab',
+              state: 'done',
+              isOpen: true,
+              kind: 'session',
+              children: []
+            },
+            {
+              sessionId: 'closed-tab',
+              title: 'Closed Tab',
+              state: 'done',
+              isOpen: false,
+              kind: 'session',
+              children: []
+            }
+          ]
+        }
+      }
+    }
+    const openSnap: BlockSnapshot<TasksAndThreadsData> = {
+      ...snap,
+      scopeKey: 'local::ws-1::cur-open-check',
+      version: 3,
+      data: openDoneTree
+    }
+    view.render(container as unknown as HTMLElement, openSnap, helpers)
+    assert.ok(container.findOne((el) => el.getAttribute('data-session-id') === 'done-but-open'))
+    assert.equal(container.findOne((el) => el.getAttribute('data-session-id') === 'closed-tab'), null)
+    assert.equal(
+      container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')?.textContent,
+      'Show 1 closed'
+    )
 
     // Changing scopeKey resets expandedCompletedParentIds!
     view.render(

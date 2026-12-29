@@ -1473,4 +1473,152 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       odb.close()
     }
   })
+
+  it('tracks open vs closed pages via agent_session_tabs and sorts siblings by last_activity_at descending', async () => {
+    const dir = makeTempDir('orch-open-tabs-sort-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createSyntheticSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      sdb.exec(`
+        ALTER TABLE journal_chat_state ADD COLUMN last_activity_at INTEGER;
+        CREATE TABLE agent_session_tabs (
+          tab_id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL,
+          position INTEGER NOT NULL
+        );
+        CREATE INDEX agent_session_tabs_session ON agent_session_tabs(session_id);
+      `)
+      const insRec = sdb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      const insState = sdb.prepare(
+        'INSERT INTO journal_chat_state (session_id, workspace_id, epoch, last_sequence, context_boundary, last_activity_at) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      const insTab = sdb.prepare(
+        'INSERT INTO agent_session_tabs (tab_id, session_id, position) VALUES (?, ?, ?)'
+      )
+
+      const sessions = [
+        { sid: 'sess-root', title: 'Root', ts: 5000, open: true },
+        { sid: 'sess-open-older', title: 'Open Older', ts: 2000, open: true },
+        { sid: 'sess-open-done-newer', title: 'Open Done Newer', ts: 4000, open: true },
+        { sid: 'sess-closed-recent', title: 'Closed Recent', ts: 4500, open: false },
+        { sid: 'sess-closed-older', title: 'Closed Older', ts: 1000, open: false }
+      ]
+      let pos = 1
+      for (const s of sessions) {
+        insRec.run(
+          s.sid,
+          JSON.stringify({
+            conversationName: s.title,
+            provider: 'antigravity',
+            location: { workspaceId: 'ws-alpha' }
+          })
+        )
+        insState.run(s.sid, 'ws-alpha', 'e1', 1, 0, s.ts)
+        if (s.open) {
+          insTab.run(`tab-${s.sid}`, s.sid, pos++)
+        }
+      }
+
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+      const insTask = odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+
+      // Open older is still dispatched, open newer is completed (tab still open!), closed rows are completed.
+      for (const [id, sid, title, st, wst] of [
+        ['d1', 'sess-open-older', 'Open Older', 'dispatched', 'ready'],
+        ['d2', 'sess-open-done-newer', 'Open Done Newer', 'completed', 'succeeded'],
+        ['d3', 'sess-closed-recent', 'Closed Recent', 'completed', 'succeeded'],
+        ['d4', 'sess-closed-older', 'Closed Older', 'completed', 'succeeded']
+      ] as const) {
+        insTask.run(`t-${id}`, title, title)
+        insDc.run(id, `t-${id}`, 'sess-root', sid, st)
+        insWd.run(id, 'ws-alpha', wst)
+      }
+
+      const scope = {
+        runtimeId: 'rt-tabs',
+        workspaceId: 'ws-alpha',
+        workspaceName: 'Workspace',
+        workspacePath: '/tmp/ws',
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'Local',
+        isRemote: false,
+        hostConfirmedLocal: true,
+        sessionId: 'sess-root',
+        sessionTitle: 'Root',
+        agent: 'antigravity',
+        scopeKey: 'local::ws-alpha::sess-root',
+        generation: 1
+      } as const
+
+      const collector = createTasksAndThreadsCollector({
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath }),
+        sideChatsHost: { async listAgents() { return [] } }
+      })
+
+      const res = await collector.collect({
+        scope,
+        signal: new AbortController().signal,
+        bus: {
+          getScope: () => scope,
+          onScopeChange: () => () => {},
+          updateThreadIdentity: () => false,
+          getQuotaSummary: () => null,
+          setQuotaSummary: () => {},
+          onQuotaSummaryChange: () => () => {}
+        },
+        manual: true
+      })
+
+      const children = res.data?.threadTree?.current.children ?? []
+      // Open tabs come first sorted by last_activity_at DESC (even when completed!),
+      // followed by closed tabs sorted by last_activity_at DESC.
+      assert.deepEqual(
+        children.map((c) => ({ sid: c.sessionId, isOpen: c.isOpen, lastActiveAt: c.lastActiveAt })),
+        [
+          { sid: 'sess-open-done-newer', isOpen: true, lastActiveAt: 4000 },
+          { sid: 'sess-open-older', isOpen: true, lastActiveAt: 2000 },
+          { sid: 'sess-closed-recent', isOpen: false, lastActiveAt: 4500 },
+          { sid: 'sess-closed-older', isOpen: false, lastActiveAt: 1000 }
+        ]
+      )
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
 })

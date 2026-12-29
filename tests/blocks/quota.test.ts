@@ -1135,13 +1135,14 @@ describe('Block 5: Quota view', () => {
     const initialBar = root.findOne((el) => el.className.includes('sc-meter-row'))
     const initialFill = initialBar?.findOne((el) => el.className === 'sc-meter-fill')
     const initialCredits = root.findOne((el) => el.className.includes('sc-quota-reset-credits'))
-    const initialFoot = root.findOne((el) => el.className.includes('sc-quota-footnote'))
+    // Redundant "Local active account" footnote is omitted when not stale.
+    assert.equal(root.findOne((el) => el.className.includes('sc-quota-footnote')), null)
 
     const updatedBar = { ...codex1.bars[0]!, usedPercent: 54, remainingPercent: 46 }
     const data2: QuotaBlockData = {
       state: 'provider',
       scopeHonestyNote: 'Local active account',
-      stale: true,
+      stale: false,
       fetchedAt: nowMs + 60_000,
       activeProvider: {
         ...codex1,
@@ -1157,9 +1158,21 @@ describe('Block 5: Quota view', () => {
     assert.equal(initialFill?.style.width, '46%')
     assert.equal(initialBar?.findOne((el) => el.getAttribute('data-slot') === 'pct')?.textContent, '46%')
     assert.equal(initialCredits?.textContent, 'Reset credits: 1 available (expires in 5D)')
-    assert.equal(initialFoot?.textContent, 'Local active account · stale')
+    assert.equal(root.findOne((el) => el.className.includes('sc-quota-footnote')), null)
 
-    // Refresh click after patch uses updated helpers2
+    // Transitioning to stale adds a footnote, so patch() falls back cleanly to full render showing "Stale".
+    const staleData: QuotaBlockData = { ...data2, stale: true }
+    assert.equal(
+      view.patch!(root as unknown as HTMLElement, makeSnapshot(staleData, { version: 2 }), helpers2),
+      false
+    )
+    view.render(root as unknown as HTMLElement, makeSnapshot(staleData, { version: 2 }), helpers2)
+    assert.equal(
+      root.findOne((el) => el.className.includes('sc-quota-footnote'))?.textContent,
+      'Stale'
+    )
+
+    // Refresh click after render uses updated helpers2
     const refreshBtn = root.findOne((el) => el.className.includes('sc-quota-refresh-btn'))
     refreshBtn?.click()
     assert.equal(refreshCalls, 10)

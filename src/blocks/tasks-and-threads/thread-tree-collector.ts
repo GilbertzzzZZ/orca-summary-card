@@ -933,6 +933,37 @@ export function nodeSubtreeHasActive(node: ThreadTreeNode, remainingDepth = MAX_
   return node.children.some((child) => nodeSubtreeHasActive(child, remainingDepth - 1))
 }
 
+export function nodeSubtreeHasOpen(node: ThreadTreeNode, remainingDepth = MAX_LINEAGE_DEPTH): boolean {
+  const selfOpen =
+    typeof node.isOpen === 'boolean'
+      ? node.isOpen
+      : node.state === 'working' || node.state === 'waiting'
+  if (selfOpen) {
+    return true
+  }
+  if (remainingDepth <= 0) {
+    return false
+  }
+  return node.children.some((child) => nodeSubtreeHasOpen(child, remainingDepth - 1))
+}
+
+export function nodeSubtreeLastActiveAt(
+  node: ThreadTreeNode,
+  remainingDepth = MAX_LINEAGE_DEPTH
+): number {
+  let latest = typeof node.lastActiveAt === 'number' && Number.isFinite(node.lastActiveAt) ? node.lastActiveAt : 0
+  if (remainingDepth <= 0) {
+    return latest
+  }
+  for (const child of node.children) {
+    const childLatest = nodeSubtreeLastActiveAt(child, remainingDepth - 1)
+    if (childLatest > latest) {
+      latest = childLatest
+    }
+  }
+  return latest
+}
+
 export function allocateNodeBudgetActiveFirst(
   children: readonly ThreadTreeNode[],
   maxTotalNodes: number
@@ -941,25 +972,25 @@ export function allocateNodeBudgetActiveFirst(
   let truncated = false
 
   const admitted = new Set<ThreadTreeNode>()
-  const activePriorityList: ThreadTreeNode[] = []
-  const inactivePriorityList: ThreadTreeNode[] = []
+  const openPriorityList: ThreadTreeNode[] = []
+  const closedPriorityList: ThreadTreeNode[] = []
 
   const collectPriority = (nodes: readonly ThreadTreeNode[], depth: number): void => {
     if (depth > MAX_LINEAGE_DEPTH) {
       return
     }
     for (const node of nodes) {
-      if (nodeSubtreeHasActive(node)) {
-        activePriorityList.push(node)
+      if (nodeSubtreeHasOpen(node)) {
+        openPriorityList.push(node)
       } else {
-        inactivePriorityList.push(node)
+        closedPriorityList.push(node)
       }
       collectPriority(node.children, depth + 1)
     }
   }
   collectPriority(children, 1)
 
-  for (const node of activePriorityList) {
+  for (const node of openPriorityList) {
     if (budget.count <= 0) {
       truncated = true
       break
@@ -968,7 +999,7 @@ export function allocateNodeBudgetActiveFirst(
     admitted.add(node)
   }
 
-  for (const node of inactivePriorityList) {
+  for (const node of closedPriorityList) {
     if (budget.count <= 0) {
       truncated = true
       break

@@ -478,18 +478,25 @@ function renderSideChatsSection(
   return section
 }
 
-function hasActiveDescendant(
+function isNodeOpen(node: ThreadTreeNode): boolean {
+  if (typeof node.isOpen === 'boolean') {
+    return node.isOpen
+  }
+  return node.state !== 'done'
+}
+
+function hasOpenDescendant(
   node: ThreadTreeNode,
   remainingDepth: number = MAX_TREE_RENDER_DEPTH
 ): boolean {
-  if (node.state !== 'done') {
+  if (isNodeOpen(node)) {
     return true
   }
   if (remainingDepth <= 0) {
     return false
   }
   for (const child of node.children) {
-    if (hasActiveDescendant(child, remainingDepth - 1)) {
+    if (hasOpenDescendant(child, remainingDepth - 1)) {
       return true
     }
   }
@@ -585,25 +592,25 @@ function renderTreeNode(
   }
 
   if (node.children.length > 0 && depth < MAX_TREE_RENDER_DEPTH) {
-    const activeChildren: ThreadTreeNode[] = []
-    const completedChildren: ThreadTreeNode[] = []
+    const openChildren: ThreadTreeNode[] = []
+    const closedChildren: ThreadTreeNode[] = []
     for (const child of node.children) {
-      if (hasActiveDescendant(child, MAX_TREE_RENDER_DEPTH - depth - 1)) {
-        activeChildren.push(child)
+      if (hasOpenDescendant(child, MAX_TREE_RENDER_DEPTH - depth - 1)) {
+        openChildren.push(child)
       } else {
-        completedChildren.push(child)
+        closedChildren.push(child)
       }
     }
 
     const branchItems: HTMLElement[] = []
-    for (const child of activeChildren) {
+    for (const child of openChildren) {
       branchItems.push(renderTreeNode(doc, child, depth + 1, runtime))
     }
 
-    if (completedChildren.length > 0) {
+    if (closedChildren.length > 0) {
       const isExpanded = state.expandedCompletedParentIds.has(node.sessionId)
       if (isExpanded) {
-        for (const child of completedChildren) {
+        for (const child of closedChildren) {
           branchItems.push(renderTreeNode(doc, child, depth + 1, runtime))
         }
       }
@@ -615,8 +622,8 @@ function renderTreeNode(
       toggleBtn.setAttribute('data-parent-session-id', node.sessionId)
       toggleBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false')
       toggleBtn.textContent = isExpanded
-        ? 'Hide completed'
-        : `Show ${completedChildren.length} completed`
+        ? 'Hide closed'
+        : `Show ${closedChildren.length} closed`
       toggleBtn.addEventListener('click', () => {
         if (state.expandedCompletedParentIds.has(node.sessionId)) {
           state.expandedCompletedParentIds.delete(node.sessionId)

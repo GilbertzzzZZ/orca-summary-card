@@ -12,7 +12,7 @@ status: active
 
 ## 呈现内容与交互设计
 
-- **账号归属诚实口径**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，第一版明确展示「本机当前活跃账户的 Provider 额度」，卡片头部标明 Provider 图标、名称与套餐及完整当前活跃账户标识（仅当未来可可靠关联会话账户时才标明归属当前 thread，避免同 Provider 多账户误导）。
+- **账号归属与精简脚注**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，卡片头部标明 Provider 图标、名称与套餐及完整当前活跃账户标识；本机正常态不再在底部重复渲染多余的 `Local active account` 文字（仅在缓存过期 `Stale` 或远程降级时展示提示）。
 - **区块标题与彩色品牌图标（2026-12-29 调整）**：
   - 区块展示标题由 `Quota` 改为 **`AI Provider`**（内部 `blockId` 保持 `quota` 不变）。
   - 左侧显示 **品牌配色彩色原生风格 Provider SVG Logo**（如 Antigravity 红黄绿蓝渐变拱形、Claude 陶土橙星芒、Gemini 蓝紫四角星、Codex/OpenAI 深浅主题自适应旋结等）+ `Provider · 套餐` + **完整账号标识**（不再截断邮箱 `@` 之后的部分；空间不足时仅通过 CSS 单行省略截断，悬停气泡显示完整账号），右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`）与带防抖手动刷新按钮，切换状态持久化至插件 `storage`。
