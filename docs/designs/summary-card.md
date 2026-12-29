@@ -36,7 +36,7 @@ status: active
 | 顺序 | 区块 | 载体 | 功能分类 | 区块设计文档 |
 | --- | --- | --- | --- | --- |
 | 1 | Workspace Repos（工作区身份、当前对话与多仓库变更） | 右侧栏顶部 | 仅呈现 + 补充开发 | [区块 2：Workspace Repos](blocks/workspace-repos.md) |
-| 2 | Tasks & Threads（任务、同工作区对话与家族树） | 右侧栏（Workspace Repos 下方） | 仅呈现 + 补充开发 | [区块 4：Tasks & Threads](blocks/tasks-and-threads.md) |
+| 2 | Tasks & Threads（工作区线程树与当前任务） | 右侧栏（Workspace Repos 下方） | 仅呈现 + 补充开发 | [区块 4：Tasks & Threads](blocks/tasks-and-threads.md) |
 | 3 | Issues & PRs（关联事项） | 右侧栏 | 功能 + 呈现（补充开发） | [区块 3：Issues & PRs](blocks/issues-and-prs.md) |
 | 4 | Context（对话上下文窗口与 Token 指标） | 右侧栏（AI Provider 上方） | 功能 + 呈现（补充开发） | [区块 1：Context](blocks/context.md) |
 | 5 | AI Provider（Provider 额度与重置，内部 blockId 为 `quota`） | 右侧栏 | 仅呈现（直接调用） | [区块 5：AI Provider](blocks/quota.md) |
@@ -49,48 +49,43 @@ status: active
 
 ```text
 +--------------------------------------------------+
-| Workspace Repos                                    |  区块 2：置顶，承接 Workspace 与 Chat 身份
+| Workspace Repos                                  |  区块 2：置顶，承接 Workspace 与 Chat 身份
 | Workspace  orca-summary-card                     |
 | Chat       feat: summary card layout plan        |
-| orca-summary-card               feat/card-layout |  <- 主仓库常驻展开
-|   ↑2(绿) ↓0   [PR #12]             +148(绿) -24(红) |  <- 增删默认绿/红语义色，领先绿/落后红
-| Additional Repos (2)                               |  <- 无折叠箭头，与 Show closed 统一纯文字按钮样式；展开平级不缩进
+| ------------------------------------------------ |  <- 全宽淡化内部分割线
+| orca-summary-card               feat/card-layout |  <- 第 1 行自适应宽度，优先保全仓库名
+| [<pr> PR #12 <ok>]         ↑2  4M  +148 -24      |  <- 左圆角加粗 PR 标签（含可选 CI 图标），右整体指标按钮
+| ------------------------------------------------ |
 | obsidian-mosaic                             main |
-|   ↑0 ↓0                            +0(绿)  -0(红) |
-| obsidian-material-icon              HEAD@19d54c3 |
-|   ↑0 ↓1                            +0(绿)  -0(红) |
+|                                          +0 -0   |
+|                            Hide additional repos |  <- 折叠按钮统一右对齐置于列表下方
 +--------------------------------------------------+
-| Issues & PRs                                   <↻> |  区块 3：编号前置定宽 + 右侧矢量评论图标与 CI
-| [<i-open> Open]  #11  refine layout   <msg> 8+2* |  <- 状态图标 + 定宽 #N + 截断标题 + 评论图标与数量
-|   Show 2 closed                                  |
-| [<p-open> Open]  #12  draft v1 plan <msg> 3 FAIL |  <- PR 右侧显示评论数 + 精简 CI 状态
-|   Show 3 closed                                  |
+| Tasks & Threads                                  |  区块 4：上组全工作区线程树（L1 根），下组当前任务
+| Thread Tree (L1)                                 |
+| |● feat: summary card layout plan                |  <- 方案 A：整行底色+左 2px 竖条表当前页，彩色圆点表状态
+| ├── ● worker-ui-polish                    ▷  ⊞   |  <- 点击聚焦；行尾仅保留悬停操作图标，无冗余状态字
+| ├── ● docs-sync [Fork]                    ▷  ⊞   |  <- Fork 对话带标签直接挂在父线程之下
+| └── Show 3 closed                                |  <- 按页面开关态折叠，非打开分支归入此处
+| ------------------------------------------------ |  <- 全宽淡化内部分割线（两端无缝）
+| Current Task 4/4 >                      All done |  <- 默认收起且在上下横线间垂直居中；有进行中步骤时下方预览
 +--------------------------------------------------+
-| Tasks & Threads                                    |  区块 4：Current Task 默认展开 + SVG 图标 + 清晰树线
-| Current Task                               2/4 ▾ |  <- 默认展开
-|   <check> Align quota bar layout                 |  <- SVG 图标替代 [x] / [ ]
-|   <play>  Refine thread tree lines               |
-|   <dot>   Add GPU meter bar                      |
-| Side chats                                       |
-|   (o) docs-sync [Fork]                     Done  |  <- Fork 对话留在平级 Side chats 并加 Fork 标签
-| - - - - - - - - - - - - - - - - - - - - - - - -  |
-| THREAD TREE (L3)                                 |  <- 仅派发与子代理；增强竖线与横向连接线
-| ┌ Team Leader - Plugins                          |
-| │ └─ Worker - Summary Card                       |
-| │    └─ ● feat: summary card layout plan  (Now)  |
-| │       ├─ (*) check-quota-schema       Working  |  <- 活跃点击聚焦，悬停提供 Resume / Resume in worktree
-| │       └─ (!) check-git-diff           Waiting  |
+| Issues & PRs                                 <↻> |  区块 3：圆角加粗标签 + 定宽 #N + 评论与语义化 CI 图标
+| [<i-open> Open]   #11  refine layout  <msg> 8+2* |
+|                             Show 2 closed issues |  <- 右对齐折叠按钮；无未关闭项时默认保留最新 1 条
+| ------------------------------------------------ |  <- 全宽淡化内部分割线
+| [<p-open> Open]   #12  draft v2 plan <msg> 3 <x> |  <- 自动并入仓库分支 PR；右侧显示评论与 CI 图标
+|                                Show 3 closed PRs |
 +--------------------------------------------------+
-| Context                        145.6k / 700k (21%) |  区块 1：移至 AI Provider 上方，纯复用 Orca DB 上下文与明细
-| [===|------------------------------------------] |  <- 进度条 + 自动压缩阈值线，点击展开原生分类占比
-| Opus 5.6 · High                  Free 74.5%   ▾  |
+| Context                                          |  区块 1：移至 AI Provider 上方，两行紧凑收起态
+| Opus 5.6 · High              145.6k / 700k (21%)>|  <- 点击展开原生分类占比或非零 Token 明细
+| [===|------------------------------------------] |  <- 进度条 + 自动压缩阈值竖线
 +--------------------------------------------------+
-| AI Provider                                        |  区块 5：彩色原生风格 Provider SVG Logo + 完整账号 + 定宽对齐
-| <claude-color> Claude · Pro  alice@example.com [Rem]<↻>|  <- 完整账号不截断邮箱域名
+| AI Provider                                      |  区块 5：Orca 原生 16x16 图标 + 无框高斯模糊账号
+| <native-icon> Claude · Pro  ░░░░░░░░░░░  [Rem]<↻>|  <- 账号默认自然模糊，点击清晰，移开恢复
 | 5H         [================]  100%              |  <- 5H 在上、7D 在下，大写；百分比与时间定宽对齐
 | 7D         [=======|--------]   46% ·  1D 17H    |  <- D / H 大写，m 小写
 +--------------------------------------------------+
-| Host                              [1 Hour v] <📊> |  区块 6：图表图标一键展开；任一展开时显示 10 档时间下拉
+| Host                              [1 Hour v] <📊>|  区块 6：图表图标一键展开；任一展开时显示 10 档时间下拉
 | dev-mac · Apple M4 · 10C (4P+6E) / 10G           |  <- 紧凑芯片副标题，完整参数放悬停
 | CPU        [====------------]                14% |  <- 修复微窗口 CPU 虚高；点击展开 68px 交互式趋势图
 | GPU        [==--------------]                 6% |  <- 新增 GPU 占比，位于 CPU 下方
@@ -107,24 +102,24 @@ Status Bar:  [Quota 46%]  [Waiting 2]                 <- 区块 7：底栏最紧
 
 1. **总体定位与三大原则**：单卡聚合、切换 thread 跟随、优先 Orca 现成数据、性能永远第一、7 区块加底座的模块化积木隔离架构。
 2. **取舍标准**：卡片只放对话里看不到或容易被刷走的信息；无数据的可选区块自动隐藏，读不到数据时诚实提示不可用。
-3. **区块布局顺序（2026-12-29 调整）**：`Workspace Repos`（置顶，承接原顶部工作区身份信息） → `Tasks & Threads`（紧随 `Workspace Repos` 下方，上组 `Current Task` 与 `Side chats`，分隔符，下组 `Thread Tree`） → `Issues & PRs`（Issue 在上、PR 在下） → `Context`（移至 `AI Provider` 上方，展示真实对话上下文与 Token 用量） → `AI Provider`（原 `Quota`，Provider 额度与重置） → `Host`（原 `Machine`，承接原顶部 `Host` 名称并展示宿主机性能与交互式历史趋势） → 底部状态栏。
+3. **区块布局顺序**：`Workspace Repos`（置顶，承接原顶部工作区身份信息） → `Tasks & Threads`（紧随 `Workspace Repos` 下方，上组统一 `Thread Tree`，全宽淡化分隔线，下组 `Current Task`） → `Issues & PRs`（Issue 在上、PR 在下） → `Context`（移至 `AI Provider` 上方，展示真实对话上下文与 Token 用量） → `AI Provider`（原 `Quota`，Provider 额度与重置） → `Host`（原 `Machine`，承接原顶部 `Host` 名称并展示宿主机性能与交互式历史趋势） → 底部状态栏。
 4. **交互边界**：PR 支持点击，优先对齐 Orca 原生交互，在插件接口未开放内置 PR 视图前通过 Panel 同步手势调用默认浏览器打开。
 5. **版本标记规范**：
    - 不使用 `0.1.0` 过渡版本，发布采用日期标签（`YYYY-MM-DD` / `-v2`）加清单 SemVer 映射（`YYYY.<M><DD>.<当日序号>`，其中 `M` 不补零、`DD` 固定两位补零），并同步为同一提交附加 `vYYYY.<M><DD>.<当日序号>` 兼容标签供 Orca Git 安装器自动更新。
-6. **各区块已确定设计（2026-12-28 至 2026-12-29 全部确认）**：
-   - **区块 1（Context）**：原顶部环境身份行拆迁至 `Host` 与 `Workspace Repos`，本区块移至 `AI Provider` 上方并重定义为对话上下文窗口与 Token 指标展示，纯复用本机 `agent-session-domain.db`；仅展示真实非零字段（隐藏恒为 0 的 `Output`、`Cache read`、`Cache write`，无拆分数据时摘要展示 `Used` / `Free` 与耗时）。
-   - **区块 2（Workspace Repos）**：承接原顶部 `Workspace` 与 `Chat` 身份信息；第 1 行左仓库名、右领先/落后（绿色向上 / 红色向下矢量图标，为 0 同样保留绿/红色）；第 2 行左分支名（游离 HEAD 显示 `HEAD@<短SHA>`）+ 可选分支 PR 标签、右默认绿/红增删行数 `+N -M`；折叠按钮置于附加仓库列表下方，收起显示 `Show N additional repos`、展开显示 `Hide additional repos`，与 `Show closed` / `Show completed` 交互完全一致。
-   - **区块 3（Issues & PRs）**：按 `createdAt` 倒序排列，未关闭项默认展开，无未关闭项时各自默认展示最新创建的 1 条已关闭/已合并项，其余项收进底部折叠按钮；单行布局为状态图标标签 → 标题前固定宽度 `#N` → 截断标题 → 右侧评论数（矢量图标 + 数量），PR 行同时保留精简 CI 状态。
-   - **区块 4（Tasks & Threads）**：`Current Task` 默认展开且步骤状态改用 SVG 图标；`forkedFrom` 分叉对话保留在平级 `Side chats` 并加 `Fork` 标签；`Thread Tree` 只表达同工作区派发与会话内子代理，增强竖线与横向连接线；活跃子线程点击 `terminal.focus` 跳转，行尾悬停提供 `Resume` 与 `Resume in new worktree`（新增 `agent:launch`、`workspace:write` 与 `workspace:create` 权限）。
-   - **区块 5（AI Provider，原 Quota）**：区块标题改名为 `AI Provider`，默认处于「剩余」模式并透传 Orca 原生 14 家 Provider；显示品牌配色彩色原生风格 SVG Logo；账号显示完整不截断邮箱域名；窗口固定 `5H` 在上、`7D` 在下且大写；右侧百分比与时间剩余各自定宽垂直对齐；时间单位 `D`、`H` 大写，`m` 小写。
+6. **各区块已确定设计**：
+   - **区块 1（Context）**：原顶部环境身份行拆迁至 `Host` 与 `Workspace Repos`，本区块移至 `AI Provider` 上方并重定义为对话上下文窗口与 Token 指标展示，纯复用本机 `agent-session-domain.db`；收起态仅保留模型/占用头行与进度条两行紧凑形态，点击展开原生分类占比或非零明细（隐藏恒为 0 的 `Output`、`Cache read`、`Cache write`，并移除冗余 `/compact` 按钮）。
+   - **区块 2（Workspace Repos）**：承接原顶部 `Workspace` 与 `Chat` 身份信息；第 1 行左仓库名、右分支名（自适应宽度优先保全仓库名，游离 HEAD 显示 `HEAD@<短SHA>`）；第 2 行左圆角矩形加粗分支 PR 标签（`20px` 高、`4px` 圆角、加粗 `700`，带可选语义化 CI 图标，后台结合持久化热加载与事件即时合批刷新防冷启动丢失），右为整体可点击指标按钮（非零领先/落后绿色/红色矢量图标、工作区文件状态计数 `S/M/A/D/R/?/*` 与全亮度持续显示的 `+N -M`，点击跳原生 Source Control）；折叠按钮右对齐置于列表下方（`Show N additional repos` / `Hide additional repos`）。
+   - **区块 3（Issues & PRs）**：自动并入共享缓存查得的仓库分支 PR；按 `createdAt` 倒序排列，未关闭项默认展开，无未关闭项时各自默认展示最新创建的 1 条已关闭/已合并项，其余项收进底部右对齐折叠按钮；单行布局为圆角矩形加粗状态标签（`20px` 高、`4px` 圆角、加粗 `700`） → 标题前固定宽度 `#N` → 截断标题 → 右侧评论数（矢量图标 + 数量）与参考 T3 Code 的语义化 CI 图标；悬停提示仅展示完整标题及本地 24 小时制 `YYYY-MM-DD HH:MM` 的创建与更新时间。
+   - **区块 4（Tasks & Threads）**：取消自造 `Side chats` 概念，上组 `Thread Tree` 始终从 L1 根节点完整渲染，统一收纳同工作区派发子线程、带 `Fork` 标签的分叉对话、会话内子代理与独立根对话；采用方案 A 单一职责视觉语言（全节点左侧彩色圆点表示状态、当前页用整行柔和底色加左侧 `2px` 主色竖条突出显示，去掉箭头、`(Now)` 与右侧冗余状态文字），按页面打开态折叠已关闭项，行尾悬停提供 `Resume in New Terminal` 与 `Resume in New Worktree`；下组 `Current Task` 默认收起（在上下横线间严格垂直居中），存在进行中步骤时下方预览该条，全完成时右侧内联绿色 `All done`，不放 `view.tasks` 跳转按钮。
+   - **区块 5（AI Provider，原 Quota）**：区块标题为 `AI Provider`，默认处于「剩余」模式并透传 Orca 原生 14 家 Provider；图标直接使用与 Orca 原生 `AgentIcon` 一致的 `16×16` 品牌图标（5 家官方矢量 SVG + 9 家内联 64×64 PNG data URI）；账号采用自然无框的高斯模糊隐私保护（点击清晰、悬停保持、移开恢复，未点击不泄露原始邮箱提示）；窗口固定 `5H` 在上、`7D` 在下且大写，右侧百分比与倒计时定宽垂直对齐，`D` / `H` 大写、`m` 小写；正常态去掉多余 `Local active account` 脚注。
    - **区块 6（Host，原 Machine）**：区块标题为 `Host` 并承接原 `Host` 名称；紧凑副标题展示芯片信息（如 `Apple M4 · 10C (4P+6E) / 10G`）；修复微窗口导致的 CPU 虚高缺陷；在 `CPU` 下方增加 `GPU` 占比；数值斜杠 `/` 前后留空格且定宽对齐；支持单条与一键（图表 SVG 图标）展开 68px 交互式趋势图（悬停准星与读数、横轴刻度、休眠断线、去掉 `~32m`），展开时显示 10 档时间范围下拉选择器（`10m` 至 `28d`，默认 `1 Hour`），后台关闭侧栏每 60 秒轻采并按 3 级时间桶定期落盘至插件私有存储，侧栏打开且距上次采样超 8 秒时立即补采一次。
    - **区块 7（Status Bar）**：底部状态栏采用「最紧张额度 + 等待回复数」。
-7. **跨区块基础规范与远程降级（2026-12-29 确认）**：
-   - **原生平铺风格、字号与控件统一**：画布底色采用 `--orca-card` 与原生侧栏融为一体，去掉外层圆角卡片盒子改为通栏平铺加 `1px` 水平分隔线；正文字号拉齐 Orca 原生侧栏（`14px` 正文 / `12px` 副文字 / `13px` 正常大小写区块标题），遵循 `--orca-font-sans` 与 `--orca-font-mono`；全卡同类交互控件（折叠按钮、图标按钮、胶囊/下拉按钮、行内复制控件）统一视觉样式。
-   - **图标规范**：常规 UI 图标采用现成轻量线性 SVG，Provider Logo 采用品牌配色彩色原生风格 SVG，禁用 emoji。
+7. **跨区块基础规范与远程降级**：
+   - **原生平铺风格、字号、三级分隔线与对称垂直居中**：浅色底色使用 `--orca-secondary`、深色底色使用 `color-mix(--orca-secondary 95.5%, --orca-foreground)` 与原生右侧栏融为一体，通栏平铺取消外层卡片盒子；采用 4 档字号阶梯（`14px` 区块标题 / `13px` 主内容 / `12px` 次信息与控件 / `11px` 徽章与刻度）并遵循 `--orca-font-sans` 与 `--orca-font-mono`；建立三级分隔线体系（主区块全宽分隔线、子区全宽淡化分隔线、仓库条目弱分隔线）与对称垂直留白（全区块统一 `10px` 上下内边距、子区严格垂直居中、`AI Provider` 与 `Host` 行间距一致）；全卡同类交互控件统一视觉样式。
+   - **图标规范**：常规 UI 图标采用现成轻量线性 SVG，Provider Logo 采用 Orca 原生 `16×16` 品牌图标，禁用 emoji。
    - **零抖动刷新**：切换 thread 采用 Stale-While-Revalidate 不清空塌缩，数据无变化跳过重绘，高频区块原地增量更新 DOM。
-   - **远程工作区策略**：修复 `agents.list` 触发 `selector_not_found` 的红错、通过 `orca environment list` 识别真实远端主机名、去除重复提示与无效 `Retry` 按钮，远端不可用区块保持安静降级。
-   - **分阶段推进**：功能与缺陷修复阶段之后，单开独立阶段专门做 UI 呈现优化与整体交互设计，详见 [UI 呈现与整体交互设计](ui-and-interaction.md)。
+   - **远程工作区策略**：修复 `agents.list` 触发 `selector_not_found` 的红错、通过 `orca environment list --json` 识别真实远端主机名、去除重复提示与无效 `Retry` 按钮，远端不可用区块保持安静降级。
+   - **跨区块细节约定**：详见 [UI 呈现与整体交互设计](ui-and-interaction.md)。
 
 ## 待确认
 

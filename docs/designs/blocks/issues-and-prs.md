@@ -42,7 +42,7 @@ status: active
 - **实测耗时**：`orca reference list --worktree` 约 30–60 ms；单次批量 GitHub GraphQL 约 1.0–1.2 秒。
 - **防卡顿、防限流与路径兼容**：
   - **合并批查**：把同一工作区内的多条 GitHub Issue 与 PR 合并为单次 GraphQL 查询，压缩网络往返次数。
-  - **长 TTL 缓存 + 后台刷新**：缓存有效期 90–180 秒，切换 thread 时秒出缓存快照并按需后台刷新，绝不阻塞卡片渲染。
+  - **长 TTL 缓存 + 持久化预热 + 事件即时刷新**：缓存有效期 120 秒，启动时从插件私有 `storage` 预热已知分支 PR 实现零空白首屏；当 `Workspace Repos` 注册新同仓非默认分支（冷启动竞态、展开附加仓或切分支）或检测到分支推送活动时，即时触发单次合批后台刷新并保持单飞行去重，绝不阻塞卡片渲染。
   - **macOS `PATH` 兼容**：GUI 启动的桌面端进程 `PATH` 常缺 Homebrew 路径，`orca-cli.ts` 在 `gh` 报 `ENOENT` 时回退探测 `/opt/homebrew/bin` 与 `/usr/local/bin`。
   - **缺字段容错**：关联记录的 `origins` 或 `sessionId` 缺失时自动归入工作区折叠组；远程工作区第一版不跨机透传 `--environment`，直接按本机可达记录或降级处理。
 - **优雅降级**：无网络、未登录 `gh` 或触发限流时，仍直接展示 Orca 原生返回的链接与编号，保证可点击；非 GitHub 平台链接（如 GitLab / Linear / Jira）直接展示原生链接，不引入额外平台 SDK。
@@ -55,15 +55,15 @@ status: active
 ## 状态示意
 
 ```text
-# 常规态（编号前置定宽、右侧矢量评论图标与 CI、未关闭常驻展开、已关闭底部折叠）
+# 常规态（圆角加粗标签、编号前置定宽、右侧矢量评论与 CI 图标、右对齐折叠按钮、全宽组间分隔线）
 +--------------------------------------------------+
-| Issues & PRs                                   <↻> |
-| [<i-open> Open]  #11  refine layout   <msg> 8+2* |
-| [<i-open> Open]  #7   compact quota   <msg> 2    |
-|   Show 2 closed                                  |
+| Issues & PRs                                 <↻> |
+| [<i-open> Open]   #11  refine layout  <msg> 8+2* |
+| [<i-open> Open]   #7   compact quota  <msg> 2    |
+|                             Show 2 closed issues |
 | ------------------------------------------------ |
-| [<p-open> Open]  #12  draft v1 plan <msg> 3 FAIL |
-|   Show 3 closed                                  |
+| [<p-open> Open]   #12  draft v2 plan <msg> 3 <x> |
+|                                Show 3 closed PRs |
 +--------------------------------------------------+
 
 # GitHub 离线降级态（仅用 Orca 原生关联数据）
