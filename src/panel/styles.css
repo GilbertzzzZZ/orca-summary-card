@@ -375,7 +375,7 @@ button:focus-visible {
 /* Quota dual fixed-width columns: pct | sep | countdown */
 .sc-meter-value-dual {
   display: inline-grid;
-  grid-template-columns: 4.2ch 1.1ch 6.5ch;
+  grid-template-columns: 4.2ch 1.5ch 6.5ch;
   align-items: center;
   justify-items: end;
 }
@@ -398,7 +398,8 @@ button:focus-visible {
 /* Host spaced-slash fixed-width columns: used / total unit */
 .sc-meter-value-ratio {
   display: inline-grid;
-  grid-template-columns: 4.4ch auto 3.8ch 2.8ch;
+  grid-template-columns: 4.2ch auto 3.4ch 2.6ch;
+  justify-content: end;
   align-items: center;
   justify-items: end;
 }
@@ -1393,8 +1394,8 @@ button:focus-visible {
 }
 
 .sc-quota .sc-meter-row {
-  grid-template-columns: 5.5rem minmax(3rem, 1fr) auto;
-  column-gap: 0.5rem;
+  grid-template-columns: 6.75rem minmax(2.5rem, 1fr) auto;
+  column-gap: 0.4375rem;
 }
 
 .sc-quota-identity {
@@ -1493,6 +1494,6 @@ button:focus-visible {
 
 .sc-machine .sc-meter-row,
 .sc-host .sc-meter-row {
-  grid-template-columns: 3.4rem minmax(3rem, 1fr) 8.4rem;
+  grid-template-columns: 3.4rem minmax(3rem, 1fr) 7.2rem;
   column-gap: 0.5rem;
 }
