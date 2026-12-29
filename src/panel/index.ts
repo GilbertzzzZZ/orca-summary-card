@@ -51,6 +51,7 @@ const BLOCK_TITLES: Readonly<Record<BlockId, string>> = {
 }
 
 const VOLATILE_SIGNATURE_KEYS = new Set(['sampledAt', 'fetchedAt', 'capturedAt', 'updatedAt'])
+const RENDER_ERROR_SIGNATURE = '__render_error__'
 
 function computeStableDataSignature(snapshot: BlockSnapshot): string {
   try {
@@ -60,6 +61,10 @@ function computeStableDataSignature(snapshot: BlockSnapshot): string {
         errorMessage: snapshot.errorMessage ?? null,
         degradedReason: snapshot.degradedReason ?? null,
         truncated: snapshot.truncated ?? false,
+        // Quota countdown labels and pace markers depend on wall-clock minutes even when percentages stay flat.
+        ...(snapshot.blockId === 'quota'
+          ? { quotaMinuteBucket: Math.floor(snapshot.updatedAt / 60_000) }
+          : {}),
         data: snapshot.data
       },
       (key, value) => (VOLATILE_SIGNATURE_KEYS.has(key) ? undefined : value)
@@ -142,12 +147,19 @@ export interface PanelShellOptions {
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>
 }
 
+interface ScopeBinding {
+  generation: number
+  readonly scopeKey: string
+  workspaceId: string | null
+}
+
 interface RenderedStamp {
   readonly generation: number
   readonly version: number
   readonly scopeKey: string
   readonly status: BlockStatus
   readonly dataSignature: string
+  readonly binding: ScopeBinding
 }
 
 interface BlockElements {
@@ -210,7 +222,7 @@ export class PanelShell {
     this.staleClearMs = options.staleClearMs ?? DEFAULT_STALE_CLEAR_MS
     this.sleepFn = options.sleep ?? defaultSleep
 
-    this.helpers = this.createBoundHelpers(null, null, null)
+    this.helpers = this.createBoundHelpers(null)
 
     this.rootElement.className = 'sc-root'
     for (const blockId of this.blockIds) {
@@ -274,10 +286,12 @@ export class PanelShell {
       })
     )
 
-    // Long-poll presence loop runs independently in the background.
-    this.presenceLoopPromise = this.runPresenceLoop()
-
+    // Load initial scope & snapshots BEFORE starting presence long-poll so
+    // early BLOCK_UPDATED events do not race ahead of currentScope hydration.
     await this.loadInitialSnapshots()
+    if (!this.disposed) {
+      this.presenceLoopPromise = this.runPresenceLoop()
+    }
   }
 
   async loadInitialSnapshots(): Promise<void> {
@@ -405,21 +419,29 @@ export class PanelShell {
     const prev = this.lastRendered.get(blockId)
     const dataSignature = computeStableDataSignature(snapshot)
     const sameScope = prev !== undefined && prev.scopeKey === snapshot.scopeKey
+    const boundWorkspaceId = this.resolveBoundWorkspaceId(snapshot.scopeKey)
     const canSkipIdentical =
       sameScope &&
       prev.status === snapshot.status &&
       prev.dataSignature === dataSignature &&
       options?.allowSameVersion !== true
 
-    this.lastRendered.set(blockId, {
-      generation: snapshot.generation,
-      version: snapshot.version,
-      scopeKey: snapshot.scopeKey,
-      status: snapshot.status,
-      dataSignature
-    })
-
-    if (canSkipIdentical) {
+    if (canSkipIdentical && prev) {
+      // Refresh generation/workspaceId on the existing same-scope binding so
+      // retained DOM listeners stay valid after title/branch updates or A->B->A return,
+      // while cross-scope bindings remain isolated because their scopeKey differs.
+      prev.binding.generation = snapshot.generation
+      if (boundWorkspaceId !== null || snapshot.scopeKey === GLOBAL_SCOPE_KEY) {
+        prev.binding.workspaceId = boundWorkspaceId
+      }
+      this.lastRendered.set(blockId, {
+        generation: snapshot.generation,
+        version: snapshot.version,
+        scopeKey: snapshot.scopeKey,
+        status: snapshot.status,
+        dataSignature,
+        binding: prev.binding
+      })
       return true
     }
 
@@ -430,23 +452,23 @@ export class PanelShell {
       clearChildren(elements.body)
       setSectionHidden(elements.section, true)
       elements.section.setAttribute('data-status', 'hidden')
+      this.lastRendered.set(blockId, {
+        generation: snapshot.generation,
+        version: snapshot.version,
+        scopeKey: snapshot.scopeKey,
+        status: snapshot.status,
+        dataSignature,
+        binding: {
+          generation: snapshot.generation,
+          scopeKey: snapshot.scopeKey,
+          workspaceId: boundWorkspaceId
+        }
+      })
       return true
     }
 
     setSectionHidden(elements.section, false)
     elements.section.setAttribute('data-status', snapshot.status)
-
-    const boundWorkspaceId =
-      snapshot.scopeKey === GLOBAL_SCOPE_KEY
-        ? this.currentScope?.workspaceId ?? null
-        : this.currentScope?.scopeKey === snapshot.scopeKey
-          ? this.currentScope.workspaceId
-          : null
-    const boundHelpers = this.createBoundHelpers(
-      snapshot.generation,
-      snapshot.scopeKey,
-      boundWorkspaceId
-    )
 
     // In-place DOM patch ONLY when both previous and incoming snapshots are `ready`
     // on the same scopeKey (never reusing closures across scope switches or stale banners).
@@ -454,15 +476,34 @@ export class PanelShell {
       view &&
       typeof view.patch === 'function' &&
       sameScope &&
+      prev &&
       prev.status === 'ready' &&
       snapshot.status === 'ready'
     ) {
+      const prevGen = prev.binding.generation
+      const prevWsId = prev.binding.workspaceId
+      prev.binding.generation = snapshot.generation
+      prev.binding.workspaceId = boundWorkspaceId
+      const patchHelpers = this.createBoundHelpers(prev.binding)
       try {
-        const patched = view.patch(elements.body, snapshot, boundHelpers)
+        const patched = view.patch(elements.body, snapshot, patchHelpers)
         if (patched) {
+          this.lastRendered.set(blockId, {
+            generation: snapshot.generation,
+            version: snapshot.version,
+            scopeKey: snapshot.scopeKey,
+            status: snapshot.status,
+            dataSignature,
+            binding: prev.binding
+          })
           return true
         }
+        // patch() declined in-place update; restore old binding before full render creates a fresh one.
+        prev.binding.generation = prevGen
+        prev.binding.workspaceId = prevWsId
       } catch (err) {
+        prev.binding.generation = prevGen
+        prev.binding.workspaceId = prevWsId
         clearChildren(elements.body)
         elements.section.setAttribute('data-status', 'error')
         this.renderStatusCard(
@@ -471,11 +512,30 @@ export class PanelShell {
           'error',
           `Render failed: ${safeTruncateErrorMessage(err)}`
         )
+        this.lastRendered.set(blockId, {
+          generation: snapshot.generation,
+          version: snapshot.version,
+          scopeKey: snapshot.scopeKey,
+          status: 'error',
+          dataSignature: RENDER_ERROR_SIGNATURE,
+          binding: {
+            generation: snapshot.generation,
+            scopeKey: snapshot.scopeKey,
+            workspaceId: boundWorkspaceId
+          }
+        })
         return false
       }
     }
 
     clearChildren(elements.body)
+
+    const freshBinding: ScopeBinding = {
+      generation: snapshot.generation,
+      scopeKey: snapshot.scopeKey,
+      workspaceId: boundWorkspaceId
+    }
+    const boundHelpers = this.createBoundHelpers(freshBinding)
 
     if (snapshot.status === 'error') {
       this.renderStatusCard(
@@ -484,6 +544,14 @@ export class PanelShell {
         'error',
         snapshot.errorMessage ?? 'Block unavailable'
       )
+      this.lastRendered.set(blockId, {
+        generation: snapshot.generation,
+        version: snapshot.version,
+        scopeKey: snapshot.scopeKey,
+        status: snapshot.status,
+        dataSignature,
+        binding: freshBinding
+      })
       return true
     }
 
@@ -494,6 +562,14 @@ export class PanelShell {
         'degraded',
         snapshot.degradedReason ?? snapshot.errorMessage ?? 'Block degraded'
       )
+      this.lastRendered.set(blockId, {
+        generation: snapshot.generation,
+        version: snapshot.version,
+        scopeKey: snapshot.scopeKey,
+        status: snapshot.status,
+        dataSignature,
+        binding: freshBinding
+      })
       return true
     }
 
@@ -503,11 +579,27 @@ export class PanelShell {
 
     if (!view) {
       this.renderPlaceholder(elements.body, snapshot)
+      this.lastRendered.set(blockId, {
+        generation: snapshot.generation,
+        version: snapshot.version,
+        scopeKey: snapshot.scopeKey,
+        status: snapshot.status,
+        dataSignature,
+        binding: freshBinding
+      })
       return true
     }
 
     try {
       view.render(elements.body, snapshot, boundHelpers)
+      this.lastRendered.set(blockId, {
+        generation: snapshot.generation,
+        version: snapshot.version,
+        scopeKey: snapshot.scopeKey,
+        status: snapshot.status,
+        dataSignature,
+        binding: freshBinding
+      })
       return true
     } catch (err) {
       clearChildren(elements.body)
@@ -518,6 +610,14 @@ export class PanelShell {
         'error',
         `Render failed: ${safeTruncateErrorMessage(err)}`
       )
+      this.lastRendered.set(blockId, {
+        generation: snapshot.generation,
+        version: snapshot.version,
+        scopeKey: snapshot.scopeKey,
+        status: 'error',
+        dataSignature: RENDER_ERROR_SIGNATURE,
+        binding: freshBinding
+      })
       return false
     }
   }
@@ -577,24 +677,27 @@ export class PanelShell {
     return 'restarted'
   }
 
-  private createBoundHelpers(
-    boundGeneration: number | null,
-    boundScopeKey: string | null,
-    boundWorkspaceId: string | null
-  ): BlockViewHelpers {
+  private resolveBoundWorkspaceId(scopeKey: string): string | null {
+    if (scopeKey === GLOBAL_SCOPE_KEY) {
+      return this.currentScope?.workspaceId ?? null
+    }
+    return this.currentScope?.scopeKey === scopeKey ? this.currentScope.workspaceId : null
+  }
+
+  private createBoundHelpers(binding: ScopeBinding | null): BlockViewHelpers {
     const isScopeStillActive = (): { ok: true; generation: number; workspaceId: string | null } | { ok: false } => {
       if (this.disposed) {
         return { ok: false }
       }
       const live = this.currentScope
-      if (boundGeneration !== null) {
-        if (!live || live.generation !== boundGeneration) {
+      if (binding !== null) {
+        if (!live || live.generation !== binding.generation) {
           return { ok: false }
         }
-        if (boundScopeKey !== null && boundScopeKey !== GLOBAL_SCOPE_KEY && live.scopeKey !== boundScopeKey) {
+        if (binding.scopeKey !== GLOBAL_SCOPE_KEY && live.scopeKey !== binding.scopeKey) {
           return { ok: false }
         }
-        return { ok: true, generation: boundGeneration, workspaceId: boundWorkspaceId }
+        return { ok: true, generation: binding.generation, workspaceId: binding.workspaceId }
       }
       if (!live) {
         return { ok: false }
@@ -741,6 +844,20 @@ export class PanelShell {
     }
     const prevScopeKey = this.currentScope?.scopeKey ?? null
     this.currentScope = scope
+
+    // Hydrate workspaceId on any block that rendered before the initial scope arrived.
+    if (prevScopeKey === null) {
+      for (const rendered of this.lastRendered.values()) {
+        if (
+          rendered.binding.workspaceId === null &&
+          rendered.generation === scope.generation &&
+          (rendered.scopeKey === GLOBAL_SCOPE_KEY || rendered.scopeKey === scope.scopeKey)
+        ) {
+          rendered.binding.workspaceId = scope.workspaceId
+        }
+      }
+    }
+
     if (prevScopeKey !== null && prevScopeKey !== scope.scopeKey) {
       for (const blockId of this.blockIds) {
         const rendered = this.lastRendered.get(blockId)

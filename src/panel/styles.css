@@ -828,8 +828,8 @@ button:focus-visible {
 
 /* Fixed-width #N placed BEFORE title for vertical alignment */
 .sc-ip-num {
-  flex: 0 0 3.6ch;
-  width: 3.6ch;
+  flex: 0 0 var(--sc-ip-num-width, 5ch);
+  width: var(--sc-ip-num-width, 5ch);
   font-family: var(--sc-font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 0.6875rem;
@@ -1176,9 +1176,11 @@ button:focus-visible {
 }
 
 .sc-tree-current-dot {
-  color: var(--sc-accent);
-  font-size: 0.625rem;
-  line-height: 1;
+  display: inline-block;
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 50%;
+  background: var(--sc-accent);
   flex-shrink: 0;
 }
 
@@ -1198,7 +1200,9 @@ button:focus-visible {
 .sc-tree-row:hover .sc-tree-actions,
 .sc-tree-row:focus-within .sc-tree-actions,
 .sc-tree-ancestor-row:hover .sc-tree-actions,
-.sc-tree-ancestor-row:focus-within .sc-tree-actions {
+.sc-tree-ancestor-row:focus-within .sc-tree-actions,
+.sc-side-chat-row:hover .sc-tree-actions,
+.sc-side-chat-row:focus-within .sc-tree-actions {
   opacity: 1;
 }
 

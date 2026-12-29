@@ -435,6 +435,25 @@ export function createIssuesAndPrsView(
       root.setAttribute('data-issue-count', String(data.issues.length))
       root.setAttribute('data-pr-count', String(data.prs.length))
 
+      let maxNumLen = 0
+      for (const issue of data.issues) {
+        if (issue.label.length > maxNumLen) {
+          maxNumLen = issue.label.length
+        }
+      }
+      for (const pr of data.prs) {
+        if (pr.label.length > maxNumLen) {
+          maxNumLen = pr.label.length
+        }
+      }
+      const numWidthCh = Math.min(8.5, Math.max(4.5, maxNumLen + 0.5))
+      const rootStyle = (root as { style?: { setProperty?: (k: string, v: string) => void } }).style
+      if (rootStyle && typeof rootStyle.setProperty === 'function') {
+        rootStyle.setProperty('--sc-ip-num-width', `${numWidthCh}ch`)
+      } else {
+        root.setAttribute('style', `--sc-ip-num-width:${numWidthCh}ch`)
+      }
+
       const scopeKey = snapshot.scopeKey
 
       const hasShellDegradedBanner = (() => {

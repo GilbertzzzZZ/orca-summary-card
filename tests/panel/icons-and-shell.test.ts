@@ -306,4 +306,172 @@ describe('PanelShell zero-jitter SWR, inert stale guard, dedupe, and ready-only 
 
     shell.dispose()
   })
+
+  it('hydrates scope before presence, refreshes same-scope binding on dedupe, recovers after render throw, and patches quota on minute boundary', async () => {
+    const doc = makeDoc(true)
+    const root = doc.createElement('div') as unknown as FakeEl
+    const listeners = new Map<string, (p: unknown) => void>()
+    const requestOrder: string[] = []
+    const actionPayloads: unknown[] = []
+
+    const bridge: PanelBridge = {
+      async request(name, input) {
+        requestOrder.push(name)
+        if (name === IPC_METHODS.SNAPSHOT_GET_ALL) {
+          return {
+            runtimeId: 'rt-1',
+            scope: {
+              runtimeId: 'rt-1',
+              workspaceId: 'ws-a',
+              workspaceName: 'A',
+              workspacePath: '/tmp/a',
+              branch: 'main',
+              hostId: 'local',
+              hostLabel: 'dev-mac',
+              isRemote: false,
+              hostConfirmedLocal: true,
+              sessionId: 's1',
+              sessionTitle: 'Chat 1',
+              agent: 'claude',
+              scopeKey: 'local::ws-a::s1',
+              generation: 1
+            },
+            snapshots: {}
+          }
+        }
+        if (name === IPC_METHODS.PRESENCE) {
+          return new Promise(() => {})
+        }
+        actionPayloads.push({ name, input })
+        return { ok: true, focused: true }
+      },
+      on(event, handler) {
+        listeners.set(event, handler)
+        return { dispose() {} }
+      }
+    }
+
+    let ttCapturedHelpers: BlockViewHelpers | null = null
+    let shouldThrowNext = true
+    let ttRenders = 0
+    const ttView: BlockView<{ label: string }> = {
+      id: 'tasks-and-threads',
+      title: 'Tasks & Threads',
+      render(container, snap, helpers) {
+        ttRenders += 1
+        if (shouldThrowNext) {
+          shouldThrowNext = false
+          throw new Error('transient render crash')
+        }
+        ttCapturedHelpers = helpers
+        const el = doc.createElement('div')
+        el.textContent = snap.data?.label ?? ''
+        container.appendChild(el)
+      }
+    }
+
+    let quotaPatches = 0
+    const quotaView: BlockView<{ pct: number }> = {
+      id: 'quota',
+      title: 'Quota',
+      render(container, snap) {
+        const el = doc.createElement('div')
+        el.textContent = `pct=${snap.data?.pct}`
+        container.appendChild(el)
+      },
+      patch(container, snap) {
+        quotaPatches += 1
+        if (container.firstChild) {
+          container.firstChild.textContent = `patched=${snap.data?.pct}`
+          return true
+        }
+        return false
+      }
+    }
+
+    const shell = new PanelShell({
+      rootElement: root as unknown as HTMLElement,
+      bridge,
+      views: { 'tasks-and-threads': ttView, quota: quotaView },
+      documentRef: doc,
+      blockIds: ['tasks-and-threads', 'quota']
+    })
+
+    await shell.start()
+
+    // 1. snapshot.getAll must complete BEFORE ui.presence starts.
+    assert.equal(requestOrder[0], IPC_METHODS.SNAPSHOT_GET_ALL)
+    assert.equal(requestOrder[1], IPC_METHODS.PRESENCE)
+
+    // 2. First render throws; next snapshot with IDENTICAL data must NOT be skipped and recovers cleanly.
+    const ttSnap1: BlockSnapshot<{ label: string }> = {
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-a::s1',
+      generation: 1,
+      version: 1,
+      updatedAt: 10_000,
+      data: { label: 'same' }
+    }
+    assert.equal(shell.renderBlock('tasks-and-threads', ttSnap1), false)
+    assert.equal(ttRenders, 1)
+    assert.equal(shell.renderBlock('tasks-and-threads', { ...ttSnap1, version: 2, updatedAt: 11_000 }), true)
+    assert.equal(ttRenders, 2)
+    assert.ok(ttCapturedHelpers)
+
+    // 3. Same-scopeKey generation bump (e.g. session title update) with identical data refreshes binding generation.
+    listeners.get(IPC_EVENTS.SCOPE_CHANGED)!({
+      runtimeId: 'rt-1',
+      scope: {
+        runtimeId: 'rt-1',
+        workspaceId: 'ws-a',
+        workspaceName: 'A',
+        workspacePath: '/tmp/a',
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'dev-mac',
+        isRemote: false,
+        hostConfirmedLocal: true,
+        sessionId: 's1',
+        sessionTitle: 'Renamed Chat 1',
+        agent: 'claude',
+        scopeKey: 'local::ws-a::s1',
+        generation: 2
+      }
+    })
+    shell.renderBlock('tasks-and-threads', { ...ttSnap1, generation: 2, version: 3, updatedAt: 12_000 })
+    // Retained DOM handler (ttCapturedHelpers) stays usable with updated generation 2 and workspaceId ws-a.
+    const capturedHelpers = ttCapturedHelpers as BlockViewHelpers | null
+    assert.ok(capturedHelpers)
+    const focusRes = await capturedHelpers.focusTerminal!('term-1')
+    assert.equal(focusRes.ok, true)
+    assert.deepEqual(actionPayloads[0], {
+      name: IPC_METHODS.ACTION_FOCUS_TERMINAL,
+      input: {
+        expectedGeneration: 2,
+        targetWorkspaceId: 'ws-a',
+        terminalId: 'term-1'
+      }
+    })
+
+    // 4. Quota updates via patch() across minute boundaries even when percentage is unchanged.
+    const quotaSnap1: BlockSnapshot<{ pct: number }> = {
+      blockId: 'quota',
+      status: 'ready',
+      scopeKey: 'global',
+      generation: 2,
+      version: 1,
+      updatedAt: 60_000,
+      data: { pct: 100 }
+    }
+    shell.renderBlock('quota', quotaSnap1)
+    // Same minute bucket -> skipped.
+    shell.renderBlock('quota', { ...quotaSnap1, version: 2, updatedAt: 85_000 })
+    assert.equal(quotaPatches, 0)
+    // Next minute bucket -> patches in place so countdown stays live.
+    shell.renderBlock('quota', { ...quotaSnap1, version: 3, updatedAt: 125_000 })
+    assert.equal(quotaPatches, 1)
+
+    shell.dispose()
+  })
 })

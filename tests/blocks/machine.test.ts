@@ -1159,4 +1159,110 @@ describe('Block 6: Host view', () => {
     assert.ok(!/from\s+['"]node:/.test(source), 'machine/view.ts must not import node:* modules')
     assert.ok(!/\binnerHTML\b/.test(source), 'machine/view.ts must not use innerHTML')
   })
+
+  it('does not poison chip cache, 8s vitals cache, or history on abort and clears disk series on mount change', async () => {
+    const bus = new ContextBus('rt-abort')
+    let now = 1_700_000_000_000
+    let devId = 1001
+    let sampleCount = 0
+    let chipAttempts = 0
+    let releaseFirstVitals: (() => void) | null = null
+
+    const collector = createMachineCollector({
+      now: () => now,
+      deps: {
+        statDev: () => devId,
+        runCommand: async () => ({ stdout: '' })
+      },
+      readChipInfo: async () => {
+        chipAttempts += 1
+        return {
+          brand: 'Apple M4',
+          summary: 'Apple M4 · 10C (4P+6E) / 10G',
+          detail: 'Apple M4 · 10C (4P+6E) / 10G · arm64 · 16 GB',
+          cpuCores: 10,
+          perfCores: 4,
+          effCores: 6,
+          gpuCores: 10,
+          arch: 'arm64'
+        }
+      },
+      sampleVitals: async (opts) => {
+        sampleCount += 1
+        if (sampleCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstVitals = resolve
+          })
+          return {
+            cpu: { available: false, percent: null, valueText: 'N/A' },
+            gpu: { available: false, percent: null, valueText: 'N/A' },
+            memory: { available: false, percent: null, valueText: 'N/A' },
+            disk: { available: false, percent: null, valueText: 'N/A' },
+            loadAvg: null,
+            sampledAt: now,
+            cpuSample: null,
+            failedMetrics: ['memory', 'disk']
+          }
+        }
+        return {
+          cpu: { available: true, percent: 15, valueText: '15%' },
+          gpu: { available: true, percent: 5, valueText: '5%' },
+          memory: { available: true, percent: 50, valueText: '8 / 16 GB', usedText: '8', totalText: '16', unit: 'GB' },
+          disk: {
+            available: true,
+            percent: devId === 1001 ? 40 : 80,
+            valueText: devId === 1001 ? '400 / 1000 GB' : '800 / 1000 GB',
+            usedText: devId === 1001 ? '400' : '800',
+            totalText: '1000',
+            unit: 'GB'
+          },
+          loadAvg: [1, 1, 1],
+          sampledAt: now,
+          cpuSample: { idle: 850, total: 1000, sampledAt: now },
+          failedMetrics: []
+        }
+      }
+    })
+
+    // First collect gets aborted mid-flight; must return hidden and leave cache/history clean.
+    const abortCtrl = new AbortController()
+    const firstPromise = collector.collect({
+      scope: makeScope(),
+      signal: abortCtrl.signal,
+      bus,
+      manual: false
+    })
+    abortCtrl.abort()
+    const finishFirst = releaseFirstVitals as (() => void) | null
+    assert.ok(finishFirst)
+    finishFirst()
+    const abortedRes = await firstPromise
+    assert.equal(abortedRes.status, 'hidden')
+
+    // Immediate next collect (same timestamp!) must NOT hit poisoned 8s cache and retains intact chip info.
+    const secondRes = await collector.collect({
+      scope: makeScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(secondRes.status, 'ready')
+    assert.equal(secondRes.data?.chip?.summary, 'Apple M4 · 10C (4P+6E) / 10G')
+    assert.equal(chipAttempts, 1)
+    assert.deepEqual(secondRes.data?.history?.cpu, [15])
+    assert.deepEqual(secondRes.data?.history?.disk, [40])
+
+    // Switching mount volume clears prior disk points to null while preserving CPU/GPU/Memory trends.
+    devId = 2002
+    now += 8_000
+    const thirdRes = await collector.collect({
+      scope: makeScope({ workspacePath: '/Volumes/External/repo' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(thirdRes.status, 'ready')
+    assert.deepEqual(thirdRes.data?.history?.cpu, [15, 15])
+    assert.deepEqual(thirdRes.data?.history?.disk, [null, 80])
+  })
 })

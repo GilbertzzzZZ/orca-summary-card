@@ -51,7 +51,7 @@ interface ViewUiState {
 interface RenderRuntime {
   readonly helpers: BlockViewHelpers
   readonly state: ViewUiState
-  readonly isActiveRender: () => boolean
+  readonly rerenderIfScope: (scopeKey: string | null) => void
   readonly rerender: () => void
 }
 
@@ -88,9 +88,7 @@ function runGuardedAction(
   const activeScope = runtime.state.scopeKey
   runtime.state.inFlightKeys.add(key)
   runtime.state.feedbackByKey.delete(key)
-  if (runtime.isActiveRender()) {
-    runtime.rerender()
-  }
+  runtime.rerenderIfScope(activeScope)
 
   void task()
     .then((feedback) => {
@@ -116,9 +114,7 @@ function runGuardedAction(
     .finally(() => {
       if (runtime.state.scopeKey === activeScope) {
         runtime.state.inFlightKeys.delete(key)
-        if (runtime.isActiveRender()) {
-          runtime.rerender()
-        }
+        runtime.rerenderIfScope(activeScope)
       }
     })
 }
@@ -800,7 +796,8 @@ export function createTasksAndThreadsView(
     inFlightKeys: new Set(),
     feedbackByKey: new Map()
   }
-  let renderSeq = 0
+  let activeDraw: (() => void) | null = null
+  let activeScopeKey: string | null = null
 
   return {
     id: 'tasks-and-threads',
@@ -814,9 +811,6 @@ export function createTasksAndThreadsView(
       if (!data) {
         return
       }
-
-      renderSeq += 1
-      const mySeq = renderSeq
 
       if (uiState.scopeKey !== snapshot.scopeKey) {
         uiState.scopeKey = snapshot.scopeKey
@@ -854,7 +848,11 @@ export function createTasksAndThreadsView(
         const runtime: RenderRuntime = {
           helpers,
           state: uiState,
-          isActiveRender: () => mySeq === renderSeq,
+          rerenderIfScope: (scopeKey) => {
+            if (scopeKey !== null && activeScopeKey === scopeKey && uiState.scopeKey === scopeKey) {
+              activeDraw?.()
+            }
+          },
           rerender: draw
         }
 
@@ -895,6 +893,8 @@ export function createTasksAndThreadsView(
         }
       }
 
+      activeScopeKey = snapshot.scopeKey
+      activeDraw = draw
       draw()
     }
   }

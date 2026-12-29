@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import type { JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
 import type { BlockCollector } from '../../src/core/block-contract.ts'
-import { IPC_METHODS, type SnapshotGetAllResponse } from '../../src/core/ipc.ts'
+import { IPC_METHODS, parseRunCommandRequest, type SnapshotGetAllResponse } from '../../src/core/ipc.ts'
 import { PanelShell, type PanelBridge } from '../../src/panel/index.ts'
-import { createWorkerRuntime } from '../../src/worker/index.ts'
+import { createRemoteEnvironmentResolver, createWorkerRuntime } from '../../src/worker/index.ts'
 
 class FakeNode {
   tagName: string
@@ -492,6 +492,198 @@ describe('Worker <-> Panel IPC integration', () => {
       }, {})) as { ok: boolean; status: string }
       assert.equal(folderRes.ok, false)
       assert.equal(folderRes.status, 'failed')
+    } finally {
+      runtime.dispose()
+    }
+  })
+
+  it('passes --json to environment list, short-backs off on errors, enforces strict targetWorkspaceId, and prevents TOCTOU side effects on workspace switch', async () => {
+    // 1. createRemoteEnvironmentResolver passes --json and retries quickly after errors.
+    const recordedArgs: Array<readonly string[]> = []
+    let now = 1_000_000
+    let failFirst = true
+    const resolveEnv = createRemoteEnvironmentResolver(
+      (async (args: readonly string[]) => {
+        recordedArgs.push(args)
+        if (failFirst) {
+          failFirst = false
+          throw new Error('transient CLI error')
+        }
+        return {
+          result: {
+            environments: [{ id: 'env-1', runtimeId: 'rt-remote', name: 'RemoteMac' }]
+          }
+        }
+      }) as never,
+      () => now
+    )
+
+    assert.equal(await resolveEnv('env-1'), null)
+    assert.deepEqual(recordedArgs[0], ['environment', 'list', '--json'])
+    // Within 10s failure backoff, does not spam CLI.
+    now += 5_000
+    assert.equal(await resolveEnv('env-1'), null)
+    assert.equal(recordedArgs.length, 1)
+    // After 10s failure backoff (well under 5m TTL), retries and resolves real name.
+    now += 6_000
+    assert.equal(await resolveEnv('env-1'), 'RemoteMac')
+    assert.equal(await resolveEnv('rt-remote'), 'RemoteMac')
+    assert.equal(recordedArgs.length, 2)
+
+    // 2. parseRunCommandRequest rejects omitted targetWorkspaceId.
+    assert.equal(
+      parseRunCommandRequest({ expectedGeneration: 1, action: 'view.tasks' }),
+      null
+    )
+    assert.notEqual(
+      parseRunCommandRequest({ expectedGeneration: 1, targetWorkspaceId: null, action: 'view.tasks' }),
+      null
+    )
+
+    // 3. TOCTOU: switching workspace A -> B during agents.list blocks workspace.create and terminal.focus with conflict.
+    const hostCalls: Array<{ method: string; params: unknown }> = []
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown> | unknown>()
+    const eventListeners = new Map<string, Array<(payload: unknown) => void>>()
+    let switchDuringAgentsList = false
+    let switchDuringCreate = false
+
+    const mockOrca = {
+      api: { major: 1, minor: 10 },
+      log() {},
+      events: {
+        on(name: string, fn: (payload: unknown) => void) {
+          const list = eventListeners.get(name) ?? []
+          list.push(fn)
+          eventListeners.set(name, list)
+          return { dispose() {} }
+        }
+      },
+      panels: {
+        handle(name: string, fn: (input: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+          handlers.set(name, fn)
+          return { dispose: () => handlers.delete(name) }
+        },
+        post() {}
+      },
+      host: {
+        has: () => true,
+        async call(method: string, params?: unknown) {
+          hostCalls.push({ method, params })
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'proj::/tmp/ws-a', branch: 'main', displayName: 'ws-a', terminals: [] }
+          }
+          if (method === 'workspace.list') {
+            return {
+              workspaces: [
+                {
+                  id: 'proj::/tmp/ws-a',
+                  kind: 'worktree',
+                  name: 'ws-a',
+                  projectId: 'proj',
+                  path: '/tmp/ws-a',
+                  branch: 'main',
+                  hostId: null
+                },
+                {
+                  id: 'proj::/tmp/ws-b',
+                  kind: 'worktree',
+                  name: 'ws-b',
+                  projectId: 'proj',
+                  path: '/tmp/ws-b',
+                  branch: 'main',
+                  hostId: null
+                }
+              ],
+              truncated: false
+            }
+          }
+          if (method === 'agents.list') {
+            if (switchDuringAgentsList) {
+              for (const fn of eventListeners.get('workspace.changed') ?? []) {
+                fn({
+                  context: {
+                    workspaceId: 'proj::/tmp/ws-b',
+                    branch: 'main',
+                    displayName: 'ws-b',
+                    terminals: []
+                  }
+                })
+              }
+            }
+            return { agents: [] }
+          }
+          if (method === 'workspace.create') {
+            if (switchDuringCreate) {
+              for (const fn of eventListeners.get('workspace.changed') ?? []) {
+                fn({
+                  context: {
+                    workspaceId: 'proj::/tmp/ws-new',
+                    branch: 'main',
+                    displayName: 'ws-new',
+                    terminals: []
+                  }
+                })
+              }
+            }
+            return { workspaceId: 'proj::/tmp/ws-new' }
+          }
+          if (method === 'agent.resume') {
+            return { terminalId: 'term-new', started: true }
+          }
+          if (method === 'terminal.focus') {
+            return { focused: true }
+          }
+          if (method === 'statusBar.update') {
+            return { ok: true }
+          }
+          return null
+        }
+      }
+    } as unknown as OrcaWorkerApi
+
+    const runtime = await createWorkerRuntime(mockOrca, { collectors: [] })
+    try {
+      const genA = runtime.bus.getScope().generation
+
+      // Rejects targetWorkspaceId: null when active workspace is non-null.
+      await assert.rejects(
+        async () =>
+          handlers.get(IPC_METHODS.ACTION_RUN_COMMAND)!({
+            expectedGeneration: genA,
+            targetWorkspaceId: null,
+            action: 'view.tasks'
+          }, {}),
+        (err: { code?: string }) => err.code === 'conflict'
+      )
+
+      // Switching A -> B mid-agents.list rejects with conflict and NEVER creates A's worktree.
+      switchDuringAgentsList = true
+      await assert.rejects(
+        async () =>
+          handlers.get(IPC_METHODS.ACTION_RESUME_IN_WORKTREE)!({
+            expectedGeneration: genA,
+            targetWorkspaceId: 'proj::/tmp/ws-a',
+            agent: 'claude',
+            resumeSessionId: 'native-toctou'
+          }, {}),
+        (err: { code?: string }) => err.code === 'conflict'
+      )
+      assert.equal(hostCalls.some((c) => c.method === 'workspace.create'), false)
+
+      // Expected workspace switch triggered by workspace.create({ open: true }) still completes resume & focus.
+      switchDuringAgentsList = false
+      switchDuringCreate = true
+      const genB = runtime.bus.getScope().generation
+      const okRes = (await handlers.get(IPC_METHODS.ACTION_RESUME_IN_WORKTREE)!({
+        expectedGeneration: genB,
+        targetWorkspaceId: 'proj::/tmp/ws-b',
+        agent: 'claude',
+        resumeSessionId: 'native-ok'
+      }, {})) as { ok: boolean; status: string; workspaceId?: string; focused?: boolean }
+      assert.equal(okRes.ok, true)
+      assert.equal(okRes.status, 'resumed')
+      assert.equal(okRes.workspaceId, 'proj::/tmp/ws-new')
+      assert.equal(okRes.focused, true)
     } finally {
       runtime.dispose()
     }

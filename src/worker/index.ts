@@ -171,15 +171,19 @@ function makeConflictError(message: string): Error & { code: string } {
 }
 
 const REMOTE_ENV_CACHE_TTL_MS = 5 * 60_000
+const REMOTE_ENV_FAILURE_RETRY_MS = 10_000
 
-function createRemoteEnvironmentResolver(): (envId: string) => Promise<string | null> {
-  let cachedAt = 0
+export function createRemoteEnvironmentResolver(
+  runJson: typeof runOrcaJson = runOrcaJson,
+  nowFn: () => number = Date.now
+): (envId: string) => Promise<string | null> {
+  let cacheExpiresAt = 0
   let cacheMap = new Map<string, string>()
   let inFlight: Promise<Map<string, string>> | null = null
 
   const loadMap = async (): Promise<Map<string, string>> => {
-    const now = Date.now()
-    if (cachedAt > 0 && now - cachedAt < REMOTE_ENV_CACHE_TTL_MS) {
+    const now = nowFn()
+    if (cacheExpiresAt > now) {
       return cacheMap
     }
     if (inFlight) {
@@ -187,7 +191,7 @@ function createRemoteEnvironmentResolver(): (envId: string) => Promise<string | 
     }
     inFlight = (async () => {
       try {
-        const res = (await runOrcaJson(['environment', 'list'], { timeoutMs: 2_000 })) as {
+        const res = (await runJson(['environment', 'list', '--json'], { timeoutMs: 2_000 })) as {
           result?: {
             environments?: Array<{
               id?: unknown
@@ -213,10 +217,10 @@ function createRemoteEnvironmentResolver(): (envId: string) => Promise<string | 
           }
         }
         cacheMap = next
-        cachedAt = Date.now()
+        cacheExpiresAt = nowFn() + REMOTE_ENV_CACHE_TTL_MS
         return cacheMap
       } catch {
-        cachedAt = Date.now()
+        cacheExpiresAt = nowFn() + REMOTE_ENV_FAILURE_RETRY_MS
         return cacheMap
       } finally {
         inFlight = null
@@ -654,7 +658,7 @@ export async function createWorkerRuntime(
     if (scope.generation !== expectedGeneration) {
       throw makeConflictError('Scope changed while action was pending')
     }
-    if (targetWorkspaceId !== null && scope.workspaceId !== targetWorkspaceId) {
+    if (scope.workspaceId !== targetWorkspaceId) {
       throw makeConflictError('Target workspace does not match active workspace')
     }
   }
@@ -695,6 +699,8 @@ export async function createWorkerRuntime(
           if (!belongs) {
             throw makeConflictError('Terminal does not belong to target workspace')
           }
+          // Re-verify active scope after async lookups before focusing the terminal.
+          assertActiveScope(parsed.expectedGeneration, parsed.targetWorkspaceId)
           const res = (await orca.host.call('terminal.focus', {
             terminalId: parsed.terminalId
           })) as { focused?: boolean } | null
@@ -736,13 +742,19 @@ export async function createWorkerRuntime(
           } as never)) as { terminalId?: string; started?: boolean } | null
           let focused = false
           if (res?.terminalId) {
-            try {
-              const focusRes = (await orca.host.call('terminal.focus', {
-                terminalId: res.terminalId
-              })) as { focused?: boolean } | null
-              focused = Boolean(focusRes?.focused)
-            } catch {
-              // Best-effort focus after resume.
+            const live = bus.getScope()
+            if (
+              live.generation === parsed.expectedGeneration &&
+              live.workspaceId === parsed.targetWorkspaceId
+            ) {
+              try {
+                const focusRes = (await orca.host.call('terminal.focus', {
+                  terminalId: res.terminalId
+                })) as { focused?: boolean } | null
+                focused = Boolean(focusRes?.focused)
+              } catch {
+                // Best-effort focus after resume.
+              }
             }
           }
           const out: ActionResumeSessionResult = {
@@ -753,6 +765,9 @@ export async function createWorkerRuntime(
           }
           return out as unknown as JsonValue
         } catch (err) {
+          if ((err as { code?: string })?.code === 'conflict') {
+            throw err
+          }
           const out: ActionResumeSessionResult = {
             ok: false,
             error: safeTruncateErrorMessage(err)
@@ -801,6 +816,7 @@ export async function createWorkerRuntime(
                 )
               : undefined
             if (running?.terminalId) {
+              assertActiveScope(parsed.expectedGeneration, parsed.targetWorkspaceId)
               let focused = false
               try {
                 const focusRes = (await orca.host.call('terminal.focus', {
@@ -820,9 +836,15 @@ export async function createWorkerRuntime(
               }
               return out as unknown as JsonValue
             }
-          } catch {
+          } catch (lookupErr) {
+            if ((lookupErr as { code?: string })?.code === 'conflict') {
+              throw lookupErr
+            }
             // Proceed to create if agent list lookup is unavailable.
           }
+
+          // Re-verify active scope immediately before the first mutating side effect (workspace.create).
+          assertActiveScope(parsed.expectedGeneration, parsed.targetWorkspaceId)
 
           const createParams: {
             projectId: string
@@ -870,13 +892,17 @@ export async function createWorkerRuntime(
             }
             let focused = false
             if (resumed.terminalId) {
-              try {
-                const focusRes = (await orca.host.call('terminal.focus', {
-                  terminalId: resumed.terminalId
-                })) as { focused?: boolean } | null
-                focused = Boolean(focusRes?.focused)
-              } catch {
-                // Best-effort focus.
+              const liveWsId = bus.getScope().workspaceId
+              // Only focus if the user is still on the newly created or originating workspace.
+              if (liveWsId === createdWorkspaceId || liveWsId === parsed.targetWorkspaceId) {
+                try {
+                  const focusRes = (await orca.host.call('terminal.focus', {
+                    terminalId: resumed.terminalId
+                  })) as { focused?: boolean } | null
+                  focused = Boolean(focusRes?.focused)
+                } catch {
+                  // Best-effort focus.
+                }
               }
             }
             const out: ActionResumeInWorktreeResult = {
@@ -898,6 +924,9 @@ export async function createWorkerRuntime(
             return out as unknown as JsonValue
           }
         } catch (err) {
+          if ((err as { code?: string })?.code === 'conflict') {
+            throw err
+          }
           const out: ActionResumeInWorktreeResult = {
             ok: false,
             status: 'failed',
@@ -928,6 +957,9 @@ export async function createWorkerRuntime(
           }
           return out as unknown as JsonValue
         } catch (err) {
+          if ((err as { code?: string })?.code === 'conflict') {
+            throw err
+          }
           const out: ActionRunCommandResult = {
             ok: false,
             error: safeTruncateErrorMessage(err)

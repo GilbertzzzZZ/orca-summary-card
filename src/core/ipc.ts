@@ -281,8 +281,11 @@ export function parseRunCommandRequest(raw: unknown): ActionRunCommandRequest | 
   if (expectedGeneration === null) {
     return null
   }
+  if (!('targetWorkspaceId' in rec) || rec.targetWorkspaceId === undefined) {
+    return null
+  }
   let targetWorkspaceId: string | null = null
-  if (rec.targetWorkspaceId !== null && rec.targetWorkspaceId !== undefined) {
+  if (rec.targetWorkspaceId !== null) {
     const parsedWs = parseBoundedId(rec.targetWorkspaceId, 512)
     if (!parsedWs) {
       return null

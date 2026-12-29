@@ -2215,4 +2215,79 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.equal(feedbackBadge.getAttribute('data-feedback'), 'partial-workspace-created')
     assert.match(feedbackBadge.textContent, /agent failed to start/)
   })
+
+  it('unlocks buttons and renders feedback on the latest DOM when a poll re-renders during an in-flight resume action', async () => {
+    const doc = makeFakeDocument()
+    const container = new FakeElement('div')
+    const view = createTasksAndThreadsView(doc)
+
+    let resolveAction: ((res: { ok: boolean; status: 'failed'; error: string }) => void) | undefined
+    const helpers: Parameters<typeof view.render>[2] = {
+      openExternal: async () => ({ opened: true }),
+      requestRefresh: async () => {},
+      getStorage: async () => null,
+      setStorage: async () => {},
+      resumeInNewWorktree: async () =>
+        new Promise((resolve) => {
+          resolveAction = resolve
+        })
+    }
+
+    const makeSnap = (version: number): BlockSnapshot<TasksAndThreadsData> => ({
+      blockId: 'tasks-and-threads',
+      status: 'ready',
+      scopeKey: 'local::ws-1::lead',
+      generation: 1,
+      version,
+      updatedAt: 1000 + version * 1000,
+      data: {
+        currentTask: null,
+        sideChats: null,
+        threadTree: {
+          depth: 1,
+          truncated: false,
+          ancestors: [],
+          current: {
+            sessionId: 'lead',
+            title: 'Lead',
+            state: 'working',
+            kind: 'session',
+            isCurrent: true,
+            children: [
+              {
+                sessionId: 'child-1',
+                resumeSessionId: 'native-child-1',
+                agent: 'codex',
+                canResume: true,
+                title: 'Child',
+                state: 'working',
+                kind: 'session',
+                isCurrent: false,
+                children: []
+              }
+            ]
+          }
+        }
+      }
+    })
+
+    view.render(container as unknown as HTMLElement, makeSnap(1), helpers)
+    const btn1 = container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')!
+    btn1.click()
+
+    // Simulate a poll re-rendering the same scopeKey while the action is still in flight.
+    view.render(container as unknown as HTMLElement, makeSnap(2), helpers)
+    const btn2WhileBusy = container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')!
+    assert.equal(btn2WhileBusy.getAttribute('disabled'), 'true')
+
+    // Action settles with failure -> latest rendered DOM unlocks button and surfaces feedback badge.
+    resolveAction!({ ok: false, status: 'failed', error: 'Worktree denied' })
+    await new Promise((r) => setTimeout(r, 10))
+
+    const btn2After = container.findOne((el) => el.getAttribute('data-action') === 'resume-worktree')!
+    assert.equal(btn2After.getAttribute('disabled'), null)
+    const feedback = container.findOne((el) => el.className === 'sc-tree-action-feedback')
+    assert.ok(feedback)
+    assert.equal(feedback.textContent, 'Worktree denied')
+  })
 })

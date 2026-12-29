@@ -94,12 +94,15 @@ export function createMachineCollector(
 
   let chipInfoLoaded = false
   let cachedChipInfo: HostChipInfo | null = null
+  let chipInfoInFlight: Promise<HostChipInfo | null> | null = null
+  let lifecycleEpoch = 0
 
   let cachedResult: BlockCollectResult<MachineBlockData> | null = null
   let cachedSampledAt: number | null = null
   let cachedHostIdentityKey: string | null = null
   let cachedVolumeKey: string | null = null
   let lastSeenHostIdentityKey: string | null = null
+  let lastHistoryVolumeKey: string | null = null
 
   const historyTimestamps: number[] = []
   const historyCpu: Array<number | null> = []
@@ -107,7 +110,14 @@ export function createMachineCollector(
   const historyMemory: Array<number | null> = []
   const historyDisk: Array<number | null> = []
 
-  const pushHistoryPoint = (data: MachineBlockData): void => {
+  const pushHistoryPoint = (data: MachineBlockData, volumeKey: string): void => {
+    if (lastHistoryVolumeKey !== null && lastHistoryVolumeKey !== volumeKey) {
+      for (let i = 0; i < historyDisk.length; i += 1) {
+        historyDisk[i] = null
+      }
+    }
+    lastHistoryVolumeKey = volumeKey
+
     historyTimestamps.push(data.sampledAt)
     historyCpu.push(data.cpu.available ? data.cpu.percent : null)
     historyGpu.push(data.gpu.available ? data.gpu.percent : null)
@@ -131,34 +141,52 @@ export function createMachineCollector(
     windowMinutes
   })
 
-  const ensureChipInfo = async (signal?: AbortSignal): Promise<HostChipInfo | null> => {
+  // Decoupled from per-collect AbortSignal so rapid scope switches during startup
+  // cannot abort sysctl/ioreg and permanently poison the static chip info cache.
+  const ensureChipInfo = async (): Promise<HostChipInfo | null> => {
     if (chipInfoLoaded) {
       return cachedChipInfo
     }
-    if (options.readChipInfo) {
-      try {
-        cachedChipInfo = await options.readChipInfo()
-      } catch {
-        cachedChipInfo = null
+    if (chipInfoInFlight) {
+      return chipInfoInFlight
+    }
+    const epoch = lifecycleEpoch
+    const probe = (async (): Promise<HostChipInfo | null> => {
+      if (options.readChipInfo) {
+        const info = await options.readChipInfo()
+        if (epoch === lifecycleEpoch) {
+          cachedChipInfo = info
+          chipInfoLoaded = true
+        }
+        return info
       }
-      chipInfoLoaded = true
-      return cachedChipInfo
-    }
-    if (options.sampleVitals && !options.deps?.runCommand) {
-      chipInfoLoaded = true
-      cachedChipInfo = null
-      return null
-    }
-    try {
-      cachedChipInfo = await readStaticHostChipInfo(options.deps, {
-        timeoutMs: commandTimeoutMs,
-        signal
+      if (options.sampleVitals && !options.deps?.runCommand) {
+        if (epoch === lifecycleEpoch) {
+          cachedChipInfo = null
+          chipInfoLoaded = true
+        }
+        return null
+      }
+      const info = await readStaticHostChipInfo(options.deps, {
+        timeoutMs: commandTimeoutMs
       })
+      if (epoch === lifecycleEpoch) {
+        cachedChipInfo = info
+        chipInfoLoaded = true
+      }
+      return info
+    })()
+
+    chipInfoInFlight = probe
+    try {
+      return await probe
     } catch {
-      cachedChipInfo = null
+      return null
+    } finally {
+      if (chipInfoInFlight === probe) {
+        chipInfoInFlight = null
+      }
     }
-    chipInfoLoaded = true
-    return cachedChipInfo
   }
 
   // Prime a real host baseline at collector creation when using live os.cpus(),
@@ -222,11 +250,13 @@ export function createMachineCollector(
         currentTime >= cachedSampledAt &&
         currentTime - cachedSampledAt < pollIntervalMs
 
+      if (ctx.signal.aborted) {
+        return { status: 'hidden', data: null }
+      }
+
       if (!ctx.manual && cacheFresh && cachedResult) {
         return cachedResult
       }
-
-      lastSeenHostIdentityKey = hostIdentityKey
 
       // Expire stale CPU baselines (e.g. after panel sleep/wake) so post-wake
       // CPU readings never reflect long-dormant averages.
@@ -239,7 +269,7 @@ export function createMachineCollector(
       const cpuBaselineWarming = activePrevCpuSample === null
 
       const [chip, sample] = await Promise.all([
-        ensureChipInfo(ctx.signal),
+        ensureChipInfo(),
         sampleVitals({
           targetPath,
           signal: ctx.signal,
@@ -247,6 +277,9 @@ export function createMachineCollector(
           lastValidCpuMetric,
           minCpuElapsedMs,
           onCpuSample: (next) => {
+            if (ctx.signal.aborted) {
+              return
+            }
             prevCpuSample = next
             prevCpuSampledAt = next.sampledAt ?? now()
           },
@@ -254,6 +287,13 @@ export function createMachineCollector(
           deps: effectiveDeps
         })
       ])
+
+      // Never commit cache, CPU baseline, or history points from an aborted sample.
+      if (ctx.signal.aborted) {
+        return { status: 'hidden', data: null }
+      }
+
+      lastSeenHostIdentityKey = hostIdentityKey
 
       if (!sample.cpuTooShort && sample.cpuSample) {
         prevCpuSample = sample.cpuSample
@@ -280,7 +320,7 @@ export function createMachineCollector(
         sampledAt: sample.sampledAt
       }
 
-      pushHistoryPoint(baseData)
+      pushHistoryPoint(baseData, volumeKey)
       const dataWithHistory: MachineBlockData = {
         ...baseData,
         history: snapshotHistory()
@@ -323,24 +363,30 @@ export function createMachineCollector(
         }
       }
 
-      cachedResult = result
-      cachedSampledAt = sample.sampledAt
-      cachedHostIdentityKey = hostIdentityKey
-      cachedVolumeKey = volumeKey
+      // Only reuse healthy snapshots from the 8s cache so transient degraded/error states recover immediately.
+      if (result.status === 'ready') {
+        cachedResult = result
+        cachedSampledAt = sample.sampledAt
+        cachedHostIdentityKey = hostIdentityKey
+        cachedVolumeKey = volumeKey
+      }
       return result
     },
 
     dispose(): void {
+      lifecycleEpoch += 1
       prevCpuSample = null
       prevCpuSampledAt = null
       lastValidCpuMetric = null
       chipInfoLoaded = false
       cachedChipInfo = null
+      chipInfoInFlight = null
       cachedResult = null
       cachedSampledAt = null
       cachedHostIdentityKey = null
       cachedVolumeKey = null
       lastSeenHostIdentityKey = null
+      lastHistoryVolumeKey = null
       historyTimestamps.length = 0
       historyCpu.length = 0
       historyGpu.length = 0
