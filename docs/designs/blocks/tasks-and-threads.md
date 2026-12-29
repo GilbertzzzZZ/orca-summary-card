@@ -21,8 +21,11 @@ status: active
   - Orca 原生 `/btw` 与 `/side` 底层统一走 Fork 建会话流程（带 `forkedFrom` 来源）；所有同工作区 Fork 对话统一带 `Fork` 标签直接挂在来源父线程之下。
   - 同工作区内彼此独立的根对话直接并列展示为 L1 根节点，按打开状态与 `journal_chat_state.last_activity_at`（`last active`）倒序排列。
 - **严格限定当前工作区内（不混入工作区层级）**：仅展示当前工作区内线程之间的派发（`orchestration.db`）、分叉（`forkedFrom`）与会话内子代理关系；跨工作区边界即停止向上或向下延伸。
-- **状态与交互严格对齐 Orca 原生语言**：
-  - 当前 thread 使用与状态同色的折线箭头（`chevron-right`）与 `(Now)` 高亮定位，其余节点使用状态圆点；状态词（`Working` / `Waiting` / `Done`）严格直通 Orca 原生 `agents.list`，不做人造 `Waiting` 覆写。
+- **单一职责的视觉语言（方案 A）与原生状态直通**：
+  - **左侧彩色圆点表示状态（全部节点统一，含当前页）**：工作蓝点带轻微外环（`Working`）、等待琥珀点（`Waiting`）、完成绿点（`Done`）、未知灰点，悬停圆点显示状态名称；不再用难看的箭头图标替代当前页圆点，也不在右侧堆砌冗余的 `(Now)`、`Done`、`Working` 文字。
+  - **整行高亮 + 左侧 `2px` 竖条表示当前页**：当前聚焦页用整行柔和圆角底色、`2px` 左侧主色竖条与加粗标题明确标识，右侧仅保留悬停显现的恢复操作图标，大幅释放标题可读宽度。
+  - **全宽内部分割线与垂直居中**：`Thread Tree` 与 `Current Task` 之间采用全宽淡化内部分割线（两端无缝贯通，无 12 px 断裂），`Current Task` 收起态在上下两条横线之间严格垂直居中（上下留白均为 10 px）。
+  - 状态词严格直通 Orca 原生 `agents.list`，不做人造 `Waiting` 覆写。
   - **像素居中树线**：竖向主干按半线宽精准居中于父节点 14 px 标记槽正下方并向上收紧间距，横向分支臂无拐角叠色、垂直居中衔接 28 px 固定单行高度（可点击长标题强制单行省略防撑高换行）。
   - **点击跳转与行尾功能按钮**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转；行尾图标按钮与 Orca 原生命名一致，分别为 `Resume in New Terminal`（调用 `agent.resume` 在当前工作区新终端恢复）与 `Resume in New Worktree`（前置检查运行状态后调用 `workspace.create` + `agent.resume` 在新 worktree 终端中恢复）。
   - **子项折叠与排序规则**：以页面是否仍打开（`agent_session_tabs` 索引、活动终端 `terminalId` 或 `isCurrent` 当前页）决定默认显隐；仍打开的线程及其祖先路径默认展开，已关闭且无打开后代的节点归入底部 `Show N closed` / `Hide closed` 折叠区；同级按 `last_activity_at` 倒序排列。

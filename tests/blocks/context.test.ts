@@ -1119,10 +1119,8 @@ describe('Block 1: Context', () => {
       fakeContainer.findAll((el) => el.className === 'sc-ctx-usage-text')[0]?.textContent,
       '145.6k / 700k (21%)'
     )
-    assert.equal(
-      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
-      'Free 74.5%'
-    )
+    // Collapsed state keeps sleek 2-line layout (no redundant summary row underneath bar).
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-summary').length, 0)
     // Auto-compact marker positioned at 665k / 700k = 95%.
     const marker = fakeContainer.findAll((el) => el.getAttribute('data-meter-part') === 'marker')[0]
     assert.ok(marker)
@@ -1178,10 +1176,7 @@ describe('Block 1: Context', () => {
       fakeContainer.findAll((el) => el.className === 'sc-ctx-usage-text')[0]?.textContent,
       '574k / 700k (82%)'
     )
-    assert.equal(
-      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
-      'Free 18%'
-    )
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-summary').length, 0)
     // Expanded breakdown stayed open and updated in place.
     const updatedRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
     assert.equal(updatedRows[0]?.textContent, 'Free space18%')
@@ -1224,10 +1219,7 @@ describe('Block 1: Context', () => {
     view.render(container, { ...makeSnapshot(codexData), scopeKey: 'local::ws::codex', version: 4 }, helpers)
     assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-breakdown').length, 0)
     assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-model')[0]?.textContent, 'codex · Medium')
-    assert.equal(
-      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
-      'Used 62k · Free 84.5% · Duration 2.4s'
-    )
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-summary').length, 0)
     fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
     const codexRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
     assert.deepEqual(
@@ -1261,10 +1253,7 @@ describe('Block 1: Context', () => {
     }
     view.render(container, { ...makeSnapshot(agData), scopeKey: 'local::ws::ag', version: 5 }, helpers)
     assert.equal(fakeContainer.findAll((el) => el.tagName === 'IMG').length, 0)
-    assert.equal(
-      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
-      'Input 100k · Output 5k · Cache 55k'
-    )
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-summary').length, 0)
     fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
     const agRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
     assert.deepEqual(
@@ -1451,9 +1440,7 @@ describe('Block 1: Context', () => {
       },
       helpers
     )
-    const agZeroSummary = fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent ?? ''
-    assert.equal(agZeroSummary, 'Used 80k · Free 60% · Duration 4.5s')
-    assert.doesNotMatch(agZeroSummary, /Output 0|Cache 0/)
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-summary').length, 0)
     fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
     const agZeroRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
     assert.deepEqual(
@@ -1471,9 +1458,7 @@ describe('Block 1: Context', () => {
       },
       helpers
     )
-    const codexZeroSummary = fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent ?? ''
-    assert.equal(codexZeroSummary, 'Used 50k · Free 75% · Duration 3.2s')
-    assert.doesNotMatch(codexZeroSummary, /Output 0|Cache 0/)
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-summary').length, 0)
     fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
     assert.deepEqual(
       fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row')).map((r) => r.getAttribute('data-metric-key')),
@@ -1510,10 +1495,7 @@ describe('Block 1: Context', () => {
       { ...makeSnapshot(partialSplit), scopeKey: 'local::ws::partial', version: 3 },
       helpers
     )
-    assert.equal(
-      fakeContainer.findAll((el) => el.className === 'sc-ctx-summary-text')[0]?.textContent,
-      'Input 40k · Output 2k · Duration 1.5s'
-    )
+    assert.equal(fakeContainer.findAll((el) => el.className === 'sc-ctx-summary').length, 0)
     fakeContainer.findAll((el) => el.className === 'sc-ctx-head')[0]?.click()
     assert.deepEqual(
       fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row')).map((r) => r.getAttribute('data-metric-key')),

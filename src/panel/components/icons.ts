@@ -1,7 +1,9 @@
 /**
- * Lightweight Lucide-style 16x16 stroke SVG icons and 14-provider colored native-style brand SVGs.
+ * Lightweight Lucide-style 16x16 stroke SVG icons and 14-provider native Orca brand icons.
  * Strictly browser-safe (zero Node built-ins, zero innerHTML, zero emoji, zero external URLs).
  */
+
+import { PROVIDER_RASTER_DATA_URIS } from './provider-icon-data.ts'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -42,31 +44,14 @@ export type UiIconName =
   | 'clock'
 
 interface SvgNodeSpec {
-  readonly tag: 'path' | 'circle' | 'rect' | 'line' | 'polyline'
+  readonly tag: 'path' | 'circle' | 'rect' | 'line' | 'polyline' | 'image'
   readonly attrs: Readonly<Record<string, string>>
 }
 
-interface SvgGradientStopSpec {
-  readonly offset: string
-  readonly color: string
-  readonly opacity?: string
-}
-
-interface SvgLinearGradientSpec {
-  readonly key: string
-  readonly x1: string
-  readonly y1: string
-  readonly x2: string
-  readonly y2: string
-  readonly stops: readonly SvgGradientStopSpec[]
-}
-
-interface ProviderIconSpec {
-  readonly gradients?: readonly SvgLinearGradientSpec[]
+interface ProviderVectorIconSpec {
+  readonly viewBox: string
   readonly nodes: readonly SvgNodeSpec[]
 }
-
-let nextGradientSeq = 0
 
 const UI_ICON_SPECS: Readonly<Record<UiIconName, readonly SvgNodeSpec[]>> = {
   'issue-open': [
@@ -249,292 +234,99 @@ const UI_ICON_FALLBACK: Readonly<Record<UiIconName, string>> = {
   clock: 't'
 }
 
-const CODEX_LOBE_D = 'M6.58 8.82L6.58 5.15A2.05 2.05 0 0 1 9.76 5.35'
-const CODEX_NODES: readonly SvgNodeSpec[] = [0, 60, 120, 180, 240, 300].map((deg) => ({
-  tag: 'path',
-  attrs: {
-    d: CODEX_LOBE_D,
-    transform: deg === 0 ? '' : `rotate(${deg} 8 8)`,
-    fill: 'none',
-    stroke: 'currentColor',
-    'stroke-width': '1.25',
-    'stroke-linecap': 'round',
-    'stroke-linejoin': 'round'
-  }
-}))
-
-const PROVIDER_ICON_SPECS: Readonly<Record<string, ProviderIconSpec>> = {
-  // Smooth Google 4-color gradient arch mark (matches native Antigravity icon)
-  antigravity: {
-    gradients: [
-      {
-        key: 'ag',
-        x1: '10%',
-        y1: '70%',
-        x2: '92%',
-        y2: '55%',
-        stops: [
-          { offset: '0%', color: '#EA4335' },
-          { offset: '32%', color: '#FBBC04' },
-          { offset: '64%', color: '#34A853' },
-          { offset: '100%', color: '#4285F4' }
-        ]
-      }
-    ],
-    nodes: [
-      {
-        tag: 'path',
-        attrs: {
-          d: 'M8 2.2C6.2 2.2 4.2 6.8 1.9 12.2C1.55 13.05 2.35 13.75 3.15 13.2C5.1 11.85 6.25 9.7 8 9.7C9.75 9.7 10.9 11.85 12.85 13.2C13.65 13.75 14.45 13.05 14.1 12.2C11.8 6.8 9.8 2.2 8 2.2Z',
-          fill: 'url(#@ag)'
-        }
-      }
-    ]
-  },
-
-  // Anthropic terracotta orange (#D97757) 8-ray starburst spark
+// Exact native vector SVGs matching Orca's AgentIcon component.
+const PROVIDER_VECTOR_SPECS: Readonly<Record<string, ProviderVectorIconSpec>> = {
+  // Official Anthropic Claude starburst (#D97757, 24x24)
   claude: {
-    nodes: [
-      { tag: 'rect', attrs: { x: '6.95', y: '1.6', width: '2.1', height: '12.8', rx: '1.05', fill: '#D97757' } },
-      { tag: 'rect', attrs: { x: '1.6', y: '6.95', width: '12.8', height: '2.1', rx: '1.05', fill: '#D97757' } },
-      { tag: 'rect', attrs: { x: '6.95', y: '2', width: '2.1', height: '12', rx: '1.05', transform: 'rotate(45 8 8)', fill: '#D97757' } },
-      { tag: 'rect', attrs: { x: '6.95', y: '2', width: '2.1', height: '12', rx: '1.05', transform: 'rotate(-45 8 8)', fill: '#D97757' } },
-      { tag: 'circle', attrs: { cx: '8', cy: '8', r: '2.35', fill: '#D97757' } }
-    ]
-  },
-
-  // Google Gemini blue-to-violet gradient 4-point sparkle star
-  gemini: {
-    gradients: [
-      {
-        key: 'gem',
-        x1: '15%',
-        y1: '15%',
-        x2: '85%',
-        y2: '85%',
-        stops: [
-          { offset: '0%', color: '#4285F4' },
-          { offset: '55%', color: '#7B6FE6' },
-          { offset: '100%', color: '#9B72CB' }
-        ]
-      }
-    ],
+    viewBox: '0 0 24 24',
     nodes: [
       {
         tag: 'path',
         attrs: {
-          d: 'M8 1.2C8.4 5.2 10.8 7.6 14.8 8C10.8 8.4 8.4 10.8 8 14.8C7.6 10.8 5.2 8.4 1.2 8C5.2 7.6 7.6 5.2 8 1.2Z',
-          fill: 'url(#@gem)'
+          d: 'M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z',
+          fill: '#D97757',
+          'fill-rule': 'nonzero'
         }
       }
     ]
   },
 
-  // OpenAI/Codex crisp geometric interlocking knot (adaptive currentColor for light/dark themes)
+  // Official OpenAI / Codex blossom (adaptive currentColor, 24x24)
   codex: {
-    nodes: CODEX_NODES
-  },
-
-  // DeepSeek blue (#4D6BFE) whale mark
-  deepseek: {
+    viewBox: '0 0 24 24',
     nodes: [
       {
         tag: 'path',
         attrs: {
-          d: 'M14.3 7.6c-.1-2-1.7-3.4-4-3.7-1.9-.2-3.4.5-4.6 1.8-.9 1-1.6 1.5-2.4 1.2-.5-.2-.7-.8-.8-1.5-.1-.4-.5-.5-.8-.2-.7.8-.7 2.2.1 3.3-.6.6-.7 1.4-.3 2.1.3.4.8.4 1.1 0 .3-.3.6-.5 1-.4 1.2 1.8 3.2 2.7 5.6 2.5 3.1-.3 5.2-2.2 5.1-5.1Z',
-          fill: '#4D6BFE'
-        }
-      },
-      {
-        tag: 'circle',
-        attrs: {
-          cx: '11.4',
-          cy: '7.4',
-          r: '0.85',
-          fill: '#FFFFFF'
+          d: 'M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z',
+          fill: 'currentColor',
+          'fill-rule': 'evenodd'
         }
       }
     ]
   },
 
-  // Mistral Vibe stacked signature bars (#FFD800, #FF8205, #F54E42)
-  mistralVibe: {
-    nodes: [
-      { tag: 'rect', attrs: { x: '2', y: '2.5', width: '2.4', height: '2.2', fill: '#FFD800' } },
-      { tag: 'rect', attrs: { x: '11.6', y: '2.5', width: '2.4', height: '2.2', fill: '#FFD800' } },
-      { tag: 'rect', attrs: { x: '2', y: '4.7', width: '4.8', height: '2.2', fill: '#FFAF00' } },
-      { tag: 'rect', attrs: { x: '9.2', y: '4.7', width: '4.8', height: '2.2', fill: '#FFAF00' } },
-      { tag: 'rect', attrs: { x: '2', y: '6.9', width: '12', height: '2.2', fill: '#FF8205' } },
-      { tag: 'rect', attrs: { x: '2', y: '9.1', width: '2.4', height: '2.2', fill: '#FA5818' } },
-      { tag: 'rect', attrs: { x: '6.8', y: '9.1', width: '2.4', height: '2.2', fill: '#FA5818' } },
-      { tag: 'rect', attrs: { x: '11.6', y: '9.1', width: '2.4', height: '2.2', fill: '#FA5818' } },
-      { tag: 'rect', attrs: { x: '2', y: '11.3', width: '2.4', height: '2.2', fill: '#F54E42' } },
-      { tag: 'rect', attrs: { x: '6.8', y: '11.3', width: '2.4', height: '2.2', fill: '#F54E42' } },
-      { tag: 'rect', attrs: { x: '11.6', y: '11.3', width: '2.4', height: '2.2', fill: '#F54E42' } }
-    ]
-  },
-
-  // GitHub Copilot adaptive visor mark
+  // Official GitHub Copilot Octicon (adaptive currentColor, 16x16)
   copilot: {
+    viewBox: '0 0 16 16',
     nodes: [
       {
         tag: 'path',
         attrs: {
-          d: 'M8 2.4c-2.6 0-4.4 1.6-4.7 3.9H2.2a1 1 0 0 0-1 1v2.2a1 1 0 0 0 1 1h.8c.7 2 2.7 3.1 5 3.1s4.3-1.1 5-3.1h.8a1 1 0 0 0 1-1V7.3a1 1 0 0 0-1-1h-1.1C12.4 4 10.6 2.4 8 2.4Zm0 1.5c1.7 0 2.9 1.1 3.1 2.4H4.9C5.1 5 6.3 3.9 8 3.9Zm-2 4.3a.9.9 0 0 1 .9.9v1.1a.9.9 0 0 1-1.8 0V9.1a.9.9 0 0 1 .9-.9Zm4 0a.9.9 0 0 1 .9.9v1.1a.9.9 0 0 1-1.8 0V9.1a.9.9 0 0 1 .9-.9Z',
-          fill: 'currentColor'
-        }
-      }
-    ]
-  },
-
-  // Cursor isometric faceted cube (adaptive currentColor shading)
-  cursor: {
-    nodes: [
-      { tag: 'path', attrs: { d: 'M8 1.5L13.8 4.8L8 8.1L2.2 4.8Z', fill: 'currentColor', 'fill-opacity': '0.96' } },
-      { tag: 'path', attrs: { d: 'M2.2 4.8L8 8.1V14.5L2.2 11.2Z', fill: 'currentColor', 'fill-opacity': '0.58' } },
-      { tag: 'path', attrs: { d: 'M13.8 4.8L8 8.1V14.5L13.8 11.2Z', fill: 'currentColor', 'fill-opacity': '0.32' } }
-    ]
-  },
-
-  // OpenCode Go emerald code brackets
-  opencodeGo: {
-    nodes: [
-      {
-        tag: 'path',
-        attrs: {
-          d: 'M5.6 4.4L2.2 8l3.4 3.6M10.4 4.4L13.8 8l-3.4 3.6M9.2 3.4L6.8 12.6',
-          fill: 'none',
-          stroke: '#10B981',
-          'stroke-width': '1.65',
-          'stroke-linecap': 'round',
-          'stroke-linejoin': 'round'
-        }
-      }
-    ]
-  },
-
-  // Kimi adaptive bold K with signature blue accent dot
-  kimi: {
-    nodes: [
-      {
-        tag: 'path',
-        attrs: {
-          d: 'M3.2 2.8h2.2v4.3l4.1-4.3h2.8L7.6 7.7l5 5.5H9.7L5.4 8.4v4.8H3.2Z',
+          d: 'M7.998 15.035c-4.562 0-7.873-2.914-7.998-3.749V9.338c.085-.628.677-1.686 1.588-2.065.013-.07.024-.143.036-.218.029-.183.06-.384.126-.612-.201-.508-.254-1.084-.254-1.656 0-.87.128-1.769.693-2.484.579-.733 1.494-1.124 2.724-1.261 1.206-.134 2.262.034 2.944.765.05.053.096.108.139.165.044-.057.094-.112.143-.165.682-.731 1.738-.899 2.944-.765 1.23.137 2.145.528 2.724 1.261.566.715.693 1.614.693 2.484 0 .572-.053 1.148-.254 1.656.066.228.098.429.126.612.012.076.024.148.037.218.924.385 1.522 1.471 1.591 2.095v1.872c0 .766-3.351 3.795-8.002 3.795Zm0-1.485c2.28 0 4.584-1.11 5.002-1.433V7.862l-.023-.116c-.49.21-1.075.291-1.727.291-1.146 0-2.059-.327-2.71-.991A3.222 3.222 0 0 1 8 6.303a3.24 3.24 0 0 1-.544.743c-.65.664-1.563.991-2.71.991-.652 0-1.236-.081-1.727-.291l-.023.116v4.255c.419.323 2.722 1.433 5.002 1.433ZM6.762 2.83c-.193-.206-.637-.413-1.682-.297-1.019.113-1.479.404-1.713.7-.247.312-.369.789-.369 1.554 0 .793.129 1.171.308 1.371.162.181.519.379 1.442.379.853 0 1.339-.235 1.638-.54.315-.322.527-.827.617-1.553.117-.935-.037-1.395-.241-1.614Zm4.155-.297c-1.044-.116-1.488.091-1.681.297-.204.219-.359.679-.242 1.614.091.726.303 1.231.618 1.553.299.305.784.54 1.638.54.922 0 1.28-.198 1.442-.379.179-.2.308-.578.308-1.371 0-.765-.123-1.242-.37-1.554-.233-.296-.693-.587-1.713-.7Z',
           fill: 'currentColor'
         }
       },
       {
-        tag: 'circle',
+        tag: 'path',
         attrs: {
-          cx: '12.9',
-          cy: '3.6',
-          r: '1.5',
-          fill: '#3B82F6'
+          d: 'M6.25 9.037a.75.75 0 0 1 .75.75v1.501a.75.75 0 0 1-1.5 0V9.787a.75.75 0 0 1 .75-.75Zm4.25.75v1.501a.75.75 0 0 1-1.5 0V9.787a.75.75 0 0 1 1.5 0Z',
+          fill: 'currentColor'
         }
       }
     ]
   },
 
-  // MiniMax magenta-to-coral gradient 5-bar wave M
-  minimax: {
-    gradients: [
-      {
-        key: 'mm',
-        x1: '0%',
-        y1: '50%',
-        x2: '100%',
-        y2: '50%',
-        stops: [
-          { offset: '0%', color: '#E2167E' },
-          { offset: '100%', color: '#FE603C' }
-        ]
-      }
-    ],
-    nodes: [
-      { tag: 'rect', attrs: { x: '1.6', y: '6.2', width: '1.8', height: '3.8', rx: '0.9', fill: 'url(#@mm)' } },
-      { tag: 'rect', attrs: { x: '4.4', y: '3.0', width: '1.8', height: '10.0', rx: '0.9', fill: 'url(#@mm)' } },
-      { tag: 'rect', attrs: { x: '7.1', y: '4.8', width: '1.8', height: '6.4', rx: '0.9', fill: 'url(#@mm)' } },
-      { tag: 'rect', attrs: { x: '9.8', y: '2.4', width: '1.8', height: '11.2', rx: '0.9', fill: 'url(#@mm)' } },
-      { tag: 'rect', attrs: { x: '12.6', y: '5.8', width: '1.8', height: '4.6', rx: '0.9', fill: 'url(#@mm)' } }
-    ]
-  },
-
-  // Grok bold diagonal-slash orbital ring (adaptive currentColor)
+  // Official xAI Grok mark (adaptive currentColor, 35x33)
   grok: {
+    viewBox: '0 0 35 33',
     nodes: [
       {
-        tag: 'circle',
+        tag: 'path',
         attrs: {
-          cx: '8',
-          cy: '8',
-          r: '5.2',
-          fill: 'none',
-          stroke: 'currentColor',
-          'stroke-width': '1.75'
+          d: 'M13.2371 21.0407L24.3186 12.8506C24.8619 12.4491 25.6384 12.6057 25.8973 13.2294C27.2597 16.5185 26.651 20.4712 23.9403 23.1851C21.2297 25.8989 17.4581 26.4941 14.0108 25.1386L10.2449 26.8843C15.6463 30.5806 22.2053 29.6665 26.304 25.5601C29.5551 22.3051 30.562 17.8683 29.6205 13.8673L29.629 13.8758C28.2637 7.99809 29.9647 5.64871 33.449 0.844576C33.5314 0.730667 33.6139 0.616757 33.6964 0.5L29.1113 5.09055V5.07631L13.2343 21.0436',
+          fill: 'currentColor'
         }
       },
       {
-        tag: 'line',
+        tag: 'path',
         attrs: {
-          x1: '2.6',
-          y1: '13.4',
-          x2: '13.4',
-          y2: '2.6',
-          stroke: 'currentColor',
-          'stroke-width': '1.9',
-          'stroke-linecap': 'round'
+          d: 'M10.9503 23.0313C7.07343 19.3235 7.74185 13.5853 11.0498 10.2763C13.4959 7.82722 17.5036 6.82767 21.0021 8.2971L24.7595 6.55998C24.0826 6.07017 23.215 5.54334 22.2195 5.17313C17.7198 3.31926 12.3326 4.24192 8.67479 7.90126C5.15635 11.4239 4.0499 16.8403 5.94992 21.4622C7.36924 24.9165 5.04257 27.3598 2.69884 29.826C1.86829 30.7002 1.0349 31.5745 0.36364 32.5L10.9474 23.0341',
+          fill: 'currentColor'
         }
       }
     ]
   },
 
-  // ZCode geometric Z ribbon (cyan-to-indigo gradient)
-  zcode: {
-    gradients: [
-      {
-        key: 'zc',
-        x1: '10%',
-        y1: '10%',
-        x2: '90%',
-        y2: '90%',
-        stops: [
-          { offset: '0%', color: '#38BDF8' },
-          { offset: '100%', color: '#6366F1' }
-        ]
-      }
-    ],
+  // Official OpenCode frame mark (adaptive currentColor, 512x512)
+  opencodeGo: {
+    viewBox: '0 0 512 512',
     nodes: [
       {
         tag: 'path',
         attrs: {
-          d: 'M2.6 3.2h10.8v2.2L6.6 10.6h6.8v2.2H2.6v-2.2l6.8-5.2H2.6Z',
-          fill: 'url(#@zc)'
+          d: 'M320 224V352H192V224H320Z',
+          fill: 'currentColor',
+          'fill-opacity': '0.28'
         }
-      }
-    ]
-  },
-
-  // Muse violet-to-pink flowing M-wave
-  muse: {
-    gradients: [
-      {
-        key: 'muse',
-        x1: '0%',
-        y1: '100%',
-        x2: '100%',
-        y2: '0%',
-        stops: [
-          { offset: '0%', color: '#8B5CF6' },
-          { offset: '100%', color: '#EC4899' }
-        ]
-      }
-    ],
-    nodes: [
+      },
       {
         tag: 'path',
         attrs: {
-          d: 'M2.2 12.2V3.8c0-.9 1.1-1.3 1.7-.7L8 7.2l4.1-4.1c.6-.6 1.7-.2 1.7.7v8.4h-2.1V6.8L8.8 9.7a1.1 1.1 0 0 1-1.6 0L4.3 6.8v5.4Z',
-          fill: 'url(#@muse)'
+          'fill-rule': 'evenodd',
+          'clip-rule': 'evenodd',
+          d: 'M384 416H128V96H384V416ZM320 160H192V352H320V160Z',
+          fill: 'currentColor'
         }
       }
     ]
@@ -597,17 +389,43 @@ function buildSvg(
   return svg
 }
 
-function resolveGradientRefs(value: string, idMap: ReadonlyMap<string, string>): string {
-  if (!value.includes('url(#@')) return value
-  return value.replace(/url\(#@([a-zA-Z0-9_-]+)\)/g, (match, key: string) => {
-    const id = idMap.get(key)
-    return id ? `url(#${id})` : match
+function buildProviderVectorSvg(
+  doc: Document,
+  spec: ProviderVectorIconSpec,
+  size: number,
+  className: string,
+  fallbackText: string,
+  providerKey: string
+): Element {
+  const dataAttr = { key: 'data-provider-icon', value: providerKey }
+  if (typeof doc.createElementNS !== 'function') {
+    return buildFallbackSpan(doc, className, fallbackText, dataAttr)
+  }
+
+  const svg = doc.createElementNS(SVG_NS, 'svg')
+  setAttrs(svg, {
+    class: className,
+    width: String(size),
+    height: String(size),
+    viewBox: spec.viewBox,
+    preserveAspectRatio: 'xMidYMid meet',
+    fill: 'none',
+    stroke: 'none',
+    'aria-hidden': 'true',
+    [dataAttr.key]: dataAttr.value
   })
+
+  for (const node of spec.nodes) {
+    const child = doc.createElementNS(SVG_NS, node.tag)
+    setAttrs(child, node.attrs)
+    svg.appendChild(child)
+  }
+  return svg
 }
 
-function buildProviderSvg(
+function buildProviderRasterSvg(
   doc: Document,
-  spec: ProviderIconSpec,
+  dataUri: string,
   size: number,
   className: string,
   fallbackText: string,
@@ -624,52 +442,23 @@ function buildProviderSvg(
     width: String(size),
     height: String(size),
     viewBox: '0 0 16 16',
+    preserveAspectRatio: 'xMidYMid meet',
     fill: 'none',
     stroke: 'none',
     'aria-hidden': 'true',
     [dataAttr.key]: dataAttr.value
   })
 
-  const idMap = new Map<string, string>()
-  if (spec.gradients && spec.gradients.length > 0) {
-    const defs = doc.createElementNS(SVG_NS, 'defs')
-    for (const grad of spec.gradients) {
-      nextGradientSeq += 1
-      const id = `sc-pgrad-${grad.key}-${nextGradientSeq}`
-      idMap.set(grad.key, id)
-
-      const gradEl = doc.createElementNS(SVG_NS, 'linearGradient')
-      setAttrs(gradEl, {
-        id,
-        x1: grad.x1,
-        y1: grad.y1,
-        x2: grad.x2,
-        y2: grad.y2
-      })
-      for (const stop of grad.stops) {
-        const stopEl = doc.createElementNS(SVG_NS, 'stop')
-        setAttrs(stopEl, {
-          offset: stop.offset,
-          'stop-color': stop.color,
-          ...(stop.opacity ? { 'stop-opacity': stop.opacity } : {})
-        })
-        gradEl.appendChild(stopEl)
-      }
-      defs.appendChild(gradEl)
-    }
-    svg.appendChild(defs)
-  }
-
-  for (const node of spec.nodes) {
-    const child = doc.createElementNS(SVG_NS, node.tag)
-    const attrs: Record<string, string> = {}
-    for (const [k, v] of Object.entries(node.attrs)) {
-      if (v === '') continue
-      attrs[k] = k === 'fill' || k === 'stroke' ? resolveGradientRefs(v, idMap) : v
-    }
-    setAttrs(child, attrs)
-    svg.appendChild(child)
-  }
+  const img = doc.createElementNS(SVG_NS, 'image')
+  setAttrs(img, {
+    href: dataUri,
+    x: '0',
+    y: '0',
+    width: '16',
+    height: '16',
+    preserveAspectRatio: 'xMidYMid meet'
+  })
+  svg.appendChild(img)
   return svg
 }
 
@@ -689,16 +478,20 @@ export function createUiIcon(
 export function createProviderIcon(
   doc: Document,
   providerKey: string,
-  size: number = 14,
+  size: number = 16,
   extraClass?: string
 ): Element {
   const className = extraClass
     ? `sc-icon sc-provider-icon sc-provider-${providerKey} ${extraClass}`
     : `sc-icon sc-provider-icon sc-provider-${providerKey}`
   const fallback = providerKey.slice(0, 1).toUpperCase() || 'P'
-  const spec = PROVIDER_ICON_SPECS[providerKey]
-  if (spec) {
-    return buildProviderSvg(doc, spec, size, className, fallback, providerKey)
+  const vectorSpec = PROVIDER_VECTOR_SPECS[providerKey]
+  if (vectorSpec) {
+    return buildProviderVectorSvg(doc, vectorSpec, size, className, fallback, providerKey)
+  }
+  const rasterUri = PROVIDER_RASTER_DATA_URIS[providerKey]
+  if (rasterUri) {
+    return buildProviderRasterSvg(doc, rasterUri, size, className, fallback, providerKey)
   }
   return buildSvg(doc, UI_ICON_SPECS.bot, size, className, fallback, {
     key: 'data-provider-icon',

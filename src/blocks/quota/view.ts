@@ -140,6 +140,7 @@ interface QuotaActiveRefs {
   modeBtn: HTMLElement | null
   badgeEl: HTMLElement | null
   accountEl: HTMLElement | null
+  accountTextEl: HTMLElement | null
   remoteEl: HTMLElement | null
   statusMsgEl: HTMLElement | null
   summaryTextEl: HTMLElement | null
@@ -415,9 +416,14 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
     if (refs.badgeEl) {
       refs.badgeEl.textContent = buildProviderBadgeText(nextProvider)
     }
-    if (refs.accountEl && nextProvider.accountLabel) {
-      refs.accountEl.setAttribute('title', nextProvider.accountLabel)
-      refs.accountEl.textContent = nextProvider.accountLabel
+    if (refs.accountEl && refs.accountTextEl && nextProvider.accountLabel) {
+      const revealed = refs.accountEl.getAttribute('data-revealed') === 'true'
+      refs.accountEl.setAttribute('data-account-label', nextProvider.accountLabel)
+      refs.accountEl.setAttribute(
+        'title',
+        revealed ? nextProvider.accountLabel : 'Click to reveal account'
+      )
+      refs.accountTextEl.textContent = nextProvider.accountLabel
     }
 
     if (nextProvider.status === 'error') {
@@ -476,6 +482,7 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
     refs.modeBtn = null
     refs.badgeEl = null
     refs.accountEl = null
+    refs.accountTextEl = null
     refs.remoteEl = null
     refs.statusMsgEl = null
     refs.summaryTextEl = null
@@ -595,7 +602,7 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
     const identity = doc.createElement('div')
     identity.className = 'sc-quota-identity'
 
-    identity.appendChild(createProviderIcon(doc, provider.providerKey, 14) as unknown as HTMLElement)
+    identity.appendChild(createProviderIcon(doc, provider.providerKey, 16) as unknown as HTMLElement)
 
     const badge = doc.createElement('span')
     badge.className = 'sc-quota-provider'
@@ -604,12 +611,38 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
     refs.badgeEl = badge
 
     if (provider.accountLabel) {
-      const accountEl = doc.createElement('span')
-      accountEl.className = 'sc-placeholder-meta sc-quota-account'
-      accountEl.setAttribute('title', provider.accountLabel)
-      accountEl.textContent = provider.accountLabel
-      identity.appendChild(accountEl)
-      refs.accountEl = accountEl
+      const accountBtn = doc.createElement('button')
+      accountBtn.className = 'sc-placeholder-meta sc-quota-account'
+      accountBtn.setAttribute('type', 'button')
+      accountBtn.setAttribute('data-revealed', 'false')
+      accountBtn.setAttribute('data-account-label', provider.accountLabel)
+      accountBtn.setAttribute('title', 'Click to reveal account')
+      accountBtn.setAttribute('aria-label', 'Click to reveal account')
+
+      const accountText = doc.createElement('span')
+      accountText.className = 'sc-quota-account-text'
+      accountText.textContent = provider.accountLabel
+      accountBtn.appendChild(accountText)
+
+      const revealAccount = (): void => {
+        const currentLabel = accountBtn.getAttribute('data-account-label') ?? provider.accountLabel ?? ''
+        accountBtn.setAttribute('data-revealed', 'true')
+        accountBtn.setAttribute('title', currentLabel)
+      }
+      const hideAccount = (): void => {
+        if (accountBtn.getAttribute('data-revealed') !== 'false') {
+          accountBtn.setAttribute('data-revealed', 'false')
+          accountBtn.setAttribute('title', 'Click to reveal account')
+        }
+      }
+
+      accountBtn.addEventListener('click', revealAccount)
+      accountBtn.addEventListener('mouseleave', hideAccount)
+      accountBtn.addEventListener('blur', hideAccount)
+
+      identity.appendChild(accountBtn)
+      refs.accountEl = accountBtn
+      refs.accountTextEl = accountText
     }
     header.appendChild(identity)
 
@@ -731,6 +764,7 @@ export function createQuotaView(options: QuotaViewOptions = {}): BlockView<Quota
         modeBtn: null,
         badgeEl: null,
         accountEl: null,
+        accountTextEl: null,
         remoteEl: null,
         statusMsgEl: null,
         summaryTextEl: null,

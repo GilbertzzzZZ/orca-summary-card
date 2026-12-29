@@ -59,6 +59,12 @@ export interface WorkspaceReposCollectorOptions {
     workspaceId: string,
     targets: readonly BranchPrTarget[]
   ) => void
+  readonly onBranchActivity?: (
+    workspaceId: string,
+    owner: string,
+    repo: string,
+    headRefName: string
+  ) => void
   readonly inspectGitHubSlug?: (
     repoPath: string,
     options?: { readonly signal?: AbortSignal }
@@ -192,6 +198,7 @@ export function createWorkspaceReposCollector(
     (options.discoverRepos ? () => true : (repo: DiscoveredRepo) => isDiscoveredRepoStillValid(repo))
   let discoveryCache: DiscoveryCacheEntry | null = null
   const slugCache = new Map<string, GitHubRepoSlug | null>()
+  const prevBranchAhead = new Map<string, { readonly branch: string; readonly ahead: number | null }>()
 
   const resolveRepoSlug = async (
     repoPath: string,
@@ -391,6 +398,30 @@ export function createWorkspaceReposCollector(
               repo: slug.repo,
               headRefName: pair.entry.branchFull
             })
+            if (options.onBranchActivity && !signal.aborted) {
+              const trackKey = `${scope.workspaceId}::${pair.repo.path}`
+              const prev = prevBranchAhead.get(trackKey)
+              const nextAhead = pair.entry.ahead
+              prevBranchAhead.set(trackKey, { branch: pair.entry.branchFull, ahead: nextAhead })
+              if (
+                prev &&
+                prev.branch === pair.entry.branchFull &&
+                prev.ahead !== null &&
+                nextAhead !== null &&
+                prev.ahead !== nextAhead
+              ) {
+                try {
+                  options.onBranchActivity(
+                    scope.workspaceId,
+                    slug.owner,
+                    slug.repo,
+                    pair.entry.branchFull
+                  )
+                } catch {
+                  // Activity hint failure must not break local Git status.
+                }
+              }
+            }
           }
         }
 
@@ -427,6 +458,7 @@ export function createWorkspaceReposCollector(
     dispose(): void {
       discoveryCache = null
       slugCache.clear()
+      prevBranchAhead.clear()
     }
   }
 }

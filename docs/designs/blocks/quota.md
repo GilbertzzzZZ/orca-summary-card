@@ -13,9 +13,9 @@ status: active
 ## 呈现内容与交互设计
 
 - **账号归属与精简脚注**：因官方 `agents.list` 仅返回 Agent 类型与会话标识而不含会话账户 ID，卡片头部标明 Provider 图标、名称与套餐及完整当前活跃账户标识；本机正常态不再在底部重复渲染多余的 `Local active account` 文字（仅在缓存过期 `Stale` 或远程降级时展示提示）。
-- **区块标题与彩色品牌图标（2026-12-29 调整）**：
+- **区块标题、原生比例 16×16 彩色图标与磨砂账号隐私保护（2026-12-29 调整）**：
   - 区块展示标题由 `Quota` 改为 **`AI Provider`**（内部 `blockId` 保持 `quota` 不变）。
-  - 左侧显示 **品牌配色彩色原生风格 Provider SVG Logo**（如 Antigravity 红黄绿蓝渐变拱形、Claude 陶土橙星芒、Gemini 蓝紫四角星、Codex/OpenAI 深浅主题自适应旋结等）+ `Provider · 套餐` + **完整账号标识**（不再截断邮箱 `@` 之后的部分；空间不足时仅通过 CSS 单行省略截断，悬停气泡显示完整账号），右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`）与带防抖手动刷新按钮，切换状态持久化至插件 `storage`。
+  - 左侧直接使用与 Orca 原生 `AgentIcon` 完全一致的 `16×16` 品牌图标（Claude、Codex、Copilot、Grok、OpenCode Go 采用官方原生矢量路径，Antigravity、Gemini、Cursor、DeepSeek、Kimi、MiniMax、Mistral Vibe、ZCode、Muse 采用内联 64×64 原生 PNG data URI，零外链请求）+ `Provider · 套餐` + **默认自然高斯模糊的无框账号文字**（无背景底框、无生硬裁切边缘，未点击不泄露原始邮箱提示；点击清晰显示并保持悬停可见，鼠标移开或失焦立即恢复模糊）；右侧提供「剩余 / 已用」模式切换按钮（`[Remaining]` / `[Used]`）与带防抖手动刷新按钮，切换状态持久化至插件 `storage`。
 - **统一单行紧凑横条样式（2026-12-29 调整）**：
   - 每条窗口以单行三列（固定标签列 + 弹性进度条列 + 定宽数值列）复用 `src/panel/components/meter-bar.ts`，与 `Host` 指标保持一致的左右对齐风格。
   - **窗口排序与大写规范**：固定将 `5H` 放在上方、`7D` 放在下方，周期标签统一大写（例如 `5H`、`7D`；多模型分组桶缩写同步大写，如 `Gemini 5H`、`Gemini 7D`、`Claude/GPT 5H`、`Claude/GPT 7D`，完整原名保留在 tooltip 与 `aria-label` 中）。

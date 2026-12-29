@@ -97,7 +97,11 @@ class FakeElement {
   }
 
   click(): void {
-    const list = this.listeners.get('click') ?? []
+    this.dispatch('click')
+  }
+
+  dispatch(event: string): void {
+    const list = this.listeners.get(event) ?? []
     for (const fn of list) {
       fn()
     }
@@ -838,16 +842,27 @@ describe('Block 5: Quota view', () => {
     view.render(root as unknown as HTMLElement, makeSnapshot(data), helpers)
     await Promise.resolve()
 
-    // Provider SVG icon and plain badge (no square brackets)
+    // Provider SVG icon (16x16 native proportion) and plain badge (no square brackets)
     const providerIcon = root.findOne((el) => el.getAttribute('data-provider-icon') === 'codex')
     assert.ok(providerIcon)
     assert.equal(providerIcon.tagName, 'SVG')
+    assert.equal(providerIcon.getAttribute('width'), '16')
+    assert.equal(providerIcon.getAttribute('height'), '16')
     assert.equal(providerIcon.getAttribute('stroke'), 'none')
     const badgeEl = root.findOne((el) => el.className === 'sc-quota-provider')
     assert.equal(badgeEl?.textContent, 'Codex · ProLite')
+    // Account label defaults to frosted-blur state without leaking raw email in title, reveals on click, and hides on mouseleave.
     const accountEl = root.findOne((el) => el.className.includes('sc-quota-account'))
-    assert.equal(accountEl?.textContent, 'user-c@example.com')
-    assert.equal(accountEl?.getAttribute('title'), 'user-c@example.com')
+    assert.ok(accountEl)
+    assert.equal(accountEl.getAttribute('data-revealed'), 'false')
+    assert.equal(accountEl.getAttribute('title'), 'Click to reveal account')
+    assert.equal(accountEl.textContent, 'user-c@example.com')
+    accountEl.click()
+    assert.equal(accountEl.getAttribute('data-revealed'), 'true')
+    assert.equal(accountEl.getAttribute('title'), 'user-c@example.com')
+    accountEl.dispatch('mouseleave')
+    assert.equal(accountEl.getAttribute('data-revealed'), 'false')
+    assert.equal(accountEl.getAttribute('title'), 'Click to reveal account')
 
     // Structured dual fixed-width right column
     const meterRow = root.findOne((el) => el.className.includes('sc-meter-row'))

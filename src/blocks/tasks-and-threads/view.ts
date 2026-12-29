@@ -63,7 +63,9 @@ function clearElement(el: HTMLElement): void {
 function renderStatusDot(doc: Document, state: SideChatState | 'unknown'): HTMLElement {
   const dot = doc.createElement('span')
   dot.className = `sc-dot sc-dot-${state}`
-  dot.setAttribute('aria-hidden', 'true')
+  dot.setAttribute('data-state', state)
+  dot.setAttribute('title', STATE_LABELS[state])
+  dot.setAttribute('aria-label', STATE_LABELS[state])
   return dot
 }
 
@@ -431,18 +433,7 @@ function renderTreeNode(
 
   const markerSlot = doc.createElement('span')
   markerSlot.className = 'sc-tree-marker-slot'
-  markerSlot.setAttribute('aria-hidden', 'true')
-  if (node.isCurrent) {
-    const currentMarker = doc.createElement('span')
-    currentMarker.className = `sc-tree-current-arrow sc-state-${node.state}`
-    currentMarker.setAttribute('data-state', node.state)
-    currentMarker.appendChild(
-      createUiIcon(doc, 'chevron-right', 13) as unknown as HTMLElement
-    )
-    markerSlot.appendChild(currentMarker)
-  } else {
-    markerSlot.appendChild(renderStatusDot(doc, node.state))
-  }
+  markerSlot.appendChild(renderStatusDot(doc, node.state))
   row.appendChild(markerSlot)
 
   appendTreeTitle(doc, row, node, runtime)
@@ -461,11 +452,6 @@ function renderTreeNode(
     forkBadge.appendChild(forkLabel)
     row.appendChild(forkBadge)
   }
-
-  const badgeEl = doc.createElement('span')
-  badgeEl.className = 'sc-tree-state'
-  badgeEl.textContent = node.isCurrent ? '(Now)' : STATE_LABELS[node.state]
-  row.appendChild(badgeEl)
 
   if (!node.isCurrent && node.canResume && node.agent && node.resumeSessionId) {
     row.appendChild(

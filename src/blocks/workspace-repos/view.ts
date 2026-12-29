@@ -339,10 +339,32 @@ function renderRepoEntry(
     prText.className = 'sc-wr-pr-label'
     prText.textContent = `PR #${pr.number}`
     prBtn.appendChild(prText)
-    prBtn.setAttribute(
-      'title',
-      pr.state ? `PR #${pr.number} (${pr.state})` : `Open PR #${pr.number}`
-    )
+
+    let ciLabel: string | null = null
+    if (pr.ciStatus) {
+      const ciIconName =
+        pr.ciStatus === 'OK'
+          ? 'check-circle'
+          : pr.ciStatus === 'FAIL'
+            ? 'x-circle'
+            : 'clock'
+      ciLabel =
+        pr.ciStatus === 'OK'
+          ? 'All checks passed'
+          : pr.ciStatus === 'FAIL'
+            ? 'Some checks failed'
+            : 'Checks running'
+      const ciSpan = doc.createElement('span')
+      ciSpan.className = `sc-wr-pr-ci sc-ip-ci-${pr.ciStatus.toLowerCase()}`
+      ciSpan.setAttribute('data-ci', pr.ciStatus)
+      ciSpan.appendChild(
+        createUiIcon(doc, ciIconName, 11, 'sc-wr-pr-ci-icon') as unknown as HTMLElement
+      )
+      prBtn.appendChild(ciSpan)
+    }
+
+    const basePrTip = pr.state ? `PR #${pr.number} (${pr.state})` : `Open PR #${pr.number}`
+    prBtn.setAttribute('title', ciLabel ? `${basePrTip} · ${ciLabel}` : basePrTip)
     prBtn.addEventListener('click', () => {
       // Call openExternal synchronously inside the user-gesture click stack.
       if (isSafeExternalUrl(pr.url)) {

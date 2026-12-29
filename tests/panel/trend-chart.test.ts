@@ -174,34 +174,26 @@ describe('Colored native-style provider SVGs and bar-chart icon', () => {
       assert.ok(svg.className.includes(`sc-provider-${key}`))
     }
 
-    const ag1 = createProviderIcon(doc, 'antigravity', 14) as unknown as FakeEl
-    const ag2 = createProviderIcon(doc, 'antigravity', 14) as unknown as FakeEl
-    const grad1 = findByRawTag(ag1, 'linearGradient')
-    const grad2 = findByRawTag(ag2, 'linearGradient')
-    assert.ok(grad1, 'antigravity must use camelCase linearGradient element')
-    assert.ok(grad2, 'second antigravity must use camelCase linearGradient element')
-    const id1 = grad1.getAttribute('id')
-    const id2 = grad2.getAttribute('id')
-    assert.ok(id1 && id2 && id1 !== id2, 'gradient IDs must be unique across calls')
-    const path1 = findByRawTag(ag1, 'path')
-    assert.equal(path1?.getAttribute('fill'), `url(#${id1})`)
+    const ag = createProviderIcon(doc, 'antigravity', 16) as unknown as FakeEl
+    const agImg = findByRawTag(ag, 'image')
+    assert.ok(agImg, 'antigravity must render native raster image inside SVG wrapper')
+    assert.ok((agImg.getAttribute('href') ?? '').startsWith('data:image/png;base64,'))
 
-    const stopColors = grad1.children.map((s) => s.getAttribute('stop-color'))
-    assert.deepEqual(stopColors, ['#EA4335', '#FBBC04', '#34A853', '#4285F4'])
-
-    const claude = createProviderIcon(doc, 'claude', 14) as unknown as FakeEl
+    const claude = createProviderIcon(doc, 'claude', 16) as unknown as FakeEl
+    assert.equal(claude.getAttribute('viewBox'), '0 0 24 24')
     assert.equal(claude.children[0]?.getAttribute('fill'), '#D97757')
 
-    const gem = createProviderIcon(doc, 'gemini', 14) as unknown as FakeEl
-    assert.ok(findByRawTag(gem, 'linearGradient'))
+    const codex = createProviderIcon(doc, 'codex', 16) as unknown as FakeEl
+    assert.equal(codex.getAttribute('viewBox'), '0 0 24 24')
+    assert.equal(codex.children[0]?.getAttribute('fill'), 'currentColor')
 
-    const mistral = createProviderIcon(doc, 'mistralVibe', 14) as unknown as FakeEl
-    const mistralFills = new Set(mistral.children.map((c) => c.getAttribute('fill')))
-    assert.ok(mistralFills.has('#FFD800'))
-    assert.ok(mistralFills.has('#FF8205'))
-    assert.ok(mistralFills.has('#F54E42'))
+    const gem = createProviderIcon(doc, 'gemini', 16) as unknown as FakeEl
+    assert.ok((findByRawTag(gem, 'image')?.getAttribute('href') ?? '').startsWith('data:image/png;base64,'))
 
-    const fallbackSpan = createProviderIcon(makeDoc(false), 'antigravity', 14) as unknown as FakeEl
+    const mistral = createProviderIcon(doc, 'mistralVibe', 16) as unknown as FakeEl
+    assert.ok((findByRawTag(mistral, 'image')?.getAttribute('href') ?? '').startsWith('data:image/png;base64,'))
+
+    const fallbackSpan = createProviderIcon(makeDoc(false), 'antigravity', 16) as unknown as FakeEl
     assert.equal(fallbackSpan.tagName, 'SPAN')
     assert.equal(fallbackSpan.getAttribute('data-provider-icon'), 'antigravity')
   })

@@ -1099,9 +1099,14 @@ describe('issues-and-prs view', () => {
     assert.equal(issue1Comments?.children[0]?.getAttribute('data-icon'), 'comment')
     assert.equal(issue1Comments?.findByClass('sc-ip-comment-count')?.textContent, '8')
     assert.equal(issue1.findByClass('sc-ip-meta')?.findByClass('sc-ip-unread')?.textContent, '+2*')
+    const fmtLocal = (iso: string): string => {
+      const d = new Date(Date.parse(iso))
+      const pad = (n: number): string => String(n).padStart(2, '0')
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+    }
     assert.equal(
       issue1.getAttribute('title'),
-      '<img src=x onerror=alert(1)> (#11)\nPlatform: GH\nCreated: 2026-12-27T08:00:00Z\nUpdated: 2026-12-28T10:00:00Z\nAssignees: alice-vance'
+      `<img src=x onerror=alert(1)> (#11)\nCreated: ${fmtLocal('2026-12-27T08:00:00Z')}\nUpdated: ${fmtLocal('2026-12-28T10:00:00Z')}`
     )
 
     // Offline issue without title keeps #15 in .sc-ip-num without duplicating #15 #15.
@@ -1129,8 +1134,10 @@ describe('issues-and-prs view', () => {
     assert.equal(draftPrComments?.children[0]?.tagName, 'SVG')
     assert.equal(draftPrComments?.children[0]?.getAttribute('data-icon'), 'comment')
     assert.equal(draftPrComments?.findByClass('sc-ip-comment-count')?.textContent, '3')
-    assert.equal(draftPr?.findByClass('sc-ip-ci')?.textContent, 'FAIL')
-    assert.equal(draftPr?.findByClass('sc-ip-ci')?.getAttribute('data-ci'), 'FAIL')
+    const draftPrCi = draftPr?.findByClass('sc-ip-ci')
+    assert.equal(draftPrCi?.getAttribute('data-ci'), 'FAIL')
+    assert.equal(draftPrCi?.getAttribute('title'), 'Some checks failed')
+    assert.equal(draftPrCi?.children[0]?.getAttribute('data-icon'), 'x-circle')
 
     // Refresh button renders shared Lucide refresh SVG icon and aria-label.
     const refreshBtn = root.findByAttr('data-action', 'refresh')
@@ -1154,7 +1161,10 @@ describe('issues-and-prs view', () => {
     assert.equal(pr2?.tagName, 'DIV')
     assert.equal(pr2?.getAttribute('aria-disabled'), 'true')
     assert.equal(pr2?.findByClass('sc-ip-comment-count')?.textContent, '1')
-    assert.equal(pr2?.findByClass('sc-ip-ci')?.textContent, 'OK')
+    const pr2Ci = pr2?.findByClass('sc-ip-ci')
+    assert.equal(pr2Ci?.getAttribute('data-ci'), 'OK')
+    assert.equal(pr2Ci?.getAttribute('title'), 'All checks passed')
+    assert.equal(pr2Ci?.children[0]?.getAttribute('data-icon'), 'check-circle')
 
     // Refreshing state spins only the refresh SVG icon (not the button border box).
     const refreshingContainer = new FakeElement('div')

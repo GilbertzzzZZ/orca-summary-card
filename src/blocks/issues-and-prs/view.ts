@@ -73,43 +73,46 @@ function clearOwnRoot(container: HTMLElement): void {
   }
 }
 
-function formatPlatformTag(provider: string): string {
-  const lower = provider.trim().toLowerCase()
-  if (lower === 'github') {
-    return 'GH'
+function formatLocalDateTime(raw: string): string {
+  const ms = Date.parse(raw)
+  if (!Number.isFinite(ms)) {
+    return raw
   }
-  if (lower === 'gitlab') {
-    return 'GL'
-  }
-  if (!lower) {
-    return 'EXT'
-  }
-  return lower.toUpperCase().slice(0, 8)
+  const d = new Date(ms)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 function buildTooltip(item: {
   readonly title: string | null
   readonly label: string
-  readonly provider: string
   readonly createdAt: string | null
   readonly updatedAt: string | null
-  readonly assignees?: readonly string[]
 }): string {
   const lines: string[] = []
   const headline =
     item.title && item.title !== item.label ? `${item.title} (${item.label})` : item.label
   lines.push(headline)
-  lines.push(`Platform: ${formatPlatformTag(item.provider)}`)
   if (item.createdAt) {
-    lines.push(`Created: ${item.createdAt}`)
+    lines.push(`Created: ${formatLocalDateTime(item.createdAt)}`)
   }
   if (item.updatedAt) {
-    lines.push(`Updated: ${item.updatedAt}`)
-  }
-  if (item.assignees && item.assignees.length > 0) {
-    lines.push(`Assignees: ${item.assignees.join(', ')}`)
+    lines.push(`Updated: ${formatLocalDateTime(item.updatedAt)}`)
   }
   return lines.join('\n')
+}
+
+function resolveCiPresentation(ciStatus: 'OK' | 'FAIL' | 'PEND'): {
+  readonly icon: UiIconName
+  readonly label: string
+} {
+  if (ciStatus === 'OK') {
+    return { icon: 'check-circle', label: 'All checks passed' }
+  }
+  if (ciStatus === 'FAIL') {
+    return { icon: 'x-circle', label: 'Some checks failed' }
+  }
+  return { icon: 'clock', label: 'Checks running' }
 }
 
 function formatIssueBadge(issue: IssueItemViewModel): string {
@@ -391,11 +394,15 @@ export function createIssuesAndPrsView(
 
       if (hasCi) {
         const ciStatus = pr.ciStatus!
+        const ciInfo = resolveCiPresentation(ciStatus)
         const ciEl = doc.createElement('span')
         ciEl.className = `sc-ip-ci sc-ip-ci-${ciStatus.toLowerCase()}`
         ciEl.setAttribute('data-ci', ciStatus)
-        ciEl.setAttribute('title', `CI: ${ciStatus}`)
-        ciEl.textContent = ciStatus
+        ciEl.setAttribute('title', ciInfo.label)
+        ciEl.setAttribute('aria-label', ciInfo.label)
+        ciEl.appendChild(
+          createUiIcon(doc, ciInfo.icon, 12, 'sc-ip-ci-icon') as unknown as HTMLElement
+        )
         meta.appendChild(ciEl)
       }
 

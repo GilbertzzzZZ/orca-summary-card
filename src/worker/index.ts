@@ -48,7 +48,11 @@ import {
 } from '../blocks/workspace-repos/expanded-state.ts'
 import { ContextBus, type ContextBusHostAdapter, type WorkspaceContextInput, type WorkspaceListEntryInput } from '../core/context-bus.ts'
 import { FaultIsolator, type FaultIsolatorOptions } from '../core/fault-isolator.ts'
-import { GitHubCache, makeGitHubCacheScopeKey } from '../core/github-cache.ts'
+import {
+  BRANCH_PR_STORAGE_KEY,
+  GitHubCache,
+  makeGitHubCacheScopeKey
+} from '../core/github-cache.ts'
 import {
   IPC_EVENTS,
   IPC_METHODS,
@@ -492,6 +496,17 @@ export async function createWorkerRuntime(
         githubCache = new GitHubCache({
           onCacheUpdated: (cacheScopeKey) => {
             triggerGitHubCacheRefresh(cacheScopeKey, true)
+          },
+          onBranchPrsChanged: (entries) => {
+            if (disposed) {
+              return
+            }
+            void orca.host
+              .call('storage.set', {
+                key: BRANCH_PR_STORAGE_KEY,
+                value: entries as unknown as JsonValue
+              })
+              .catch(() => {})
           }
         })
         const sharedGitHubCache = githubCache
@@ -505,6 +520,9 @@ export async function createWorkerRuntime(
             isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true,
             registerBranchTargets: (workspaceId, targets) => {
               sharedGitHubCache.registerBranchTargets(workspaceId, targets)
+            },
+            onBranchActivity: (workspaceId, owner, repo, headRefName) => {
+              sharedGitHubCache.notifyBranchActivity(workspaceId, owner, repo, headRefName)
             },
             lookupBranchPr: (repoPath, branch) =>
               sharedGitHubCache.lookupBranchPr(repoPath, branch, bus.getScope().workspaceId)
@@ -1089,6 +1107,18 @@ export async function createWorkerRuntime(
       issueReadStateMap = sanitizeReadStateMap(storedRead?.value, MAX_READ_STATE_ENTRIES)
     } catch {
       issueReadStateMap = {}
+    }
+
+    // Hydrate persisted branch PR cache for zero-gap startup display (non-fatal if storage is unavailable).
+    if (githubCache) {
+      try {
+        const storedBranchPrs = (await orca.host.call('storage.get', {
+          key: BRANCH_PR_STORAGE_KEY
+        })) as { value?: unknown } | null
+        githubCache.hydrateBranchPrs(storedBranchPrs?.value)
+      } catch {
+        // Non-fatal; start with empty in-memory branch PR cache.
+      }
     }
 
     // Hydrate persisted 3-tier host resource history (non-fatal if storage is unavailable).

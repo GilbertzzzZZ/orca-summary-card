@@ -2224,11 +2224,14 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.deepEqual(expandedStepIcons, ['check', 'play', 'circle', 'minus', 'alert'])
     assert.deepEqual(commands, [])
 
-    // Current page thread uses state-colored chevron-right arrow; Resume tooltips match Orca native labels.
-    const currentArrow = container.findOne((el) => el.className.includes('sc-tree-current-arrow'))
-    assert.ok(currentArrow)
-    assert.ok(currentArrow.className.includes('sc-state-working'))
-    assert.equal(currentArrow.children[0]?.getAttribute('data-icon'), 'chevron-right')
+    // Current page thread uses full-row highlight (sc-tree-current) + unified status dot (no arrow, no redundant (Now) or right-side state labels).
+    const currentRow = container.findOne((el) => el.className.includes('sc-tree-current'))
+    assert.ok(currentRow)
+    const currentDot = currentRow.findOne((el) => el.className.includes('sc-dot-working'))
+    assert.ok(currentDot)
+    assert.equal(currentDot.getAttribute('title'), 'Working')
+    assert.equal(container.findOne((el) => el.className.includes('sc-tree-current-arrow')), null)
+    assert.equal(container.findOne((el) => el.className === 'sc-tree-state'), null)
     assert.equal(
       container.findOne((el) => el.getAttribute('data-action') === 'resume-thread')?.getAttribute('title'),
       'Resume in New Terminal'

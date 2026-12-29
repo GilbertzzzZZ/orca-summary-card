@@ -8,6 +8,7 @@ export interface BranchPrInfo {
   readonly number: number
   readonly url: string
   readonly state?: 'OPEN' | 'DRAFT' | 'MERGED' | 'CLOSED'
+  readonly ciStatus?: 'OK' | 'FAIL' | 'PEND' | null
 }
 
 export interface DiscoveredRepo {

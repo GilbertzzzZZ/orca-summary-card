@@ -40,8 +40,6 @@ interface MountedContextDom {
   readonly chevronEl: HTMLElement
   readonly barWrap: HTMLElement
   meterRow: HTMLElement
-  readonly summaryRow: HTMLElement
-  readonly summaryTextEl: HTMLElement
   breakdownEl: HTMLElement | null
 }
 
@@ -187,37 +185,6 @@ function hasNonZeroSplitTokens(usage: ContextWindowUsage): boolean {
     (usage.cacheReadTokens ?? 0) > 0 ||
     (usage.cacheCreationTokens ?? 0) > 0
   )
-}
-
-function formatSummaryText(usage: ContextWindowUsage): string {
-  const parts: string[] = []
-  if (usage.categories.length === 0 && hasNonZeroSplitTokens(usage)) {
-    if (usage.inputTokens !== null && usage.inputTokens > 0) {
-      parts.push(`Input ${formatCompactTokens(usage.inputTokens)}`)
-    }
-    if (usage.outputTokens !== null && usage.outputTokens > 0) {
-      parts.push(`Output ${formatCompactTokens(usage.outputTokens)}`)
-    }
-    const cacheTotal = (usage.cacheReadTokens ?? 0) + (usage.cacheCreationTokens ?? 0)
-    if (cacheTotal > 0) {
-      parts.push(`Cache ${formatCompactTokens(cacheTotal)}`)
-    }
-    if (usage.durationMs !== null && Number.isFinite(usage.durationMs)) {
-      parts.push(`Duration ${formatDuration(usage.durationMs)}`)
-    }
-    return parts.join(' · ')
-  }
-
-  if (usage.categories.length === 0 && usage.usedTokens !== null && Number.isFinite(usage.usedTokens)) {
-    parts.push(`Used ${formatCompactTokens(usage.usedTokens)}`)
-  }
-  if (usage.freeSpacePercent !== null && Number.isFinite(usage.freeSpacePercent)) {
-    parts.push(`Free ${formatPercentDetail(usage.freeSpacePercent)}%`)
-  }
-  if (usage.durationMs !== null && Number.isFinite(usage.durationMs)) {
-    parts.push(`Duration ${formatDuration(usage.durationMs)}`)
-  }
-  return parts.join(' · ')
 }
 
 function buildMeterOptions(
@@ -402,8 +369,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
       dom.barWrap.appendChild(nextRow)
     }
 
-    dom.summaryTextEl.textContent = formatSummaryText(usage)
-
     if (state.expanded) {
       if (!dom.breakdownEl) {
         dom.breakdownEl = doc.createElement('div')
@@ -513,16 +478,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
       barWrap.appendChild(meterRow)
       root.appendChild(barWrap)
 
-      const summaryRow = doc.createElement('div')
-      summaryRow.className = 'sc-ctx-summary'
-      summaryRow.setAttribute('data-ctx-part', 'summary')
-
-      const summaryTextEl = doc.createElement('span')
-      summaryTextEl.className = 'sc-ctx-summary-text'
-      summaryTextEl.textContent = formatSummaryText(usage)
-      summaryRow.appendChild(summaryTextEl)
-      root.appendChild(summaryRow)
-
       let breakdownEl: HTMLElement | null = null
       if (state.expanded) {
         breakdownEl = doc.createElement('div')
@@ -540,8 +495,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
         chevronEl,
         barWrap,
         meterRow,
-        summaryRow,
-        summaryTextEl,
         breakdownEl
       }
     },
@@ -579,8 +532,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
       if (!meterPatched) {
         return false
       }
-
-      mounted.summaryTextEl.textContent = formatSummaryText(usage)
 
       if (state.expanded) {
         if (!mounted.breakdownEl) {
