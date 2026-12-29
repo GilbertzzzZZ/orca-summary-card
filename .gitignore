@@ -1,5 +1,6 @@
 .DS_Store
 node_modules/
+.orca/
 
 # 本机 Agent 工具的状态目录，可能含登录令牌
 .superpowers/
