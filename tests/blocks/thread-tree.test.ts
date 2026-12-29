@@ -5,6 +5,7 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, it } from 'node:test'
+import { createTasksAndThreadsCollector } from '../../src/blocks/tasks-and-threads/collector.ts'
 import {
   OrchestrationDbReader,
   probeOrchestrationDbSchema,
@@ -1307,6 +1308,169 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       assert.equal(res.value[0]?.agent, 'claude')
     } finally {
       writer.close()
+    }
+  })
+
+  it('keeps active keep-open/pending-question dispatches as waiting when agents.list reports idle done across multi-level trees', async () => {
+    const dir = makeTempDir('orch-waiting-state-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createSyntheticSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      const insRec = sdb.prepare(
+        'INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)'
+      )
+      for (const [sid, title] of [
+        ['sess-l1', 'Leader'],
+        ['sess-l2-ask', 'Worker L2 Ask'],
+        ['sess-l3-standby', 'Worker L3 Standby'],
+        ['sess-l4-live', 'Worker L4 Active'],
+        ['sess-l2-settled', 'Worker L2 Settled']
+      ] as const) {
+        insRec.run(
+          sid,
+          JSON.stringify({
+            conversationName: title,
+            provider: 'antigravity',
+            location: { workspaceId: 'ws-alpha' },
+            providerHandleChain: [{ handle: { nativeId: `native-${sid}` } }]
+          })
+        )
+      }
+
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE INDEX idx_dispatch_active_creator_orca_session
+          ON dispatch_contexts(creator_orca_session_id)
+          WHERE status IN ('pending', 'dispatched');
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+        CREATE TABLE question_threads (
+          message_id TEXT PRIMARY KEY,
+          dispatch_id TEXT NOT NULL,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_questions_dispatch_status
+          ON question_threads(dispatch_id, status);
+      `)
+
+      const insTask = odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+      const insQt = odb.prepare('INSERT INTO question_threads VALUES (?, ?, ?)')
+
+      insTask.run('t-l2-ask', 'L2 Ask', 'Worker L2 Ask')
+      insDc.run('d-l2-ask', 't-l2-ask', 'sess-l1', 'sess-l2-ask', 'dispatched')
+      insWd.run('d-l2-ask', 'ws-alpha', 'ready')
+      insQt.run('m-1', 'd-l2-ask', 'pending')
+
+      insTask.run('t-l3-standby', 'L3 Standby', 'Worker L3 Standby')
+      insDc.run('d-l3-standby', 't-l3-standby', 'sess-l2-ask', 'sess-l3-standby', 'dispatched')
+      insWd.run('d-l3-standby', 'ws-alpha', 'ready')
+
+      insTask.run('t-l4-live', 'L4 Live', 'Worker L4 Active')
+      insDc.run('d-l4-live', 't-l4-live', 'sess-l3-standby', 'sess-l4-live', 'dispatched')
+      insWd.run('d-l4-live', 'ws-alpha', 'ready')
+
+      insTask.run('t-l2-settled', 'L2 Settled', 'Worker L2 Settled')
+      insDc.run('d-l2-settled', 't-l2-settled', 'sess-l1', 'sess-l2-settled', 'completed')
+      insWd.run('d-l2-settled', 'ws-alpha', 'succeeded')
+
+      const schema = probeOrchestrationDbSchema(odb)
+      assert.equal(schema.hasPendingQuestionsIndex, true)
+
+      const orchReader = new OrchestrationDbReader({ dbPath: orchDbPath })
+      const lineage = await orchReader.readLineage('sess-l1', 'ws-alpha', () => 'match')
+      const l2Ask = lineage.childrenByParent
+        .get('sess-l1')
+        ?.find((c) => c.sessionId === 'sess-l2-ask')
+      assert.equal(l2Ask?.state, 'waiting')
+      assert.equal(l2Ask?.isActive, true)
+
+      const collector = createTasksAndThreadsCollector({
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: orchReader,
+        sideChatsHost: {
+          async listAgents() {
+            return [
+              { sessionId: 'native-sess-l1', terminalId: null, state: 'working', title: 'Leader', agent: 'antigravity', stateStartedAt: 1 },
+              { sessionId: 'native-sess-l2-ask', terminalId: null, state: 'done', title: 'Worker L2 Ask', agent: 'antigravity', stateStartedAt: 2 },
+              { sessionId: 'native-sess-l3-standby', terminalId: null, state: 'done', title: 'Worker L3 Standby', agent: 'antigravity', stateStartedAt: 3 },
+              { sessionId: 'native-sess-l4-live', terminalId: null, state: 'working', title: 'Worker L4 Active', agent: 'antigravity', stateStartedAt: 4 },
+              { sessionId: 'native-sess-l2-settled', terminalId: null, state: 'done', title: 'Worker L2 Settled', agent: 'antigravity', stateStartedAt: 5 }
+            ]
+          }
+        }
+      })
+
+      const scope = {
+        runtimeId: 'rt-1',
+        workspaceId: 'ws-alpha',
+        workspaceName: 'Workspace',
+        workspacePath: '/tmp/ws',
+        branch: 'main',
+        hostId: 'local',
+        hostLabel: 'Local',
+        isRemote: false,
+        hostConfirmedLocal: true,
+        sessionId: 'sess-l1',
+        sessionTitle: 'Leader',
+        agent: 'antigravity',
+        scopeKey: 'local::ws-alpha::sess-l1',
+        generation: 1
+      } as const
+
+      const result = await collector.collect({
+        scope,
+        signal: new AbortController().signal,
+        bus: {
+          getScope: () => scope,
+          onScopeChange: () => () => {},
+          updateThreadIdentity: () => false,
+          getQuotaSummary: () => null,
+          setQuotaSummary: () => {},
+          onQuotaSummaryChange: () => () => {}
+        },
+        manual: true
+      })
+
+      const tree = result.data?.threadTree
+      assert.ok(tree)
+      assert.equal(tree.current.state, 'working')
+      const nodeL2Ask = tree.current.children.find((c) => c.sessionId === 'sess-l2-ask')
+      const nodeL2Settled = tree.current.children.find((c) => c.sessionId === 'sess-l2-settled')
+      assert.equal(nodeL2Ask?.state, 'waiting')
+      assert.equal(nodeL2Settled?.state, 'done')
+
+      const nodeL3Standby = nodeL2Ask?.children.find((c) => c.sessionId === 'sess-l3-standby')
+      assert.equal(nodeL3Standby?.state, 'waiting')
+
+      const nodeL4Live = nodeL3Standby?.children.find((c) => c.sessionId === 'sess-l4-live')
+      assert.equal(nodeL4Live?.state, 'working')
+    } finally {
+      sdb.close()
+      odb.close()
     }
   })
 })

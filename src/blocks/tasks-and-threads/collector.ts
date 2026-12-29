@@ -637,7 +637,18 @@ function overlayStatesAndMetaOnNode(
 
   const live = liveMetaByOrcaId.get(node.sessionId)
   const dbMeta = dbNodeMetaBySessionId.get(node.sessionId)
-  const nextState = sessionStates.get(node.sessionId) ?? node.state
+  const liveState = sessionStates.get(node.sessionId)
+  // An active orchestrated worker (dispatch still open / --keep-open) reports `done`
+  // from `agents.list` once its current turn goes idle waiting for a reply or follow-up.
+  // Keep it as `waiting` instead of downgrading an active dispatch to `done`.
+  const nextState: SideChatState | 'unknown' =
+    liveState === undefined
+      ? node.state
+      : liveState === 'done' &&
+          !node.isCurrent &&
+          (node.state === 'working' || node.state === 'waiting')
+        ? 'waiting'
+        : liveState
   const terminalId = live?.terminalId ?? node.terminalId ?? null
   const agent =
     live?.agent ??

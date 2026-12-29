@@ -49,10 +49,12 @@ const REQUIRED_DISPATCH_CONTEXT_COLS = [
 ] as const
 const REQUIRED_WORKER_DISPATCH_COLS = ['dispatch_id', 'worktree_id', 'state'] as const
 const REQUIRED_TASKS_COLS = ['id', 'task_title', 'display_name'] as const
+const REQUIRED_QUESTION_THREADS_COLS = ['dispatch_id', 'status'] as const
 
 const IDX_CREATOR = 'idx_dispatch_creator_orca_session_id'
 const IDX_ASSIGNEE = 'idx_dispatch_assignee_orca_session_id'
 const IDX_ACTIVE_CREATOR = 'idx_dispatch_active_creator_orca_session'
+const IDX_QUESTIONS_DISPATCH_STATUS = 'idx_questions_dispatch_status'
 
 const ACTIVE_DISPATCH_STATUSES = new Set(['pending', 'dispatched'])
 const ACTIVE_WORKER_STATES = new Set(['starting', 'ready'])
@@ -66,6 +68,7 @@ export interface OrchestrationDbSchema {
   readonly hasCreatorIndex: boolean
   readonly hasAssigneeIndex: boolean
   readonly hasActiveCreatorIndex: boolean
+  readonly hasPendingQuestionsIndex: boolean
 }
 
 export interface OrchestrationParentDispatch {
@@ -144,6 +147,7 @@ interface RawChildRow {
   worktree_id?: unknown
   task_title?: unknown
   display_name?: unknown
+  has_pending_question?: unknown
   seq_rowid?: unknown
 }
 
@@ -245,6 +249,7 @@ export function probeOrchestrationDbSchema(db: SqliteDatabaseLike): Orchestratio
   const dcCols = readTableColumns(db, 'dispatch_contexts')
   const wdCols = readTableColumns(db, 'worker_dispatches')
   const tasksCols = readTableColumns(db, 'tasks')
+  const questionCols = readTableColumns(db, 'question_threads')
 
   const hasDispatchContexts = hasAllColumns(dcCols, REQUIRED_DISPATCH_CONTEXT_COLS)
   const hasWorkerDispatches = hasAllColumns(wdCols, REQUIRED_WORKER_DISPATCH_COLS)
@@ -252,6 +257,9 @@ export function probeOrchestrationDbSchema(db: SqliteDatabaseLike): Orchestratio
     hasDispatchContexts &&
     dcCols.has('task_id') &&
     hasAllColumns(tasksCols, REQUIRED_TASKS_COLS)
+  const hasPendingQuestionsIndex =
+    hasAllColumns(questionCols, REQUIRED_QUESTION_THREADS_COLS) &&
+    hasNamedIndex(db, 'question_threads', IDX_QUESTIONS_DISPATCH_STATUS)
 
   return {
     hasDispatchContexts,
@@ -260,11 +268,16 @@ export function probeOrchestrationDbSchema(db: SqliteDatabaseLike): Orchestratio
     hasCreatorIndex: hasDispatchContexts && hasNamedIndex(db, 'dispatch_contexts', IDX_CREATOR),
     hasAssigneeIndex: hasDispatchContexts && hasNamedIndex(db, 'dispatch_contexts', IDX_ASSIGNEE),
     hasActiveCreatorIndex:
-      hasDispatchContexts && hasNamedIndex(db, 'dispatch_contexts', IDX_ACTIVE_CREATOR)
+      hasDispatchContexts && hasNamedIndex(db, 'dispatch_contexts', IDX_ACTIVE_CREATOR),
+    hasPendingQuestionsIndex
   }
 }
 
-function mapDispatchState(status: string | null, workerState: string | null): {
+function mapDispatchState(
+  status: string | null,
+  workerState: string | null,
+  hasPendingQuestion: boolean = false
+): {
   readonly isActive: boolean
   readonly state: SideChatState
 } {
@@ -275,7 +288,7 @@ function mapDispatchState(status: string | null, workerState: string | null): {
     ACTIVE_WORKER_STATES.has(normalizedWorkerState)
   return {
     isActive,
-    state: isActive ? 'working' : 'done'
+    state: isActive ? (hasPendingQuestion ? 'waiting' : 'working') : 'done'
   }
 }
 
@@ -365,6 +378,9 @@ export function readChildDispatches(
     ? 't.task_title, t.display_name'
     : 'NULL AS task_title, NULL AS display_name'
   const taskJoin = schema.hasTasks ? 'LEFT JOIN tasks t ON t.id = dc.task_id' : ''
+  const pendingQuestionSelect = schema.hasPendingQuestionsIndex
+    ? `EXISTS (SELECT 1 FROM question_threads qt INDEXED BY ${IDX_QUESTIONS_DISPATCH_STATUS} WHERE qt.dispatch_id = dc.id AND qt.status = 'pending') AS has_pending_question`
+    : '0 AS has_pending_question'
 
   let truncated = false
   const collectedRaw: RawChildRow[] = []
@@ -374,7 +390,7 @@ export function readChildDispatches(
     if (schema.hasActiveCreatorIndex) {
       const activeRes = queryBoundedRows<RawChildRow>(
         db,
-        `SELECT dc.id, dc.assignee_orca_session_id, dc.status, wd.state, wd.worktree_id, ${taskSelect}, dc.rowid AS seq_rowid
+        `SELECT dc.id, dc.assignee_orca_session_id, dc.status, wd.state, wd.worktree_id, ${taskSelect}, ${pendingQuestionSelect}, dc.rowid AS seq_rowid
          FROM dispatch_contexts dc INDEXED BY ${IDX_ACTIVE_CREATOR}
          LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
          ${taskJoin}
@@ -397,7 +413,7 @@ export function readChildDispatches(
     // 2. Recent historical query fills in completed dispatches and provides fallback when partial index is absent.
     const recentRes = queryBoundedRows<RawChildRow>(
       db,
-      `SELECT dc.id, dc.assignee_orca_session_id, dc.status, wd.state, wd.worktree_id, ${taskSelect}, dc.rowid AS seq_rowid
+      `SELECT dc.id, dc.assignee_orca_session_id, dc.status, wd.state, wd.worktree_id, ${taskSelect}, ${pendingQuestionSelect}, dc.rowid AS seq_rowid
        FROM dispatch_contexts dc INDEXED BY ${IDX_CREATOR}
        LEFT JOIN worker_dispatches wd ON wd.dispatch_id = dc.id
        ${taskJoin}
@@ -442,7 +458,8 @@ export function readChildDispatches(
 
     const status = asNonEmptyString(row.status)
     const workerState = asNonEmptyString(row.state)
-    const { isActive, state } = mapDispatchState(status, workerState)
+    const hasPendingQuestion = toFiniteNumber(row.has_pending_question) > 0
+    const { isActive, state } = mapDispatchState(status, workerState, hasPendingQuestion)
     const explicitTitle = asNonEmptyString(row.display_name) ?? asNonEmptyString(row.task_title)
     const seqRowid = toFiniteNumber(row.seq_rowid)
 
