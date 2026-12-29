@@ -233,11 +233,45 @@ export function createWorkspaceReposCollector(
         }
       }
 
-      if (scope.isRemote || !scope.hostConfirmedLocal || !scope.workspacePath) {
+      if (scope.isRemote || !scope.hostConfirmedLocal) {
         return {
-          status: 'degraded',
-          data: null,
-          degradedReason: 'Local repository inspection unavailable for remote workspace'
+          status: 'ready',
+          data: {
+            workspaceId: scope.workspaceId ?? 'remote',
+            workspaceName: scope.workspaceName,
+            chatTitle: null,
+            sessionId: null,
+            agent: null,
+            totalCount: 0,
+            primary: null,
+            additional: [],
+            additionalExpanded: false,
+            isRemote: true,
+            remoteNote: 'Local repository inspection unavailable for remote workspace'
+          }
+        }
+      }
+
+      if (!scope.workspacePath) {
+        if (scope.workspaceName) {
+          return {
+            status: 'ready',
+            data: {
+              workspaceId: scope.workspaceId,
+              workspaceName: scope.workspaceName,
+              chatTitle: scope.sessionTitle,
+              sessionId: scope.sessionId,
+              agent: scope.agent,
+              totalCount: 0,
+              primary: null,
+              additional: [],
+              additionalExpanded: false
+            }
+          }
+        }
+        return {
+          status: 'hidden',
+          data: null
         }
       }
 
@@ -272,6 +306,22 @@ export function createWorkspaceReposCollector(
             options.registerBranchTargets(scope.workspaceId, [])
           } catch {
             // Registration failure must not break local Git status.
+          }
+        }
+        if (scope.workspaceName) {
+          return {
+            status: 'ready',
+            data: {
+              workspaceId: scope.workspaceId,
+              workspaceName: scope.workspaceName,
+              chatTitle: scope.sessionTitle,
+              sessionId: scope.sessionId,
+              agent: scope.agent,
+              totalCount: 0,
+              primary: null,
+              additional: [],
+              additionalExpanded: false
+            }
           }
         }
         return {
@@ -362,6 +412,10 @@ export function createWorkspaceReposCollector(
         status: 'ready',
         data: {
           workspaceId: scope.workspaceId,
+          workspaceName: scope.workspaceName,
+          chatTitle: scope.sessionTitle,
+          sessionId: scope.sessionId,
+          agent: scope.agent,
           totalCount: repos.length,
           primary: primaryEntry,
           additional: additionalEntries,

@@ -19,7 +19,9 @@ import {
 import { SESSION_DB_POLL_INTERVAL_MS, type SessionDbReader } from './session-db.ts'
 import {
   collectSideChats,
+  listWorkspaceAgentsWithFallback,
   normalizeSideChatState,
+  type SideChatItemMetadata,
   type SideChatsHostAdapter
 } from './side-chats-collector.ts'
 import {
@@ -40,14 +42,16 @@ import {
   type ResolvedNativeSession,
   type WorkspaceLookupResult
 } from './thread-tree-collector.ts'
-import type {
-  AgentListEntry,
-  CurrentTaskData,
-  SideChatState,
-  TasksAndThreadsData,
-  TasksAndThreadsSubSection,
-  ThreadTreeData,
-  ThreadTreeNode
+import {
+  isResumeSupportedAgent,
+  type AgentListEntry,
+  type CurrentTaskData,
+  type SideChatState,
+  type TasksAndThreadsData,
+  type TasksAndThreadsSubSection,
+  type ThreadTreeAncestor,
+  type ThreadTreeData,
+  type ThreadTreeNode
 } from './types.ts'
 
 export interface TasksAndThreadsSubCollectors {
@@ -71,6 +75,18 @@ const SUB_SECTION_LABELS: Record<TasksAndThreadsSubSection, string> = {
 
 const SUB_COLLECTOR_TIMEOUT_MS = Math.max(500, DEFAULT_BLOCK_TIMEOUT_MS - 500)
 
+interface DbNodeResumeMeta {
+  readonly agent: string | null
+  readonly resumeSessionId: string | null
+}
+
+interface LiveSessionMeta {
+  readonly state: SideChatState
+  readonly terminalId: string | null
+  readonly agent: string | null
+  readonly nativeId: string | null
+}
+
 interface SharedDbCycleOutput {
   readonly currentTask: CurrentTaskData | null
   readonly currentTaskError: string | null
@@ -79,6 +95,17 @@ interface SharedDbCycleOutput {
   readonly orchestrationTransientError?: boolean
   readonly lineageExcludedIds: readonly string[]
   readonly resolvedNativeSessions: readonly ResolvedNativeSession[]
+  readonly sideChatMetaBySessionId: ReadonlyArray<readonly [string, SideChatItemMetadata]>
+  readonly dbNodeMetaBySessionId: ReadonlyArray<readonly [string, DbNodeResumeMeta]>
+  readonly currentWorkspaceId: string | null
+}
+
+function nonEmptyString(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
 }
 
 function addMergeReason(reasons: string[], reason: string): void {
@@ -316,6 +343,10 @@ function mergeThreadTreeWithOrchestration(
     state: sessionTree?.current.state ?? 'unknown',
     isCurrent: true,
     kind: 'session',
+    ...(sessionTree?.current.agent !== undefined ? { agent: sessionTree.current.agent } : {}),
+    ...(sessionTree?.current.resumeSessionId !== undefined
+      ? { resumeSessionId: sessionTree.current.resumeSessionId }
+      : {}),
     children: finalChildren
   }
 
@@ -419,6 +450,10 @@ function spliceDescendantPathsIntoTree(
     state: SideChatState | 'unknown'
     isCurrent?: boolean
     kind: 'session' | 'subagent'
+    terminalId?: string | null
+    agent?: string | null
+    resumeSessionId?: string | null
+    canResume?: boolean
     children: MutableTreeNode[]
   }
 
@@ -428,6 +463,10 @@ function spliceDescendantPathsIntoTree(
     state: node.state,
     ...(node.isCurrent ? { isCurrent: true } : {}),
     kind: node.kind,
+    ...(node.terminalId !== undefined ? { terminalId: node.terminalId } : {}),
+    ...(node.agent !== undefined ? { agent: node.agent } : {}),
+    ...(node.resumeSessionId !== undefined ? { resumeSessionId: node.resumeSessionId } : {}),
+    ...(node.canResume !== undefined ? { canResume: node.canResume } : {}),
     children: node.children.map(cloneNode)
   })
 
@@ -495,71 +534,87 @@ function buildDegradedReason(
   return `${labels.join(', ')} unavailable`
 }
 
-function buildSessionStateMap(
+function buildLiveSessionMaps(
   rawAgents: readonly AgentListEntry[] | null,
-  resolvedByNativeId?: ReadonlyMap<string, readonly ResolvedNativeSession[]>
-): ReadonlyMap<string, SideChatState> {
-  const map = new Map<string, SideChatState>()
+  resolvedByNativeId: ReadonlyMap<string, readonly ResolvedNativeSession[]> | undefined,
+  currentWorkspaceId: string | null
+): {
+  readonly sessionStates: ReadonlyMap<string, SideChatState>
+  readonly liveMetaByOrcaId: ReadonlyMap<string, LiveSessionMeta>
+} {
+  const sessionStates = new Map<string, SideChatState>()
+  const liveMetaByOrcaId = new Map<string, LiveSessionMeta>()
   if (!rawAgents) {
-    return map
+    return { sessionStates, liveMetaByOrcaId }
   }
+
   for (const entry of rawAgents) {
-    const sid = typeof entry.sessionId === 'string' ? entry.sessionId.trim() : ''
+    const sid = nonEmptyString(entry.sessionId)
     if (!sid) {
       continue
     }
     const normalized = normalizeSideChatState(entry.state)
-    map.set(sid, normalized)
+    const terminalId = nonEmptyString(entry.terminalId)
+    const agent = nonEmptyString(entry.agent)
+    sessionStates.set(sid, normalized)
+
     const matches = resolvedByNativeId?.get(sid)
-    if (matches) {
+    if (matches && matches.length > 0) {
       for (const resolved of matches) {
-        map.set(resolved.orcaSessionId, normalized)
+        sessionStates.set(resolved.orcaSessionId, normalized)
+        const isConflictingWorkspace =
+          typeof currentWorkspaceId === 'string' &&
+          typeof resolved.workspaceId === 'string' &&
+          resolved.workspaceId.length > 0 &&
+          resolved.workspaceId !== currentWorkspaceId
+        if (!isConflictingWorkspace && !liveMetaByOrcaId.has(resolved.orcaSessionId)) {
+          liveMetaByOrcaId.set(resolved.orcaSessionId, {
+            state: normalized,
+            terminalId,
+            agent,
+            nativeId: sid
+          })
+        }
       }
+      if (!liveMetaByOrcaId.has(sid)) {
+        liveMetaByOrcaId.set(sid, {
+          state: normalized,
+          terminalId,
+          agent,
+          nativeId: sid
+        })
+      }
+    } else if (!liveMetaByOrcaId.has(sid)) {
+      // Do not assume an unmatched `entry.sessionId` is a provider native ID.
+      liveMetaByOrcaId.set(sid, {
+        state: normalized,
+        terminalId,
+        agent,
+        nativeId: null
+      })
     }
   }
-  return map
+
+  return { sessionStates, liveMetaByOrcaId }
 }
 
-function enrichRawAgentsWithTitles(
-  rawAgents: readonly AgentListEntry[],
-  resolvedByNativeId: ReadonlyMap<string, readonly ResolvedNativeSession[]>
-): readonly AgentListEntry[] {
-  if (resolvedByNativeId.size === 0) {
-    return rawAgents
-  }
-  return rawAgents.map((entry) => {
-    const existingTitle = typeof entry.title === 'string' ? entry.title.trim() : ''
-    if (existingTitle.length > 0) {
-      return entry
-    }
-    const sid = typeof entry.sessionId === 'string' ? entry.sessionId.trim() : ''
-    if (!sid) {
-      return entry
-    }
-    const matches = resolvedByNativeId.get(sid)
-    if (!matches || matches.length === 0) {
-      return entry
-    }
-    const firstWithTitle = matches.find((m) => m.title !== null && m.title.length > 0)
-    if (!firstWithTitle?.title) {
-      return entry
-    }
-    return {
-      ...entry,
-      title: firstWithTitle.title
-    }
-  })
-}
-
-function overlayStatesOnNode(
+function overlayStatesAndMetaOnNode(
   node: ThreadTreeNode,
   sessionStates: ReadonlyMap<string, SideChatState>,
+  liveMetaByOrcaId: ReadonlyMap<string, LiveSessionMeta>,
+  dbNodeMetaBySessionId: ReadonlyMap<string, DbNodeResumeMeta>,
+  fallbackCurrentAgent: string | null,
   sortActiveFirst: boolean
 ): ThreadTreeNode {
-  const nextState =
-    node.kind === 'session' ? (sessionStates.get(node.sessionId) ?? node.state) : node.state
   let nextChildren = node.children.map((child) =>
-    overlayStatesOnNode(child, sessionStates, sortActiveFirst)
+    overlayStatesAndMetaOnNode(
+      child,
+      sessionStates,
+      liveMetaByOrcaId,
+      dbNodeMetaBySessionId,
+      fallbackCurrentAgent,
+      sortActiveFirst
+    )
   )
   if (sortActiveFirst && nextChildren.length > 1) {
     nextChildren = [...nextChildren].sort((a, b) => {
@@ -571,9 +626,35 @@ function overlayStatesOnNode(
       return 0
     })
   }
+
+  if (node.kind !== 'session') {
+    return {
+      ...node,
+      canResume: false,
+      children: nextChildren
+    }
+  }
+
+  const live = liveMetaByOrcaId.get(node.sessionId)
+  const dbMeta = dbNodeMetaBySessionId.get(node.sessionId)
+  const nextState = sessionStates.get(node.sessionId) ?? node.state
+  const terminalId = live?.terminalId ?? node.terminalId ?? null
+  const agent =
+    live?.agent ??
+    dbMeta?.agent ??
+    node.agent ??
+    (node.isCurrent ? fallbackCurrentAgent : null) ??
+    null
+  const resumeSessionId = dbMeta?.resumeSessionId ?? live?.nativeId ?? node.resumeSessionId ?? null
+  const canResume = Boolean(resumeSessionId) && isResumeSupportedAgent(agent)
+
   return {
     ...node,
     state: nextState,
+    terminalId,
+    agent,
+    resumeSessionId,
+    canResume,
     children: nextChildren
   }
 }
@@ -581,18 +662,43 @@ function overlayStatesOnNode(
 function applyLiveStatesAndBudgetOnTree(
   tree: ThreadTreeData | null,
   sessionStates: ReadonlyMap<string, SideChatState>,
+  liveMetaByOrcaId: ReadonlyMap<string, LiveSessionMeta>,
+  dbNodeMetaBySessionId: ReadonlyMap<string, DbNodeResumeMeta>,
+  fallbackCurrentAgent: string | null,
   applyNodeBudget: boolean
 ): ThreadTreeData | null {
   if (!tree) {
     return null
   }
-  const overlaidCurrent =
-    sessionStates.size > 0 || applyNodeBudget
-      ? overlayStatesOnNode(tree.current, sessionStates, applyNodeBudget)
-      : tree.current
+
+  const enrichedAncestors: ThreadTreeAncestor[] = tree.ancestors.map((ancestor) => {
+    const live = liveMetaByOrcaId.get(ancestor.sessionId)
+    const dbMeta = dbNodeMetaBySessionId.get(ancestor.sessionId)
+    const terminalId = live?.terminalId ?? ancestor.terminalId ?? null
+    const agent = live?.agent ?? dbMeta?.agent ?? ancestor.agent ?? null
+    const resumeSessionId =
+      dbMeta?.resumeSessionId ?? live?.nativeId ?? ancestor.resumeSessionId ?? null
+    const canResume = Boolean(resumeSessionId) && isResumeSupportedAgent(agent)
+    return {
+      ...ancestor,
+      terminalId,
+      agent,
+      resumeSessionId,
+      canResume
+    }
+  })
+
+  const overlaidCurrent = overlayStatesAndMetaOnNode(
+    tree.current,
+    sessionStates,
+    liveMetaByOrcaId,
+    dbNodeMetaBySessionId,
+    fallbackCurrentAgent,
+    applyNodeBudget
+  )
 
   if (!applyNodeBudget) {
-    return overlaidCurrent === tree.current ? tree : { ...tree, current: overlaidCurrent }
+    return { ...tree, ancestors: enrichedAncestors, current: overlaidCurrent }
   }
 
   const budgeted = allocateNodeBudgetActiveFirst(overlaidCurrent.children, MAX_TREE_NODES)
@@ -605,6 +711,7 @@ function applyLiveStatesAndBudgetOnTree(
   }
   const nextTree: ThreadTreeData = {
     ...tree,
+    ancestors: enrichedAncestors,
     current: {
       ...overlaidCurrent,
       children: budgeted.children
@@ -652,9 +759,10 @@ export function createTasksAndThreadsCollector(
       const subErrors: Partial<Record<TasksAndThreadsSubSection, string>> = {}
 
       // Fetch workspace agents once so both Side chats and Thread Tree share live states.
+      // Remote/unindexed workspaces fall back to parameterless listAgents() and quietly hide.
       const agentsPromise: Promise<readonly AgentListEntry[] | null> = ctx.scope.workspaceId
         ? runSubCollector(
-            () => options.sideChatsHost.listAgents(ctx.scope.workspaceId!),
+            () => listWorkspaceAgentsWithFallback(options.sideChatsHost, ctx.scope),
             'Side chats'
           )
         : Promise.resolve(null)
@@ -669,7 +777,10 @@ export function createTasksAndThreadsCollector(
       let currentTask: CurrentTaskData | null = null
       let threadTree: ThreadTreeData | null = null
       let dbLineageExcludedIds: ReadonlySet<string> | null = null
+      let resolvedCurrentWorkspaceId: string | null = null
       const resolvedByNativeId = new Map<string, ResolvedNativeSession[]>()
+      const sideChatMetaBySessionId = new Map<string, SideChatItemMetadata>()
+      const dbNodeMetaBySessionId = new Map<string, DbNodeResumeMeta>()
 
       if (useSharedDb && options.sessionDbReader) {
         const reader = options.sessionDbReader
@@ -759,8 +870,6 @@ export function createTasksAndThreadsCollector(
                     return rec
                   }
 
-                  const forkSnapshot = forkIndexCache.getOrRefresh(dbCtx, { force: false })
-
                   let orchLineage: OrchestrationLineageResult | null = null
                   if (orchReader && orchFp !== 'missing' && currentWorkspaceId !== null) {
                     const wsId = currentWorkspaceId
@@ -777,19 +886,8 @@ export function createTasksAndThreadsCollector(
                         ),
                       {
                         force: ctx.manual,
-                        cacheTag: `${wsId}::${dbCtx.fingerprint}::${forkSnapshot.refreshCount}`,
-                        resolveTitle: (peerId) => lookupRecordMemo(peerId)?.title ?? null,
-                        getForkedParent: (sid) => {
-                          const rec = lookupRecordMemo(sid)
-                          if (!rec?.parentSessionId) {
-                            return null
-                          }
-                          return {
-                            sessionId: rec.parentSessionId,
-                            title: rec.parentPlainName
-                          }
-                        },
-                        getForkedChildren: (sid) => forkSnapshot.childrenByParent.get(sid) ?? []
+                        cacheTag: `${wsId}::${dbCtx.fingerprint}`,
+                        resolveTitle: (peerId) => lookupRecordMemo(peerId)?.title ?? null
                       }
                     )
                   }
@@ -804,28 +902,24 @@ export function createTasksAndThreadsCollector(
                     { skipNodeBudget: true }
                   )
 
+                  const indexedNativeSessions = resolveAgentNativeSessions(
+                    dbCtx,
+                    candidateSessionIds
+                  )
+                  const indexedByNativeId = new Map<string, ResolvedNativeSession[]>()
+                  for (const item of indexedNativeSessions) {
+                    const list = indexedByNativeId.get(item.nativeId) ?? []
+                    list.push(item)
+                    indexedByNativeId.set(item.nativeId, list)
+                  }
+
                   const resolvedNativeSessions: ResolvedNativeSession[] = [
-                    ...resolveAgentNativeSessions(dbCtx, candidateSessionIds)
+                    ...indexedNativeSessions
                   ]
-                  // Also include historical/pre-rotation native IDs already cached in the bounded fork index
-                  // so forked children with rotated provider handles still resolve cleanly without extra scans.
                   const seenResolvedPairs = new Set<string>(
                     resolvedNativeSessions.map((r) => `${r.nativeId}\0${r.orcaSessionId}`)
                   )
                   const treeLineageIds = collectLineageSessionIds(tt)
-                  for (const [forkedSid, nativeIds] of forkSnapshot.nativeIdsBySession) {
-                    for (const nid of nativeIds) {
-                      const pairKey = `${nid}\0${forkedSid}`
-                      if (!seenResolvedPairs.has(pairKey)) {
-                        seenResolvedPairs.add(pairKey)
-                        resolvedNativeSessions.push({
-                          nativeId: nid,
-                          orcaSessionId: forkedSid,
-                          title: null
-                        })
-                      }
-                    }
-                  }
 
                   const excluded = new Set<string>(treeLineageIds)
                   const registerLineageNativeIds = (sid: string): void => {
@@ -840,7 +934,9 @@ export function createTasksAndThreadsCollector(
                           resolvedNativeSessions.push({
                             nativeId: nid,
                             orcaSessionId: sid,
-                            title: rec.title
+                            title: rec.title,
+                            workspaceId: rec.workspaceId,
+                            agent: rec.agent
                           })
                         }
                       }
@@ -848,7 +944,7 @@ export function createTasksAndThreadsCollector(
                   }
 
                   // Decouple Side chats exclusion from the 40-node display cap: include ALL
-                  // confirmed same-workspace orchestration & mixed lineage IDs and their native IDs.
+                  // confirmed same-workspace orchestration lineage IDs and their native IDs.
                   if (orchLineage) {
                     for (const orchSid of orchLineage.allLineageSessionIds) {
                       registerLineageNativeIds(orchSid)
@@ -857,12 +953,6 @@ export function createTasksAndThreadsCollector(
 
                   for (const sid of treeLineageIds) {
                     registerLineageNativeIds(sid)
-                    const historicalNativeIds = forkSnapshot.nativeIdsBySession.get(sid)
-                    if (historicalNativeIds) {
-                      for (const nid of historicalNativeIds) {
-                        excluded.add(nid)
-                      }
-                    }
                   }
 
                   const nativeToOrca = new Map<string, string[]>()
@@ -999,6 +1089,159 @@ export function createTasksAndThreadsCollector(
                     // Best-effort PK lineage walk; keep display-tree lineage fallback.
                   }
 
+                  // Collect titles already resolved on Thread Tree nodes (including orchestration tasks)
+                  // so forked Side chats can display parent titles even if the parent lacks a session record.
+                  const treeTitleBySessionId = new Map<string, string>()
+                  const collectDbNodeMeta = (tree: ThreadTreeData | null): Array<readonly [string, DbNodeResumeMeta]> => {
+                    if (!tree) {
+                      return []
+                    }
+                    const out = new Map<string, DbNodeResumeMeta>()
+                    const recordMeta = (sid: string, title?: string): void => {
+                      if (title && !treeTitleBySessionId.has(sid)) {
+                        treeTitleBySessionId.set(sid, title)
+                      }
+                      if (out.has(sid)) {
+                        return
+                      }
+                      const rec = lookupRecordMemo(sid)
+                      out.set(sid, {
+                        agent: rec?.agent ?? null,
+                        resumeSessionId: rec?.resumeSessionId ?? null
+                      })
+                    }
+                    for (const anc of tree.ancestors) {
+                      recordMeta(anc.sessionId, anc.title)
+                    }
+                    const visit = (node: ThreadTreeNode): void => {
+                      if (node.kind === 'session') {
+                        recordMeta(node.sessionId, node.title)
+                      }
+                      for (const child of node.children) {
+                        visit(child)
+                      }
+                    }
+                    visit(tree.current)
+                    return Array.from(out.entries())
+                  }
+                  const dbNodeMetaEntries = collectDbNodeMeta(tt)
+
+                  // Resolve Side chats metadata (`isFork`, `forkedFromTitle`, `resumeSessionId`, `agent`, `title`)
+                  // strictly via indexed `adopted_native_id` matches and PK `session_id` lookups (zero full scans).
+                  const resolveForkInfo = (
+                    rec: ParsedSessionRecord | null,
+                    fallbackParentId: string | null,
+                    fallbackParentPlainName: string | null
+                  ): { readonly isFork: boolean; readonly forkedFromTitle: string | null } => {
+                    const parentSessionId = rec?.parentSessionId ?? fallbackParentId
+                    if (!parentSessionId || wsResolution.conflicted) {
+                      return { isFork: false, forkedFromTitle: null }
+                    }
+                    if (typeof currentWorkspaceId === 'string') {
+                      const parentWsStatus = checkSessionWorkspace(
+                        dbCtx,
+                        parentSessionId,
+                        currentWorkspaceId,
+                        recordWorkspaceMemo,
+                        chatWorkspaceMemo
+                      )
+                      if (parentWsStatus === 'conflict') {
+                        return { isFork: false, forkedFromTitle: null }
+                      }
+                    }
+                    const parentRec = lookupRecordMemo(parentSessionId)
+                    const forkedFromTitle =
+                      parentRec?.title ??
+                      treeTitleBySessionId.get(parentSessionId) ??
+                      fallbackParentPlainName ??
+                      rec?.parentPlainName ??
+                      null
+                    return { isFork: true, forkedFromTitle }
+                  }
+
+                  const sideChatMetaEntries: Array<readonly [string, SideChatItemMetadata]> = []
+                  const seenCandidates = new Set<string>()
+                  for (const candidateId of candidateSessionIds) {
+                    if (!candidateId || seenCandidates.has(candidateId)) {
+                      continue
+                    }
+                    seenCandidates.add(candidateId)
+
+                    const matches = indexedByNativeId.get(candidateId)
+                    if (matches && matches.length > 0) {
+                      let bestMatch: ResolvedNativeSession | null = null
+                      for (const m of matches) {
+                        if (typeof currentWorkspaceId === 'string') {
+                          const wsStatus = checkSessionWorkspace(
+                            dbCtx,
+                            m.orcaSessionId,
+                            currentWorkspaceId,
+                            recordWorkspaceMemo,
+                            chatWorkspaceMemo
+                          )
+                          if (wsStatus === 'conflict') {
+                            continue
+                          }
+                          if (wsStatus === 'match') {
+                            bestMatch = m
+                            break
+                          }
+                        }
+                        if (!bestMatch) {
+                          bestMatch = m
+                        }
+                      }
+                      if (bestMatch) {
+                        const rec = lookupRecordMemo(bestMatch.orcaSessionId)
+                        const forkInfo = resolveForkInfo(
+                          rec,
+                          bestMatch.forkedFromSessionId ?? null,
+                          bestMatch.forkedFromPlainName ?? null
+                        )
+                        sideChatMetaEntries.push([
+                          candidateId,
+                          {
+                            title: rec?.title ?? bestMatch.title,
+                            agent: rec?.agent ?? bestMatch.agent ?? null,
+                            resumeSessionId: rec?.resumeSessionId ?? bestMatch.nativeId,
+                            ...(forkInfo.isFork
+                              ? { isFork: true, forkedFromTitle: forkInfo.forkedFromTitle }
+                              : {})
+                          }
+                        ])
+                      }
+                    } else if (dbCtx.schema.hasSessionRecords) {
+                      const rec = lookupRecordMemo(candidateId)
+                      if (rec) {
+                        if (typeof currentWorkspaceId === 'string') {
+                          const wsStatus = checkSessionWorkspace(
+                            dbCtx,
+                            candidateId,
+                            currentWorkspaceId,
+                            recordWorkspaceMemo,
+                            chatWorkspaceMemo
+                          )
+                          if (wsStatus === 'conflict') {
+                            continue
+                          }
+                        }
+                        const forkInfo = resolveForkInfo(rec, null, null)
+                        sideChatMetaEntries.push([
+                          candidateId,
+                          {
+                            title: rec.title,
+                            agent: rec.agent,
+                            // Never leak Orca internal `session_id` into `resumeSessionId`.
+                            resumeSessionId: rec.resumeSessionId,
+                            ...(forkInfo.isFork
+                              ? { isFork: true, forkedFromTitle: forkInfo.forkedFromTitle }
+                              : {})
+                          }
+                        ])
+                      }
+                    }
+                  }
+
                   return {
                     currentTask: ct,
                     currentTaskError: ctErr,
@@ -1006,7 +1249,10 @@ export function createTasksAndThreadsCollector(
                     threadTreeError: ttErr,
                     ...(orchLineage?.transientError ? { orchestrationTransientError: true } : {}),
                     lineageExcludedIds: Array.from(excluded),
-                    resolvedNativeSessions
+                    resolvedNativeSessions,
+                    sideChatMetaBySessionId: sideChatMetaEntries,
+                    dbNodeMetaBySessionId: dbNodeMetaEntries,
+                    currentWorkspaceId
                   }
                 },
                 {
@@ -1023,7 +1269,10 @@ export function createTasksAndThreadsCollector(
                     threadTree: null,
                     threadTreeError: null,
                     lineageExcludedIds: [],
-                    resolvedNativeSessions: []
+                    resolvedNativeSessions: [],
+                    sideChatMetaBySessionId: [],
+                    dbNodeMetaBySessionId: [],
+                    currentWorkspaceId: null
                   }
                 }
                 return {
@@ -1032,7 +1281,10 @@ export function createTasksAndThreadsCollector(
                   threadTree: null,
                   threadTreeError: cycle.reason,
                   lineageExcludedIds: [],
-                  resolvedNativeSessions: []
+                  resolvedNativeSessions: [],
+                  sideChatMetaBySessionId: [],
+                  dbNodeMetaBySessionId: [],
+                  currentWorkspaceId: null
                 }
               }
 
@@ -1058,10 +1310,17 @@ export function createTasksAndThreadsCollector(
           currentTask = dbResult.currentTask
           threadTree = dbResult.threadTree
           dbLineageExcludedIds = new Set(dbResult.lineageExcludedIds)
+          resolvedCurrentWorkspaceId = dbResult.currentWorkspaceId
           for (const item of dbResult.resolvedNativeSessions) {
             const list = resolvedByNativeId.get(item.nativeId) ?? []
             list.push(item)
             resolvedByNativeId.set(item.nativeId, list)
+          }
+          for (const [sid, meta] of dbResult.sideChatMetaBySessionId) {
+            sideChatMetaBySessionId.set(sid, meta)
+          }
+          for (const [sid, meta] of dbResult.dbNodeMetaBySessionId) {
+            dbNodeMetaBySessionId.set(sid, meta)
           }
           if (dbResult.currentTaskError) {
             subErrors.currentTask = dbResult.currentTaskError
@@ -1100,16 +1359,23 @@ export function createTasksAndThreadsCollector(
         }
       }
 
-      // Overlay live states from `agents.list` FIRST, then apply the 40-node active-first
-      // display budget so a `waiting`/`working` older child is never dropped before overlay.
-      const sessionStates = buildSessionStateMap(rawAgents, resolvedByNativeId)
+      // Overlay live states & resume metadata from `agents.list` FIRST, then apply the 40-node
+      // active-first display budget so a `waiting`/`working` older child is never dropped before overlay.
+      const { sessionStates, liveMetaByOrcaId } = buildLiveSessionMaps(
+        rawAgents,
+        resolvedByNativeId,
+        resolvedCurrentWorkspaceId
+      )
       threadTree = applyLiveStatesAndBudgetOnTree(
         threadTree,
         sessionStates,
+        liveMetaByOrcaId,
+        dbNodeMetaBySessionId,
+        nonEmptyString(ctx.scope.agent),
         useSharedDb && options.sessionDbReader !== undefined
       )
 
-      // Strict sibling filtering: combine PK-walked lineage exclusion with display-tree lineage.
+      // Strict sibling filtering: combine PK-walked orchestration lineage exclusion with display-tree lineage.
       const lineageIds = new Set<string>(collectLineageSessionIds(threadTree))
       if (dbLineageExcludedIds) {
         for (const id of dbLineageExcludedIds) {
@@ -1119,10 +1385,12 @@ export function createTasksAndThreadsCollector(
       let sideChats = null
       if (!subErrors.sideChats && rawAgents !== null) {
         try {
-          const enrichedAgents = enrichRawAgentsWithTitles(rawAgents, resolvedByNativeId)
           sideChats = await collectSideChats(options.sideChatsHost, ctx.scope, {
-            rawAgents: enrichedAgents,
-            ...(lineageIds.size > 0 ? { excludeSessionIds: lineageIds } : {})
+            rawAgents,
+            ...(lineageIds.size > 0 ? { excludeSessionIds: lineageIds } : {}),
+            ...(sideChatMetaBySessionId.size > 0
+              ? { metadataBySessionId: sideChatMetaBySessionId }
+              : {})
           })
         } catch (err) {
           subErrors.sideChats = safeTruncateErrorMessage(err)

@@ -1,6 +1,15 @@
+import { hostname as osHostname } from 'node:os'
 import type { Disposable, JsonValue, OrcaWorkerApi, PanelRequestContext } from 'orca/worker'
-import type { BlockCollector, BlockSnapshot } from '../core/block-contract.ts'
+import type {
+  ActionFocusTerminalResult,
+  ActionResumeInWorktreeResult,
+  ActionResumeSessionResult,
+  ActionRunCommandResult,
+  BlockCollector,
+  BlockSnapshot
+} from '../core/block-contract.ts'
 import { createContextCollector } from '../blocks/context/collector.ts'
+import { ContextUsageReader } from '../blocks/context/context-usage-reader.ts'
 import { createIssuesAndPrsCollector } from '../blocks/issues-and-prs/collector.ts'
 import {
   ISSUES_READ_STATE_STORAGE_KEY,
@@ -38,15 +47,21 @@ import {
   IPC_EVENTS,
   IPC_METHODS,
   parseBlockRefreshRequest,
+  parseFocusTerminalRequest,
   parseIssueMarkReadRequest,
   parsePresenceRequest,
+  parseResumeInWorktreeRequest,
+  parseResumeSessionRequest,
+  parseRunCommandRequest,
   parseWorkspaceReposToggleRequest,
+  safeTruncateErrorMessage,
   sanitizeSnapshotMapForIpc,
   type BlockRefreshResponse,
   type BlockUpdatedEvent,
   type ScopeChangedEvent,
   type SnapshotGetAllResponse
 } from '../core/ipc.ts'
+import { runOrcaJson } from '../core/orca-cli.ts'
 import { BlockScheduler, type BlockSchedulerOptions } from '../core/scheduler.ts'
 
 export interface WorkerRuntimeOptions {
@@ -151,12 +166,91 @@ function makeInvalidParamsError(message: string): Error & { code: string } {
   return Object.assign(new Error(message), { code: 'invalid_params' })
 }
 
+function makeConflictError(message: string): Error & { code: string } {
+  return Object.assign(new Error(message), { code: 'conflict' })
+}
+
+const REMOTE_ENV_CACHE_TTL_MS = 5 * 60_000
+
+function createRemoteEnvironmentResolver(): (envId: string) => Promise<string | null> {
+  let cachedAt = 0
+  let cacheMap = new Map<string, string>()
+  let inFlight: Promise<Map<string, string>> | null = null
+
+  const loadMap = async (): Promise<Map<string, string>> => {
+    const now = Date.now()
+    if (cachedAt > 0 && now - cachedAt < REMOTE_ENV_CACHE_TTL_MS) {
+      return cacheMap
+    }
+    if (inFlight) {
+      return inFlight
+    }
+    inFlight = (async () => {
+      try {
+        const res = (await runOrcaJson(['environment', 'list'], { timeoutMs: 2_000 })) as {
+          result?: {
+            environments?: Array<{
+              id?: unknown
+              runtimeId?: unknown
+              name?: unknown
+            }>
+          }
+        } | null
+        const next = new Map<string, string>()
+        const list = res?.result?.environments
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            const name = typeof item?.name === 'string' ? item.name.trim() : ''
+            if (!name) {
+              continue
+            }
+            if (typeof item.id === 'string' && item.id.trim()) {
+              next.set(item.id.trim(), name)
+            }
+            if (typeof item.runtimeId === 'string' && item.runtimeId.trim()) {
+              next.set(item.runtimeId.trim(), name)
+            }
+          }
+        }
+        cacheMap = next
+        cachedAt = Date.now()
+        return cacheMap
+      } catch {
+        cachedAt = Date.now()
+        return cacheMap
+      } finally {
+        inFlight = null
+      }
+    })()
+    return inFlight
+  }
+
+  return async (envId: string): Promise<string | null> => {
+    const map = await loadMap()
+    return map.get(envId) ?? null
+  }
+}
+
+function deriveWorktreeNameFromTitle(title: string | undefined, sessionId: string): string {
+  const base = (title ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+  const suffix = sessionId.replace(/[^a-z0-9]/gi, '').slice(0, 6).toLowerCase() || 'resume'
+  return base ? `resume-${base}-${suffix}` : `resume-${suffix}`
+}
+
 export async function createWorkerRuntime(
   orca: OrcaWorkerApi,
   options: WorkerRuntimeOptions = {}
 ): Promise<WorkerRuntime> {
   const disposables: Disposable[] = []
-  const bus = new ContextBus()
+  const bus = new ContextBus({
+    localHostname: () => osHostname(),
+    resolveRemoteEnvironmentName:
+      options.collectors === undefined ? createRemoteEnvironmentResolver() : undefined
+  })
   const isolator = new FaultIsolator(bus, options.isolatorOptions)
   const scheduler = new BlockScheduler(bus, isolator, options.schedulerOptions)
 
@@ -174,6 +268,7 @@ export async function createWorkerRuntime(
   let githubReposTrailingRunning = false
   let statusBarController: StatusBarController | null = null
   let githubCache: GitHubCache | null = null
+  let contextUsageReader: ContextUsageReader | null = null
   let sessionDbReader: SessionDbReader | null = null
   let orchestrationDbReader: OrchestrationDbReader | null = null
   let forkIndexCache: ForkReverseIndexCache | null = null
@@ -363,11 +458,12 @@ export async function createWorkerRuntime(
           }
         })
         const sharedGitHubCache = githubCache
+        contextUsageReader = new ContextUsageReader()
         sessionDbReader = new SessionDbReader()
         orchestrationDbReader = new OrchestrationDbReader()
         forkIndexCache = new ForkReverseIndexCache()
         return [
-          createContextCollector(),
+          createContextCollector({ usageReader: contextUsageReader }),
           createWorkspaceReposCollector({
             isAdditionalExpanded: (workspaceId: string) => expandedReposMap[workspaceId] === true,
             registerBranchTargets: (workspaceId, targets) => {
@@ -550,6 +646,298 @@ export async function createWorkerRuntime(
     })
   )
 
+  const assertActiveScope = (
+    expectedGeneration: number,
+    targetWorkspaceId: string | null
+  ): void => {
+    const scope = bus.getScope()
+    if (scope.generation !== expectedGeneration) {
+      throw makeConflictError('Scope changed while action was pending')
+    }
+    if (targetWorkspaceId !== null && scope.workspaceId !== targetWorkspaceId) {
+      throw makeConflictError('Target workspace does not match active workspace')
+    }
+  }
+
+  disposables.push(
+    orca.panels.handle(
+      IPC_METHODS.ACTION_FOCUS_TERMINAL,
+      async (input: JsonValue | undefined): Promise<JsonValue> => {
+        const parsed = parseFocusTerminalRequest(input)
+        if (!parsed) {
+          throw makeInvalidParamsError('Invalid action.focusTerminal request payload')
+        }
+        assertActiveScope(parsed.expectedGeneration, parsed.targetWorkspaceId)
+        try {
+          let belongs = false
+          try {
+            const termList = (await orca.host.call('terminal.list', {
+              workspaceId: parsed.targetWorkspaceId
+            })) as { terminals?: ReadonlyArray<{ id?: string }> } | null
+            if (Array.isArray(termList?.terminals)) {
+              belongs = termList.terminals.some((t) => t?.id === parsed.terminalId)
+            }
+          } catch {
+            // Fall back to agents.list check below.
+          }
+          if (!belongs) {
+            try {
+              const agentList = (await orca.host.call('agents.list', {
+                workspaceId: parsed.targetWorkspaceId
+              })) as { agents?: ReadonlyArray<{ terminalId?: string | null }> } | null
+              if (Array.isArray(agentList?.agents)) {
+                belongs = agentList.agents.some((a) => a?.terminalId === parsed.terminalId)
+              }
+            } catch {
+              // Ownership could not be confirmed.
+            }
+          }
+          if (!belongs) {
+            throw makeConflictError('Terminal does not belong to target workspace')
+          }
+          const res = (await orca.host.call('terminal.focus', {
+            terminalId: parsed.terminalId
+          })) as { focused?: boolean } | null
+          const out: ActionFocusTerminalResult = {
+            ok: true,
+            focused: Boolean(res?.focused)
+          }
+          return out as unknown as JsonValue
+        } catch (err) {
+          if ((err as { code?: string })?.code === 'conflict') {
+            throw err
+          }
+          const out: ActionFocusTerminalResult = {
+            ok: false,
+            error: safeTruncateErrorMessage(err)
+          }
+          return out as unknown as JsonValue
+        }
+      }
+    )
+  )
+
+  disposables.push(
+    orca.panels.handle(
+      IPC_METHODS.ACTION_RESUME_SESSION,
+      async (input: JsonValue | undefined): Promise<JsonValue> => {
+        const parsed = parseResumeSessionRequest(input)
+        if (!parsed) {
+          throw makeInvalidParamsError('Invalid action.resumeSession request payload')
+        }
+        assertActiveScope(parsed.expectedGeneration, parsed.targetWorkspaceId)
+        try {
+          const res = (await orca.host.call('agent.resume', {
+            workspaceId: parsed.targetWorkspaceId,
+            agent: parsed.agent as Parameters<OrcaWorkerApi['host']['call']>[1] extends { agent: infer A }
+              ? A
+              : never,
+            sessionId: parsed.resumeSessionId
+          } as never)) as { terminalId?: string; started?: boolean } | null
+          let focused = false
+          if (res?.terminalId) {
+            try {
+              const focusRes = (await orca.host.call('terminal.focus', {
+                terminalId: res.terminalId
+              })) as { focused?: boolean } | null
+              focused = Boolean(focusRes?.focused)
+            } catch {
+              // Best-effort focus after resume.
+            }
+          }
+          const out: ActionResumeSessionResult = {
+            ok: true,
+            ...(res?.terminalId ? { terminalId: res.terminalId } : {}),
+            started: Boolean(res?.started),
+            focused
+          }
+          return out as unknown as JsonValue
+        } catch (err) {
+          const out: ActionResumeSessionResult = {
+            ok: false,
+            error: safeTruncateErrorMessage(err)
+          }
+          return out as unknown as JsonValue
+        }
+      }
+    )
+  )
+
+  disposables.push(
+    orca.panels.handle(
+      IPC_METHODS.ACTION_RESUME_IN_WORKTREE,
+      async (input: JsonValue | undefined): Promise<JsonValue> => {
+        const parsed = parseResumeInWorktreeRequest(input)
+        if (!parsed) {
+          throw makeInvalidParamsError('Invalid action.resumeInNewWorktree request payload')
+        }
+        assertActiveScope(parsed.expectedGeneration, parsed.targetWorkspaceId)
+        try {
+          const wsList = (await orca.host.call('workspace.list')) as {
+            workspaces?: ReadonlyArray<WorkspaceListEntryInput>
+          } | null
+          const targetWs = Array.isArray(wsList?.workspaces)
+            ? wsList.workspaces.find((w) => w.id === parsed.targetWorkspaceId) ?? null
+            : null
+          if (!targetWs || targetWs.kind === 'folder' || !targetWs.projectId) {
+            const out: ActionResumeInWorktreeResult = {
+              ok: false,
+              status: 'failed',
+              error: 'Resume in new worktree requires a Git project workspace'
+            }
+            return out as unknown as JsonValue
+          }
+
+          // Guard against creating an orphan worktree when the session is already running.
+          try {
+            const existingAgents = (await orca.host.call('agents.list', {
+              workspaceId: parsed.targetWorkspaceId
+            })) as {
+              agents?: ReadonlyArray<{ sessionId?: string | null; terminalId?: string | null }>
+            } | null
+            const running = Array.isArray(existingAgents?.agents)
+              ? existingAgents.agents.find(
+                  (a) => a?.sessionId === parsed.resumeSessionId && Boolean(a.terminalId)
+                )
+              : undefined
+            if (running?.terminalId) {
+              let focused = false
+              try {
+                const focusRes = (await orca.host.call('terminal.focus', {
+                  terminalId: running.terminalId
+                })) as { focused?: boolean } | null
+                focused = Boolean(focusRes?.focused)
+              } catch {
+                // Best-effort focus.
+              }
+              const out: ActionResumeInWorktreeResult = {
+                ok: true,
+                status: 'already-running',
+                workspaceId: parsed.targetWorkspaceId,
+                terminalId: running.terminalId,
+                started: false,
+                focused
+              }
+              return out as unknown as JsonValue
+            }
+          } catch {
+            // Proceed to create if agent list lookup is unavailable.
+          }
+
+          const createParams: {
+            projectId: string
+            hostId?: string
+            name: string
+            open: boolean
+          } = {
+            projectId: targetWs.projectId,
+            name: deriveWorktreeNameFromTitle(parsed.title, parsed.resumeSessionId),
+            open: true
+          }
+          if (targetWs.hostId !== null && targetWs.hostId !== undefined) {
+            createParams.hostId = targetWs.hostId
+          }
+
+          const created = (await orca.host.call('workspace.create', createParams)) as {
+            workspaceId?: string
+          } | null
+          const createdWorkspaceId = created?.workspaceId
+          if (!createdWorkspaceId) {
+            const out: ActionResumeInWorktreeResult = {
+              ok: false,
+              status: 'failed',
+              error: 'Failed to create new worktree'
+            }
+            return out as unknown as JsonValue
+          }
+
+          try {
+            const resumed = (await orca.host.call('agent.resume', {
+              workspaceId: createdWorkspaceId,
+              agent: parsed.agent,
+              sessionId: parsed.resumeSessionId
+            } as never)) as { terminalId?: string; started?: boolean } | null
+            if (!resumed || resumed.started === false) {
+              const out: ActionResumeInWorktreeResult = {
+                ok: false,
+                status: 'partial-workspace-created',
+                workspaceId: createdWorkspaceId,
+                ...(resumed?.terminalId ? { terminalId: resumed.terminalId } : {}),
+                started: false,
+                error: 'Worktree created, but session is already active elsewhere or did not start'
+              }
+              return out as unknown as JsonValue
+            }
+            let focused = false
+            if (resumed.terminalId) {
+              try {
+                const focusRes = (await orca.host.call('terminal.focus', {
+                  terminalId: resumed.terminalId
+                })) as { focused?: boolean } | null
+                focused = Boolean(focusRes?.focused)
+              } catch {
+                // Best-effort focus.
+              }
+            }
+            const out: ActionResumeInWorktreeResult = {
+              ok: true,
+              status: 'resumed',
+              workspaceId: createdWorkspaceId,
+              ...(resumed.terminalId ? { terminalId: resumed.terminalId } : {}),
+              started: true,
+              focused
+            }
+            return out as unknown as JsonValue
+          } catch (resumeErr) {
+            const out: ActionResumeInWorktreeResult = {
+              ok: false,
+              status: 'partial-workspace-created',
+              workspaceId: createdWorkspaceId,
+              error: `Worktree created, but resume failed: ${safeTruncateErrorMessage(resumeErr)}`
+            }
+            return out as unknown as JsonValue
+          }
+        } catch (err) {
+          const out: ActionResumeInWorktreeResult = {
+            ok: false,
+            status: 'failed',
+            error: safeTruncateErrorMessage(err)
+          }
+          return out as unknown as JsonValue
+        }
+      }
+    )
+  )
+
+  disposables.push(
+    orca.panels.handle(
+      IPC_METHODS.ACTION_RUN_COMMAND,
+      async (input: JsonValue | undefined): Promise<JsonValue> => {
+        const parsed = parseRunCommandRequest(input)
+        if (!parsed) {
+          throw makeInvalidParamsError('Invalid action.runCommand request payload')
+        }
+        assertActiveScope(parsed.expectedGeneration, parsed.targetWorkspaceId)
+        try {
+          const res = (await orca.host.call('commands.run', {
+            action: parsed.action
+          })) as { ran?: boolean } | null
+          const out: ActionRunCommandResult = {
+            ok: true,
+            ran: Boolean(res?.ran)
+          }
+          return out as unknown as JsonValue
+        } catch (err) {
+          const out: ActionRunCommandResult = {
+            ok: false,
+            error: safeTruncateErrorMessage(err)
+          }
+          return out as unknown as JsonValue
+        }
+      }
+    )
+  )
+
   if (useDefaultCollectors) {
     // Hydrate persisted Additional Repos collapse state (non-fatal if storage is unavailable).
     try {
@@ -607,6 +995,7 @@ export async function createWorkerRuntime(
       }
       statusBarController?.dispose()
       githubCache?.dispose()
+      contextUsageReader?.invalidate()
       sessionDbReader?.invalidate()
       orchestrationDbReader?.invalidate()
       forkIndexCache?.invalidate()

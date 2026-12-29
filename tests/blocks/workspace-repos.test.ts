@@ -681,7 +681,7 @@ describe('Block 2: workspace-repos discovery', () => {
 })
 
 describe('Block 2: workspace-repos collector & view', () => {
-  it('hides when no workspace or no git repos, and degrades remote workspace without running git', async () => {
+  it('hides when no workspace or nameless empty folder, returns quiet ready state for remote workspaces and pure folders with workspaceName', async () => {
     let gitCalls = 0
     const collector = createWorkspaceReposCollector({
       discoverRepos: async () => [
@@ -714,17 +714,80 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(noWorkspace.data, null)
 
     const remoteResult = await collector.collect(
-      makeCollectContext(makeScope({ isRemote: true, hostConfirmedLocal: false }))
+      makeCollectContext(
+        makeScope({
+          isRemote: true,
+          hostConfirmedLocal: false,
+          sessionId: 'sess-remote',
+          sessionTitle: 'Remote chat',
+          agent: 'codex'
+        })
+      )
     )
-    assert.equal(remoteResult.status, 'degraded')
-    assert.equal(remoteResult.data, null)
+    assert.equal(remoteResult.status, 'ready')
+    assert.equal(remoteResult.degradedReason, undefined)
+    assert.deepEqual(remoteResult.data, {
+      workspaceId: 'ws-acme-1',
+      workspaceName: 'acme-app',
+      chatTitle: null,
+      sessionId: null,
+      agent: null,
+      totalCount: 0,
+      primary: null,
+      additional: [],
+      additionalExpanded: false,
+      isRemote: true,
+      remoteNote: 'Local repository inspection unavailable for remote workspace'
+    })
     assert.equal(gitCalls, 0)
 
     const noReposCollector = createWorkspaceReposCollector({
       discoverRepos: async () => []
     })
-    const hiddenNoRepos = await noReposCollector.collect(makeCollectContext(makeScope()))
-    assert.equal(hiddenNoRepos.status, 'hidden')
+    const pureFolderReady = await noReposCollector.collect(
+      makeCollectContext(
+        makeScope({
+          workspaceName: 'notes-folder',
+          sessionId: 'sess-1',
+          sessionTitle: 'Review notes',
+          agent: 'claude'
+        })
+      )
+    )
+    assert.equal(pureFolderReady.status, 'ready')
+    assert.deepEqual(pureFolderReady.data, {
+      workspaceId: 'ws-acme-1',
+      workspaceName: 'notes-folder',
+      chatTitle: 'Review notes',
+      sessionId: 'sess-1',
+      agent: 'claude',
+      totalCount: 0,
+      primary: null,
+      additional: [],
+      additionalExpanded: false
+    })
+
+    const hiddenNoName = await noReposCollector.collect(
+      makeCollectContext(makeScope({ workspaceName: null }))
+    )
+    assert.equal(hiddenNoName.status, 'hidden')
+    assert.equal(hiddenNoName.data, null)
+
+    const readyWithRepo = await collector.collect(
+      makeCollectContext(
+        makeScope({
+          workspaceName: 'acme-app',
+          sessionId: 'sess-local',
+          sessionTitle: 'Local task',
+          agent: 'codex'
+        })
+      )
+    )
+    assert.equal(readyWithRepo.status, 'ready')
+    assert.equal(readyWithRepo.data?.workspaceName, 'acme-app')
+    assert.equal(readyWithRepo.data?.chatTitle, 'Local task')
+    assert.equal(readyWithRepo.data?.sessionId, 'sess-local')
+    assert.equal(readyWithRepo.data?.agent, 'codex')
   })
 
   it('skips additional repo inspection when collapsed, isolates broken repo, and attaches branchPr hook', async () => {
@@ -775,7 +838,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(collapsedRes.status, 'ready')
     assert.deepEqual(inspectedIds, ['r-primary'])
     assert.equal(collapsedRes.data?.additionalExpanded, false)
-    assert.equal(collapsedRes.data?.primary.branchPr?.number, 12)
+    assert.equal(collapsedRes.data?.primary?.branchPr?.number, 12)
     assert.equal(collapsedRes.data?.additional.length, 2)
     assert.equal(collapsedRes.data?.additional[0]?.collected, false)
     assert.equal(collapsedRes.data?.additional[1]?.collected, false)
@@ -968,6 +1031,10 @@ describe('Block 2: workspace-repos collector & view', () => {
 
     const data: WorkspaceReposBlockData = {
       workspaceId: 'ws-view-1',
+      workspaceName: 'acme-app',
+      chatTitle: 'Build workspace view',
+      sessionId: 'sess-view-1',
+      agent: 'codex',
       totalCount: 2,
       additionalExpanded: false,
       primary: {
@@ -1070,7 +1137,7 @@ describe('Block 2: workspace-repos collector & view', () => {
         data: {
           ...data,
           primary: {
-            ...data.primary,
+            ...data.primary!,
             additions: null,
             deletions: null,
             changedFiles: null,
@@ -1083,6 +1150,25 @@ describe('Block 2: workspace-repos collector & view', () => {
     )
     assert.equal(partialContainer.findByClass('sc-wr-sync')?.textContent, '↑2 ↓1')
     assert.equal(partialContainer.findByClass('sc-wr-diff')?.textContent, 'git timeout')
+
+    // View handles primary: null safely (pure folder or remote workspace before Batch 2B-1 view rebuild).
+    const nullPrimaryContainer = new FakeElement('div')
+    createWorkspaceReposView({ documentRef: doc }).render(
+      nullPrimaryContainer as unknown as HTMLElement,
+      {
+        ...snapshot,
+        status: 'ready',
+        degradedReason: undefined,
+        data: {
+          ...data,
+          totalCount: 0,
+          primary: null,
+          additional: []
+        }
+      },
+      helpers
+    )
+    assert.equal(nullPrimaryContainer.findAllByClass('sc-wr-repo').length, 0)
 
     // Failed IPC toggle rolls back optimistic expansion so UI never sticks on Pending...
     const rollbackView = createWorkspaceReposView({
@@ -1208,7 +1294,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.deepEqual(registeredLog.at(-1)?.targets, [
       { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/branch-pr' }
     ])
-    assert.equal(collapsed.data?.primary.branchPr?.number, 42)
+    assert.equal(collapsed.data?.primary?.branchPr?.number, 42)
     assert.equal(collapsed.data?.additional[0]?.branchPr, undefined)
 
     // 2. Expanded within discovery TTL: primary slug is cached, docs slug resolved once, default-branch main repo skipped.
@@ -1220,7 +1306,7 @@ describe('Block 2: workspace-repos collector & view', () => {
       { repoPath: '/tmp/acme-app', owner: 'acme', repo: 'app', headRefName: 'feat/branch-pr' },
       { repoPath: '/tmp/acme-docs', owner: 'acme', repo: 'docs', headRefName: 'feat/docs-pr' }
     ])
-    assert.equal(expandedRes.data?.primary.branchPr?.number, 42)
+    assert.equal(expandedRes.data?.primary?.branchPr?.number, 42)
     assert.equal(expandedRes.data?.additional[0]?.branchPr?.number, 7)
     assert.equal(expandedRes.data?.additional[1]?.branchPr, undefined)
 
@@ -1273,7 +1359,7 @@ describe('Block 2: workspace-repos collector & view', () => {
     const mainCollapsed = await collector.collect(makeCollectContext(scope))
     assert.deepEqual(slugCalls, [])
     assert.deepEqual(registeredLog.at(-1), { workspaceId: 'ws-pr-link', targets: [] })
-    assert.equal(mainCollapsed.data?.primary.branchPr, undefined)
+    assert.equal(mainCollapsed.data?.primary?.branchPr, undefined)
     assert.equal(mainCollapsed.data?.additional[0]?.branchPr, undefined)
 
     collector.dispose?.()
@@ -1309,11 +1395,11 @@ describe('Block 2: workspace-repos collector & view', () => {
 
     const res = await collector.collect(makeCollectContext(scope))
     assert.equal(res.status, 'ready')
-    assert.equal(res.data?.primary.branchPr, undefined)
-    assert.equal(res.data?.primary.ahead, 3)
-    assert.equal(res.data?.primary.behind, 1)
-    assert.equal(res.data?.primary.additions, 24)
-    assert.equal(res.data?.primary.deletions, 6)
+    assert.equal(res.data?.primary?.branchPr, undefined)
+    assert.equal(res.data?.primary?.ahead, 3)
+    assert.equal(res.data?.primary?.behind, 1)
+    assert.equal(res.data?.primary?.additions, 24)
+    assert.equal(res.data?.primary?.deletions, 6)
 
     const container = new FakeElement('div')
     createWorkspaceReposView({ documentRef: makeFakeDocument() }).render(

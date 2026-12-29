@@ -16,6 +16,48 @@ export interface AgentListEntry {
   readonly task?: { readonly title: string } | null
 }
 
+export const SUPPORTED_RESUME_AGENTS = [
+  'claude',
+  'codebuddy',
+  'codex',
+  'qoder',
+  'qoder-cn',
+  'qwen-code',
+  'gemini',
+  'antigravity',
+  'opencode',
+  'opencode2',
+  'pi',
+  'mimo-code',
+  'droid',
+  'grok',
+  'devin',
+  'omp',
+  'prime-agent',
+  'copilot',
+  'cursor',
+  'kimi',
+  'muse',
+  'zcode',
+  'dsh',
+  'jcode',
+  'kiro',
+  'hermes'
+] as const
+
+export type SupportedResumeAgent = (typeof SUPPORTED_RESUME_AGENTS)[number]
+
+const SUPPORTED_RESUME_AGENT_SET: ReadonlySet<string> = new Set(SUPPORTED_RESUME_AGENTS)
+
+export function isResumeSupportedAgent(
+  agent: string | null | undefined
+): agent is SupportedResumeAgent {
+  if (typeof agent !== 'string') {
+    return false
+  }
+  return SUPPORTED_RESUME_AGENT_SET.has(agent.trim().toLowerCase())
+}
+
 export type SideChatState = 'working' | 'waiting' | 'done'
 
 export interface SideChatItem {
@@ -26,6 +68,10 @@ export interface SideChatItem {
   readonly stateStartedAt: number
   readonly sessionId: string | null
   readonly terminalId: string | null
+  readonly isFork?: boolean
+  readonly forkedFromTitle?: string | null
+  readonly resumeSessionId?: string | null
+  readonly canResume?: boolean
 }
 
 export interface SideChatsData {
@@ -49,18 +95,31 @@ export interface CurrentTaskData {
   readonly incompleteReason?: string
 }
 
+export interface ThreadTreeAncestor {
+  readonly sessionId: string
+  readonly title: string
+  readonly terminalId?: string | null
+  readonly agent?: string | null
+  readonly resumeSessionId?: string | null
+  readonly canResume?: boolean
+}
+
 export interface ThreadTreeNode {
   readonly sessionId: string
   readonly title: string
   readonly state: SideChatState | 'unknown'
   readonly isCurrent?: boolean
   readonly kind: 'session' | 'subagent'
+  readonly terminalId?: string | null
+  readonly agent?: string | null
+  readonly resumeSessionId?: string | null
+  readonly canResume?: boolean
   readonly children: readonly ThreadTreeNode[]
 }
 
 export interface ThreadTreeData {
   readonly depth: number
-  readonly ancestors: readonly { readonly sessionId: string; readonly title: string }[]
+  readonly ancestors: readonly ThreadTreeAncestor[]
   readonly current: ThreadTreeNode
   readonly truncated?: boolean
   readonly incompleteReason?: string

@@ -372,15 +372,14 @@ export function createQuotaCollector(
           void startFetch(ctx.bus)
         }
         return {
-          status: 'degraded',
+          status: 'ready',
           data: {
             state: 'remote-unavailable',
             scopeHonestyNote: SCOPE_HONESTY_REMOTE,
             stale: false,
             fetchedAt: cache?.fetchedAt ?? null,
             activeProvider: null
-          },
-          degradedReason: SCOPE_HONESTY_REMOTE
+          }
         }
       }
 

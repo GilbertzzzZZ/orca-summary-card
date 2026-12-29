@@ -40,8 +40,14 @@ export interface RepoEntryStatus {
 
 export interface WorkspaceReposBlockData {
   readonly workspaceId: string
+  readonly workspaceName: string | null
+  readonly chatTitle: string | null
+  readonly sessionId: string | null
+  readonly agent: string | null
   readonly totalCount: number
-  readonly primary: RepoEntryStatus
+  readonly primary: RepoEntryStatus | null
   readonly additional: readonly RepoEntryStatus[]
   readonly additionalExpanded: boolean
+  readonly isRemote?: boolean
+  readonly remoteNote?: string | null
 }

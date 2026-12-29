@@ -324,17 +324,22 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(res.data?.currentTask?.total, 2)
       assert.equal(res.data?.currentTask?.currentStepTitle, 'Wire Thread Tree & Side chats')
 
-      // Thread tree has root ancestor + child session with overlaid live state ('working').
-      assert.equal(res.data?.threadTree?.depth, 2)
-      assert.equal(res.data?.threadTree?.ancestors[0]?.sessionId, 'sess-root')
-      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'sess-child')
-      assert.equal(res.data?.threadTree?.current.children[0]?.state, 'working')
+      // Forked chats are NOT pulled into Thread Tree; they remain in Side chats with Fork metadata.
+      assert.equal(res.data?.threadTree, null)
 
-      // Strict sibling filtering: Side chats contains ONLY 'sess-sibling' (excludes root, current, and child!).
+      const sideItems = res.data?.sideChats?.items ?? []
       assert.deepEqual(
-        res.data?.sideChats?.items.map((item) => item.sessionId),
-        ['sess-sibling']
+        sideItems.map((item) => item.sessionId).sort(),
+        ['sess-child', 'sess-root', 'sess-sibling']
       )
+      const childItem = sideItems.find((item) => item.sessionId === 'sess-child')
+      assert.equal(childItem?.isFork, true)
+      assert.equal(childItem?.forkedFromTitle, 'Current Worker')
+      assert.equal(childItem?.state, 'working')
+      const rootItem = sideItems.find((item) => item.sessionId === 'sess-root')
+      assert.equal(rootItem?.isFork, undefined)
+      const siblingItem = sideItems.find((item) => item.sessionId === 'sess-sibling')
+      assert.equal(siblingItem?.isFork, undefined)
 
       // Remote workspace skips local DB completely (no extra fingerprint check) and still shows Side chats.
       fingerprintChecks = 0
@@ -612,12 +617,18 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-cur' })))
       assert.equal(res.status, 'ready')
-      // Even though sess-old-child fell outside maxForkRows=2 and sess-depth-15 exceeded nesting depth 10,
-      // PK-walked lineage exclusion removes BOTH from Side chats!
+      // Pure forkedFrom descendants remain in Side chats with Fork tags (NOT excluded into Thread Tree).
+      assert.equal(res.data?.threadTree, null)
+      const items = res.data?.sideChats?.items ?? []
       assert.deepEqual(
-        res.data?.sideChats?.items.map((i) => i.sessionId),
-        ['sess-true-sibling']
+        items.map((i) => i.sessionId).sort(),
+        ['sess-depth-15', 'sess-old-child', 'sess-true-sibling']
       )
+      assert.equal(items.find((i) => i.sessionId === 'sess-old-child')?.isFork, true)
+      assert.equal(items.find((i) => i.sessionId === 'sess-old-child')?.forkedFromTitle, 'Root Current')
+      assert.equal(items.find((i) => i.sessionId === 'sess-depth-15')?.isFork, true)
+      assert.equal(items.find((i) => i.sessionId === 'sess-depth-15')?.forkedFromTitle, 'Depth 14')
+      assert.equal(items.find((i) => i.sessionId === 'sess-true-sibling')?.isFork, undefined)
       collector.dispose?.()
     } finally {
       writer.close()
@@ -813,15 +824,25 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-cur' })))
       assert.equal(res.status, 'ready')
-      // Current chat (native-cur-123) and forked child (native-child-456) are BOTH excluded from Side chats!
-      assert.equal(res.data?.sideChats?.items.length, 1)
-      assert.equal(res.data?.sideChats?.items[0]?.sessionId, 'native-sibling-789')
-      // Real sibling native chat gets its real conversationName instead of falling back to "claude"!
-      assert.equal(res.data?.sideChats?.items[0]?.title, 'Real Sibling Chat')
-      // Thread Tree current & forked child get live states overlaid via native -> orcaSessionId mapping!
-      assert.equal(res.data?.threadTree?.current.state, 'working')
-      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'orca-child')
-      assert.equal(res.data?.threadTree?.current.children[0]?.state, 'waiting')
+      // Current chat (native-cur-123) is excluded from Side chats, while forked child stays in Side chats with Fork tag!
+      assert.equal(res.data?.threadTree, null)
+      const sideItems = res.data?.sideChats?.items ?? []
+      assert.equal(sideItems.length, 2)
+      const forkedItem = sideItems.find((i) => i.sessionId === 'native-child-456')
+      assert.ok(forkedItem)
+      assert.equal(forkedItem.title, 'Forked Child Chat')
+      assert.equal(forkedItem.isFork, true)
+      assert.equal(forkedItem.forkedFromTitle, 'Current Active Chat')
+      assert.equal(forkedItem.resumeSessionId, 'native-child-456')
+      assert.equal(forkedItem.canResume, true)
+      assert.equal(forkedItem.state, 'waiting')
+
+      const siblingItem = sideItems.find((i) => i.sessionId === 'native-sibling-789')
+      assert.ok(siblingItem)
+      assert.equal(siblingItem.title, 'Real Sibling Chat')
+      assert.equal(siblingItem.isFork, undefined)
+      assert.equal(siblingItem.resumeSessionId, 'native-sibling-789')
+      assert.equal(siblingItem.canResume, true)
 
       // Single-chat workspace with ONLY the active chat returns status: 'hidden' (no bogus Side chat row).
       const soloCollector = createTasksAndThreadsCollector({
@@ -997,11 +1018,9 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-root' })))
       assert.equal(res.status, 'ready')
-      // Both 'native-shared' (despite unrelated collision) and 'native-old' (historical handle) MUST be excluded from Side chats!
-      assert.equal(res.data?.sideChats, null)
-      // Forked child in Thread Tree MUST receive live state (not 'unknown')!
-      assert.equal(res.data?.threadTree?.current.children[0]?.sessionId, 'orca-forked-child')
-      assert.notEqual(res.data?.threadTree?.current.children[0]?.state, 'unknown')
+      // Pure forked child is NOT pulled into Thread Tree; both entries remain in Side chats.
+      assert.equal(res.data?.threadTree, null)
+      assert.equal(res.data?.sideChats?.items.length, 2)
       collector.dispose?.()
     } finally {
       dbDup.close()
@@ -1461,17 +1480,23 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(waiting1.state, 'waiting')
       assert.equal(waiting1.title, 'Hist 1 Oldest')
 
-      // High #4: BOTH mixed grandchildren MUST appear nested in Thread Tree!
+      // Dispatched child sess-disp-a IS in Thread Tree, but pure forkedFrom descendants stay in Side chats!
       const dispA = topChildren1.find((c) => c.sessionId === 'sess-disp-a')
-      assert.ok(dispA?.children.some((c) => c.sessionId === 'sess-disp-fork-grand'))
-      const forkB = topChildren1.find((c) => c.sessionId === 'sess-fork-b')
-      assert.ok(forkB?.children.some((c) => c.sessionId === 'sess-fork-disp-grand'))
+      assert.ok(dispA)
+      assert.equal(dispA.children.some((c) => c.sessionId === 'sess-disp-fork-grand'), false)
+      assert.equal(topChildren1.some((c) => c.sessionId === 'sess-fork-b'), false)
 
-      // High #4 & Medium #2: ONLY sess-true-sib remains in Side chats (sess-h-1, sess-d-11, and both mixed grandchildren excluded!).
+      // Side chats retains true sibling + pure forked grandchild (with Fork tag & parent title!) + unreachable fork->disp grandchild.
+      const side1 = r1.data.sideChats?.items ?? []
       assert.deepEqual(
-        r1.data.sideChats?.items.map((i) => i.sessionId),
-        ['sess-true-sib']
+        side1.map((i) => i.sessionId).sort(),
+        ['sess-disp-fork-grand', 'sess-fork-disp-grand', 'sess-true-sib']
       )
+      const dispForkGrand = side1.find((i) => i.sessionId === 'sess-disp-fork-grand')
+      assert.equal(dispForkGrand?.isFork, true)
+      assert.equal(dispForkGrand?.forkedFromTitle, 'Disp A')
+      const forkDispGrand = side1.find((i) => i.sessionId === 'sess-fork-disp-grand')
+      assert.equal(forkDispGrand?.isFork, undefined)
 
       // Initially sess-flip-conflict is accepted (no session-DB conflict yet).
       assert.equal(
@@ -1704,6 +1729,224 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         ['sess-conflict-ab', 'sess-conflict-ba']
       )
       depth10Collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
+    }
+  })
+
+  it('populates distinct sessionId vs provider native resumeSessionId, terminalId, agent, and canResume on ThreadTreeNode and ancestors', async () => {
+    const dir = makeTempDir('tt-resume-meta-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = new DatabaseSync(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      sdb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT,
+          epoch TEXT,
+          last_sequence INTEGER,
+          context_boundary INTEGER
+        );
+        CREATE TABLE journal_items (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          ordinal INTEGER NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0,
+          root INTEGER NOT NULL DEFAULT 1,
+          kind TEXT,
+          payload_json TEXT NOT NULL
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT NOT NULL,
+          adopted_native_id TEXT GENERATED ALWAYS AS (
+            CASE WHEN json_valid(record_json) THEN COALESCE(
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.nativeId'),
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.sessionId'),
+              json_extract(record_json,'$.providerHandleChain[#-1].handle.threadId')) END
+          ) VIRTUAL
+        );
+        CREATE INDEX agent_session_records_adopted_native
+          ON agent_session_records(adopted_native_id);
+        CREATE TABLE journal_item_subagent_names (
+          session_id TEXT NOT NULL,
+          epoch TEXT NOT NULL,
+          subagent_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          sequence INTEGER NOT NULL,
+          sequence_index INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL,
+          hidden INTEGER NOT NULL DEFAULT 0
+        );
+      `)
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+
+      const wsId = 'ws-meta'
+      const insChat = sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+      const insRec = sdb.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+
+      insChat.run('orca-parent', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-cur', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-child-ok', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-child-unsupported', wsId, 'ep-1', 1, 0)
+      insChat.run('orca-child-no-native', wsId, 'ep-1', 1, 0)
+
+      insRec.run(
+        'orca-parent',
+        JSON.stringify({
+          conversationName: 'Parent Leader',
+          provider: 'claude',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-parent-001' } }]
+        })
+      )
+      insRec.run(
+        'orca-cur',
+        JSON.stringify({
+          conversationName: 'Current Worker',
+          provider: 'codex',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-cur-002' } }]
+        })
+      )
+      insRec.run(
+        'orca-child-ok',
+        JSON.stringify({
+          conversationName: 'Child Supported',
+          provider: 'gemini',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-child-003' } }]
+        })
+      )
+      insRec.run(
+        'orca-child-unsupported',
+        JSON.stringify({
+          conversationName: 'Child Unsupported',
+          provider: 'custom-unsupported-agent',
+          location: { workspaceId: wsId },
+          providerHandleChain: [{ handle: { nativeId: 'native-child-004' } }]
+        })
+      )
+      insRec.run(
+        'orca-child-no-native',
+        JSON.stringify({
+          conversationName: 'Child Without Native ID',
+          provider: 'codex',
+          location: { workspaceId: wsId }
+        })
+      )
+
+      insDc.run('d-p', null, 'orca-parent', 'orca-cur', 'dispatched')
+      insWd.run('d-p', wsId, 'ready')
+      insDc.run('d-c1', null, 'orca-cur', 'orca-child-ok', 'dispatched')
+      insWd.run('d-c1', wsId, 'ready')
+      insDc.run('d-c2', null, 'orca-cur', 'orca-child-unsupported', 'dispatched')
+      insWd.run('d-c2', wsId, 'ready')
+      insDc.run('d-c3', null, 'orca-cur', 'orca-child-no-native', 'dispatched')
+      insWd.run('d-c3', wsId, 'ready')
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: 'term-parent', title: null, agent: 'claude', state: 'waiting', stateStartedAt: 1, sessionId: 'native-parent-001' },
+            { terminalId: 'term-cur', title: null, agent: 'codex', state: 'working', stateStartedAt: 2, sessionId: 'native-cur-002' },
+            { terminalId: 'term-child', title: null, agent: 'gemini', state: 'working', stateStartedAt: 3, sessionId: 'native-child-003' },
+            // Matching direct Orca ID without native handle MUST NOT leak internal session_id into resumeSessionId!
+            { terminalId: 'term-no-native', title: null, agent: 'codex', state: 'working', stateStartedAt: 4, sessionId: 'orca-child-no-native' }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-cur', agent: 'codex' })))
+      assert.equal(res.status, 'ready')
+      assert.ok(res.data?.threadTree)
+
+      // Ancestor enrichment
+      const ancestor = res.data.threadTree.ancestors[0]
+      assert.equal(ancestor?.sessionId, 'orca-parent')
+      assert.equal(ancestor?.resumeSessionId, 'native-parent-001')
+      assert.equal(ancestor?.terminalId, 'term-parent')
+      assert.equal(ancestor?.agent, 'claude')
+      assert.equal(ancestor?.canResume, true)
+
+      // Current node enrichment
+      const cur = res.data.threadTree.current
+      assert.equal(cur.sessionId, 'orca-cur')
+      assert.equal(cur.resumeSessionId, 'native-cur-002')
+      assert.equal(cur.terminalId, 'term-cur')
+      assert.equal(cur.agent, 'codex')
+      assert.equal(cur.canResume, true)
+
+      // Supported child
+      const cOk = cur.children.find((c) => c.sessionId === 'orca-child-ok')
+      assert.equal(cOk?.resumeSessionId, 'native-child-003')
+      assert.equal(cOk?.terminalId, 'term-child')
+      assert.equal(cOk?.agent, 'gemini')
+      assert.equal(cOk?.canResume, true)
+
+      // Unsupported agent child
+      const cUnsupported = cur.children.find((c) => c.sessionId === 'orca-child-unsupported')
+      assert.equal(cUnsupported?.resumeSessionId, 'native-child-004')
+      assert.equal(cUnsupported?.agent, 'custom-unsupported-agent')
+      assert.equal(cUnsupported?.canResume, false)
+
+      // Child with no native ID MUST NOT leak Orca internal session_id into resumeSessionId
+      const cNoNative = cur.children.find((c) => c.sessionId === 'orca-child-no-native')
+      assert.equal(cNoNative?.resumeSessionId, null)
+      assert.equal(cNoNative?.terminalId, 'term-no-native')
+      assert.equal(cNoNative?.canResume, false)
+
+      // Remote workspace selector_not_found fallback hides quietly with zero error box
+      const remoteRes = await createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async (wid) => {
+            if (wid) {
+              throw Object.assign(new Error('not indexed'), { code: 'selector_not_found' })
+            }
+            return []
+          }
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      }).collect(makeCtx(makeScope({ isRemote: true, hostConfirmedLocal: false, sessionId: 'orca-cur' })))
+      assert.deepEqual(remoteRes, { status: 'hidden', data: null })
+
+      collector.dispose?.()
     } finally {
       sdb.close()
       odb.close()

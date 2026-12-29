@@ -183,7 +183,9 @@ export function createWorkspaceReposView(
           bodyContainer.removeChild(bodyContainer.firstChild)
         }
 
-        bodyContainer.appendChild(renderRepoEntry(doc, data.primary, helpers))
+        if (data.primary) {
+          bodyContainer.appendChild(renderRepoEntry(doc, data.primary, helpers))
+        }
 
         if (data.additional.length > 0) {
           const toggleBtn = doc.createElement('button')

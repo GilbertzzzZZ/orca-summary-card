@@ -324,4 +324,176 @@ describe('Worker <-> Panel IPC integration', () => {
       runtime.dispose()
     }
   })
+
+  it('enforces generation/workspace ownership on action IPC handlers and handles worktree resume edge cases', async () => {
+    const hostCalls: Array<{ method: string; params: unknown }> = []
+    let failNextResume = false
+    let runningAgents: Array<{ sessionId?: string; terminalId?: string }> = []
+    let workspacesList: Array<{
+      id: string
+      kind: 'worktree' | 'folder'
+      name: string
+      projectId: string | null
+      path: string
+      branch: string | null
+      hostId: string | null
+    }> = [
+      {
+        id: 'proj::/tmp/demo-repo',
+        kind: 'worktree',
+        name: 'demo-repo',
+        projectId: 'proj-1',
+        path: '/tmp/demo-repo',
+        branch: 'main',
+        hostId: null
+      }
+    ]
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => Promise<unknown> | unknown>()
+    const mockOrca = {
+      api: { major: 1, minor: 10 },
+      log() {},
+      events: { on: () => ({ dispose() {} }) },
+      panels: {
+        handle(name: string, fn: (input: unknown, ctx: unknown) => Promise<unknown> | unknown) {
+          handlers.set(name, fn)
+          return { dispose: () => handlers.delete(name) }
+        },
+        post() {}
+      },
+      host: {
+        has: () => true,
+        async call(method: string, params?: unknown) {
+          hostCalls.push({ method, params })
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'proj::/tmp/demo-repo', branch: 'main', displayName: 'demo-repo', terminals: [] }
+          }
+          if (method === 'workspace.list') {
+            return { workspaces: workspacesList, truncated: false }
+          }
+          if (method === 'terminal.list') {
+            return { terminals: [{ id: 'term-owned' }], truncated: false }
+          }
+          if (method === 'agents.list') {
+            return { agents: runningAgents }
+          }
+          if (method === 'terminal.focus') {
+            return { focused: true }
+          }
+          if (method === 'workspace.create') {
+            return { workspaceId: 'proj::/tmp/new-wt' }
+          }
+          if (method === 'agent.resume') {
+            if (failNextResume) {
+              throw new Error('resume denied')
+            }
+            return { terminalId: 'term-resumed', started: true }
+          }
+          if (method === 'commands.run') {
+            return { ran: true }
+          }
+          if (method === 'statusBar.update') {
+            return { ok: true }
+          }
+          return null
+        }
+      }
+    } as unknown as OrcaWorkerApi
+
+    const runtime = await createWorkerRuntime(mockOrca, { collectors: [] })
+    try {
+      const gen = runtime.bus.getScope().generation
+
+      // Rejects stale generation with conflict.
+      await assert.rejects(
+        async () =>
+          handlers.get(IPC_METHODS.ACTION_RUN_COMMAND)!({
+            expectedGeneration: gen + 99,
+            targetWorkspaceId: 'proj::/tmp/demo-repo',
+            action: 'view.tasks'
+          }, {}),
+        (err: { code?: string }) => err.code === 'conflict'
+      )
+
+      // Rejects terminal outside target workspace.
+      await assert.rejects(
+        async () =>
+          handlers.get(IPC_METHODS.ACTION_FOCUS_TERMINAL)!({
+            expectedGeneration: gen,
+            targetWorkspaceId: 'proj::/tmp/demo-repo',
+            terminalId: 'term-foreign'
+          }, {}),
+        (err: { code?: string }) => err.code === 'conflict'
+      )
+
+      // Focuses owned terminal.
+      const focusRes = (await handlers.get(IPC_METHODS.ACTION_FOCUS_TERMINAL)!({
+        expectedGeneration: gen,
+        targetWorkspaceId: 'proj::/tmp/demo-repo',
+        terminalId: 'term-owned'
+      }, {})) as { ok: boolean; focused: boolean }
+      assert.equal(focusRes.ok, true)
+      assert.equal(focusRes.focused, true)
+
+      // Runs allowlisted command.
+      const cmdRes = (await handlers.get(IPC_METHODS.ACTION_RUN_COMMAND)!({
+        expectedGeneration: gen,
+        targetWorkspaceId: 'proj::/tmp/demo-repo',
+        action: 'view.tasks'
+      }, {})) as { ok: boolean; ran: boolean }
+      assert.equal(cmdRes.ok, true)
+      assert.equal(cmdRes.ran, true)
+
+      // Short-circuits already-running session instead of creating an orphan worktree.
+      runningAgents = [{ sessionId: 'native-1', terminalId: 'term-owned' }]
+      const alreadyRes = (await handlers.get(IPC_METHODS.ACTION_RESUME_IN_WORKTREE)!({
+        expectedGeneration: gen,
+        targetWorkspaceId: 'proj::/tmp/demo-repo',
+        agent: 'claude',
+        resumeSessionId: 'native-1'
+      }, {})) as { ok: boolean; status: string }
+      assert.equal(alreadyRes.ok, true)
+      assert.equal(alreadyRes.status, 'already-running')
+      assert.equal(hostCalls.some((c) => c.method === 'workspace.create'), false)
+
+      // Reports partial-workspace-created when create succeeds but resume throws, omitting null hostId.
+      runningAgents = []
+      failNextResume = true
+      const partialRes = (await handlers.get(IPC_METHODS.ACTION_RESUME_IN_WORKTREE)!({
+        expectedGeneration: gen,
+        targetWorkspaceId: 'proj::/tmp/demo-repo',
+        agent: 'claude',
+        resumeSessionId: 'native-2',
+        title: 'Fix Bug'
+      }, {})) as { ok: boolean; status: string; workspaceId?: string }
+      assert.equal(partialRes.ok, false)
+      assert.equal(partialRes.status, 'partial-workspace-created')
+      assert.equal(partialRes.workspaceId, 'proj::/tmp/new-wt')
+      const createCall = hostCalls.find((c) => c.method === 'workspace.create')
+      assert.ok(createCall)
+      assert.equal('hostId' in (createCall.params as Record<string, unknown>), false)
+
+      // Rejects folder workspace without calling workspace.create.
+      workspacesList = [
+        {
+          id: 'proj::/tmp/demo-repo',
+          kind: 'folder',
+          name: 'demo-repo',
+          projectId: null,
+          path: '/tmp/demo-repo',
+          branch: null,
+          hostId: null
+        }
+      ]
+      const folderRes = (await handlers.get(IPC_METHODS.ACTION_RESUME_IN_WORKTREE)!({
+        expectedGeneration: gen,
+        targetWorkspaceId: 'proj::/tmp/demo-repo',
+        agent: 'claude',
+        resumeSessionId: 'native-3'
+      }, {})) as { ok: boolean; status: string }
+      assert.equal(folderRes.ok, false)
+      assert.equal(folderRes.status, 'failed')
+    } finally {
+      runtime.dispose()
+    }
+  })
 })

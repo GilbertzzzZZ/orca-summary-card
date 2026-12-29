@@ -11,14 +11,18 @@ import { createTasksAndThreadsCollector } from '../../src/blocks/tasks-and-threa
 import {
   AGENTS_LIST_HOST_CAP,
   collectSideChats,
+  isSelectorNotFoundError,
+  listWorkspaceAgentsWithFallback,
   MAX_STORED_SIDE_CHATS,
   type SideChatsHostAdapter
 } from '../../src/blocks/tasks-and-threads/side-chats-collector.ts'
-import type {
-  AgentListEntry,
-  CurrentTaskData,
-  TasksAndThreadsData,
-  ThreadTreeData
+import {
+  isResumeSupportedAgent,
+  SUPPORTED_RESUME_AGENTS,
+  type AgentListEntry,
+  type CurrentTaskData,
+  type TasksAndThreadsData,
+  type ThreadTreeData
 } from '../../src/blocks/tasks-and-threads/types.ts'
 import {
   createTasksAndThreadsView,
@@ -451,8 +455,141 @@ describe('createTasksAndThreadsCollector', () => {
     assert.deepEqual(result.data, {
       currentTask,
       sideChats: null,
-      threadTree
+      threadTree: {
+        depth: 2,
+        ancestors: [
+          {
+            sessionId: 'sess-root',
+            title: 'Parent session',
+            terminalId: null,
+            agent: null,
+            resumeSessionId: null,
+            canResume: false
+          }
+        ],
+        current: {
+          sessionId: 'sess-current',
+          title: 'Current session',
+          state: 'working',
+          isCurrent: true,
+          kind: 'session',
+          terminalId: null,
+          agent: 'codex',
+          resumeSessionId: null,
+          canResume: false,
+          children: []
+        }
+      }
     })
+  })
+
+  it('validates the 26 supported resume agents and populates SideChatItem resume metadata', async () => {
+    assert.equal(SUPPORTED_RESUME_AGENTS.length, 26)
+    assert.equal(isResumeSupportedAgent('codex'), true)
+    assert.equal(isResumeSupportedAgent('claude'), true)
+    assert.equal(isResumeSupportedAgent('hermes'), true)
+    assert.equal(isResumeSupportedAgent('Claude'), true)
+    assert.equal(isResumeSupportedAgent('unknown-agent'), false)
+    assert.equal(isResumeSupportedAgent(null), false)
+
+    const { adapter } = makeHost([
+      {
+        terminalId: 't-1',
+        title: 'Supported chat',
+        agent: 'codex',
+        state: 'working',
+        stateStartedAt: 100,
+        sessionId: 'native-1'
+      },
+      {
+        terminalId: 't-2',
+        title: 'Unsupported chat',
+        agent: 'custom-cli',
+        state: 'done',
+        stateStartedAt: 90,
+        sessionId: 'native-2'
+      }
+    ])
+
+    const result = await collectSideChats(adapter, makeScope())
+    assert.ok(result)
+    assert.equal(result.items[0]?.resumeSessionId, 'native-1')
+    assert.equal(result.items[0]?.canResume, true)
+    assert.equal(result.items[1]?.resumeSessionId, 'native-2')
+    assert.equal(result.items[1]?.canResume, false)
+  })
+
+  it('falls back to listAgents() on remote/unindexed selector_not_found and hides quietly when unavailable', async () => {
+    const selectorErr = Object.assign(new Error('Workspace not indexed'), {
+      code: 'selector_not_found'
+    })
+    const actionErr = Object.assign(new Error('Remote RPC action_failed'), {
+      code: 'action_failed'
+    })
+    assert.equal(isSelectorNotFoundError(selectorErr), true)
+    assert.equal(isSelectorNotFoundError(actionErr), false)
+
+    // Case 1: remote workspace where listAgents(workspaceId) throws selector_not_found
+    // and parameterless listAgents() succeeds (filtering out other workspaces when tagged).
+    const calls1: Array<string | undefined> = []
+    const fallbackOkHost: SideChatsHostAdapter = {
+      async listAgents(workspaceId) {
+        calls1.push(workspaceId)
+        if (workspaceId) {
+          throw selectorErr
+        }
+        return [
+          {
+            terminalId: 't-other',
+            title: 'Other workspace',
+            agent: 'codex',
+            state: 'working',
+            stateStartedAt: 200,
+            sessionId: 'native-other',
+            workspaceId: 'ws-other'
+          } as AgentListEntry,
+          {
+            terminalId: 't-remote',
+            title: 'Remote peer',
+            agent: 'claude',
+            state: 'done',
+            stateStartedAt: 100,
+            sessionId: 'native-remote'
+          }
+        ]
+      }
+    }
+
+    const remoteScope = makeScope({ isRemote: true, hostConfirmedLocal: false })
+    const list1 = await listWorkspaceAgentsWithFallback(fallbackOkHost, remoteScope)
+    assert.deepEqual(calls1, ['ws-alpha', undefined])
+    assert.equal(list1?.length, 1)
+    assert.equal(list1?.[0]?.sessionId, 'native-remote')
+
+    // Case 2: remote workspace where both calls fail -> quietly hidden (never red error).
+    const bothFailCollector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        async listAgents(workspaceId) {
+          throw workspaceId ? actionErr : new Error('remote offline')
+        }
+      }
+    })
+    const hiddenRes = await bothFailCollector.collect(makeContext(remoteScope))
+    assert.deepEqual(hiddenRes, { status: 'hidden', data: null })
+
+    // Case 3: local unindexed workspace throwing selector_not_found falls back quietly.
+    const unindexedLocalCollector = createTasksAndThreadsCollector({
+      sideChatsHost: {
+        async listAgents(workspaceId) {
+          if (workspaceId) {
+            throw selectorErr
+          }
+          return []
+        }
+      }
+    })
+    const localHiddenRes = await unindexedLocalCollector.collect(makeContext(makeScope()))
+    assert.deepEqual(localHiddenRes, { status: 'hidden', data: null })
   })
 })
 

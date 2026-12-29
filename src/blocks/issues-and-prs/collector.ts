@@ -184,6 +184,7 @@ function toPrViewModel(
       title: meta.title,
       state: meta.state,
       ciStatus: meta.ciStatus,
+      commentCount: meta.commentCount,
       url: ref.url ? (meta.url || ref.url) : null,
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
@@ -200,6 +201,7 @@ function toPrViewModel(
     title: ref.title,
     state: null,
     ciStatus: null,
+    commentCount: null,
     url: ref.url,
     createdAt: null,
     updatedAt: null,
@@ -237,9 +239,8 @@ export function createIssuesAndPrsCollector(
 
       if (scope.isRemote || !scope.hostConfirmedLocal) {
         return {
-          status: 'degraded',
-          data: null,
-          degradedReason: 'Remote workspace references unavailable'
+          status: 'hidden',
+          data: null
         }
       }
 

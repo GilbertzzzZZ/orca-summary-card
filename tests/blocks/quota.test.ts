@@ -16,6 +16,8 @@ import {
 import {
   AGENT_TO_PROVIDER_KEY,
   computeTimeRemainingPercent,
+  formatAccountLabel,
+  formatCompactQuotaWindowLabel,
   formatCountdown,
   normalizeEpochMs,
   parseAccountListRateLimits
@@ -323,45 +325,45 @@ describe('Block 5: Quota parser & helpers', () => {
   it('parses Claude, Codex, Antigravity, Copilot, DeepSeek, OpenCode Go, and error/unavailable providers', () => {
     const parsed = parseAccountListRateLimits(createSampleAccountListPayload(nowMs), nowMs)
 
-    // Claude: 5h + weekly, seconds & ms resetsAt normalized
+    // Claude: 5H + 7D, full email preserved, seconds & ms resetsAt normalized
     const claude = parsed.providers.claude
     assert.ok(claude)
     assert.equal(claude.displayName, 'Claude')
     assert.equal(claude.planType, 'Pro')
-    assert.equal(claude.accountLabel, 'user-b')
+    assert.equal(claude.accountLabel, 'user-b@example.com')
     assert.equal(claude.kind, 'windows')
     assert.equal(claude.bars.length, 2)
-    assert.equal(claude.bars[0]?.label, '5h')
+    assert.equal(claude.bars[0]?.label, '5H')
     assert.equal(claude.bars[0]?.usedPercent, 3)
     assert.equal(claude.bars[0]?.remainingPercent, 97)
     assert.equal(claude.bars[0]?.resetsAt, nowMs + (4 * 3600 + 12 * 60) * 1000)
-    assert.equal(claude.bars[1]?.label, 'Weekly')
+    assert.equal(claude.bars[1]?.label, '7D')
     assert.equal(claude.bars[1]?.remainingPercent, 45.7)
 
-    // Codex: weekly + reset credits
+    // Codex: weekly (7D) + reset credits + full email preserved
     const codex = parsed.providers.codex
     assert.ok(codex)
     assert.equal(codex.status, 'ok')
-    assert.equal(codex.accountLabel, 'user-c')
+    assert.equal(codex.accountLabel, 'user-c@example.com')
     assert.deepEqual(codex.resetCredits, {
       availableCount: 2,
       nextExpiresAt: nowMs + 12 * 86400 * 1000
     })
 
-    // Antigravity: 4 buckets with name and group+windowName labels
+    // Antigravity: 4 buckets with name and group+windowName labels, full email preserved
     const ag = parsed.providers.antigravity
     assert.ok(ag)
-    assert.equal(ag.accountLabel, 'user-a')
+    assert.equal(ag.accountLabel, 'user-a@example.com')
     assert.deepEqual(
       ag.bars.map((b) => b.label),
       ['Gemini 5h', 'Gemini 7d', '3P 5h', '3P 7d']
     )
     assert.equal(ag.bars[1]?.remainingPercent, 78)
 
-    // Copilot: buckets + usageMetadata email label
+    // Copilot: buckets + usageMetadata full email label
     const copilot = parsed.providers.copilot
     assert.ok(copilot)
-    assert.equal(copilot.accountLabel, 'user-d')
+    assert.equal(copilot.accountLabel, 'user-d@example.com')
     assert.equal(copilot.bars[0]?.label, 'Premium Monthly')
     assert.equal(copilot.bars[0]?.remainingPercent, 15)
 
@@ -420,8 +422,8 @@ describe('Block 5: Quota parser & helpers', () => {
     assert.equal(clamped.providers.claude?.bars[1]?.usedPercent, 0)
     assert.equal(clamped.providers.claude?.bars[1]?.remainingPercent, 100)
 
-    assert.equal(formatCountdown(nowMs + (3 * 86400 + 18 * 3600) * 1000, nowMs), '3d 18h')
-    assert.equal(formatCountdown(nowMs + (4 * 3600 + 12 * 60) * 1000, nowMs), '4h 12m')
+    assert.equal(formatCountdown(nowMs + (3 * 86400 + 18 * 3600) * 1000, nowMs), '3D 18H')
+    assert.equal(formatCountdown(nowMs + (4 * 3600 + 12 * 60) * 1000, nowMs), '4H 12m')
     assert.equal(formatCountdown(nowMs + 28 * 60 * 1000, nowMs), '28m')
     assert.equal(formatCountdown(nowMs + 10_000, nowMs), '<1m')
     assert.equal(formatCountdown(null, nowMs), null)
@@ -430,6 +432,58 @@ describe('Block 5: Quota parser & helpers', () => {
     assert.equal(computeTimeRemainingPercent(nowMs + 600 * 60_000, 300, nowMs), 100)
     assert.equal(computeTimeRemainingPercent(nowMs - 10_000, 300, nowMs), 0)
     assert.equal(computeTimeRemainingPercent(nowMs + 1000, null, nowMs), null)
+  })
+
+  it('preserves full email labels up to 120 chars, formats compact uppercase window labels, and sorts 5H above 7D per group', () => {
+    assert.equal(formatAccountLabel('  alice.smith@example.com  '), 'alice.smith@example.com')
+    const longEmail = `${'a'.repeat(115)}@example.com`
+    const clampedEmail = formatAccountLabel(longEmail)
+    assert.ok(clampedEmail)
+    assert.equal(clampedEmail.length, 120)
+    assert.ok(clampedEmail.endsWith('…'))
+
+    assert.equal(formatCompactQuotaWindowLabel('Gemini Models · Five Hour'), 'Gemini 5H')
+    assert.equal(formatCompactQuotaWindowLabel('Gemini Models · Weekly'), 'Gemini 7D')
+    assert.equal(formatCompactQuotaWindowLabel('Claude and GPT models · Five Hour'), 'Claude/GPT 5H')
+    assert.equal(formatCompactQuotaWindowLabel('Claude and GPT models · Weekly'), 'Claude/GPT 7D')
+    assert.equal(formatCompactQuotaWindowLabel('5h'), '5H')
+    assert.equal(formatCompactQuotaWindowLabel('7d'), '7D')
+    assert.equal(formatCompactQuotaWindowLabel('Weekly'), '7D')
+
+    const parsed = parseAccountListRateLimits(
+      {
+        ok: true,
+        result: {
+          rateLimits: {
+            antigravity: {
+              provider: 'antigravity',
+              status: 'ok',
+              buckets: [
+                { id: 'gem-7d', name: 'Gemini Models · Weekly', usedPercent: 22, windowMinutes: 10_080 },
+                { id: '3p-7d', name: 'Claude and GPT models · Weekly', usedPercent: 13, windowMinutes: 10_080 },
+                { id: 'gem-5h', name: 'Gemini Models · Five Hour', usedPercent: 5, windowMinutes: 300 },
+                { id: '3p-5h', name: 'Claude and GPT models · Five Hour', usedPercent: 0, windowMinutes: 300 }
+              ]
+            }
+          }
+        }
+      },
+      nowMs
+    )
+    // Original full bar.label is preserved for tooltip/aria-label, while 5H is ordered before 7D inside each group.
+    assert.deepEqual(
+      parsed.providers.antigravity?.bars.map((b) => b.label),
+      [
+        'Gemini Models · Five Hour',
+        'Gemini Models · Weekly',
+        'Claude and GPT models · Five Hour',
+        'Claude and GPT models · Weekly'
+      ]
+    )
+    assert.deepEqual(
+      parsed.providers.antigravity?.bars.map((b) => formatCompactQuotaWindowLabel(b.label)),
+      ['Gemini 5H', 'Gemini 7D', 'Claude/GPT 5H', 'Claude/GPT 7D']
+    )
   })
 })
 
@@ -461,7 +515,7 @@ describe('Block 5: Quota collector', () => {
     assert.equal(result.data?.state, 'provider')
     assert.equal(result.data?.scopeHonestyNote, 'Local active account')
     assert.equal(result.data?.activeProvider?.providerKey, 'claude')
-    assert.equal(result.data?.activeProvider?.accountLabel, 'user-b')
+    assert.equal(result.data?.activeProvider?.accountLabel, 'user-b@example.com')
     assert.equal(summaries.length, 1)
     assert.equal(bus.getQuotaSummary()?.provider, 'Copilot')
     assert.equal(bus.getQuotaSummary()?.remainingPercent, 15)
@@ -553,11 +607,11 @@ describe('Block 5: Quota collector', () => {
     const elapsedMs = Date.now() - startedAt
 
     assert.ok(elapsedMs < 50, `Expected immediate return, got ${elapsedMs}ms`)
-    assert.equal(res.status, 'degraded')
+    assert.equal(res.status, 'ready')
     assert.equal(res.data?.state, 'remote-unavailable')
     assert.equal(res.data?.scopeHonestyNote, 'Unavailable for remote account')
     assert.equal(res.data?.activeProvider, null)
-    assert.equal(res.degradedReason, 'Unavailable for remote account')
+    assert.equal(res.degradedReason, undefined)
 
     releaseFetch()
     collector.dispose?.()
@@ -784,9 +838,9 @@ describe('Block 5: Quota view', () => {
     const marker = meterRow.findOne((el) => el.className === 'sc-meter-marker')
     assert.ok(marker)
     const valueEl = meterRow.findOne((el) => el.className === 'sc-meter-value')
-    assert.equal(valueEl?.textContent, '97% · 6d 14h')
+    assert.equal(valueEl?.textContent, '97% · 6D 14H')
     const creditsEl = root.findOne((el) => el.className.includes('sc-quota-reset-credits'))
-    assert.equal(creditsEl?.textContent, 'Reset credits: 2 available (expires in 12d)')
+    assert.equal(creditsEl?.textContent, 'Reset credits: 2 available (expires in 12D)')
 
     const remainingMarker = Number(marker.getAttribute('data-marker-percent'))
     const modeBtn = root.findOne((el) => el.className.includes('sc-quota-mode-btn'))
@@ -799,7 +853,7 @@ describe('Block 5: Quota view', () => {
     const updatedModeBtn = root.findOne((el) => el.className.includes('sc-quota-mode-btn'))
     assert.equal(updatedModeBtn?.textContent, 'Used')
     const updatedValue = root.findOne((el) => el.className === 'sc-meter-value')
-    assert.equal(updatedValue?.textContent, '3% · 6d 14h')
+    assert.equal(updatedValue?.textContent, '3% · 6D 14H')
     const updatedMarker = Number(
       root.findOne((el) => el.className === 'sc-meter-marker')?.getAttribute('data-marker-percent')
     )

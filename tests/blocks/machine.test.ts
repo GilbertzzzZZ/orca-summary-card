@@ -2,27 +2,40 @@ import assert from 'node:assert/strict'
 import type os from 'node:os'
 import { describe, it } from 'node:test'
 import {
+  MAX_BLOCK_SNAPSHOT_BYTES,
+  MAX_BLOCK_SNAPSHOT_DEPTH,
+  MAX_BLOCK_SNAPSHOT_OBJECTS,
   buildScopeKey,
   type ActiveScope,
   type BlockSnapshot,
   type BlockViewHelpers
 } from '../../src/core/block-contract.ts'
 import { ContextBus } from '../../src/core/context-bus.ts'
+import { measureHostPayloadCost } from '../../src/core/ipc.ts'
 import {
-  createMachineCollector,
+  CPU_BASELINE_MAX_AGE_MS,
   MACHINE_COLLECTOR_TIMEOUT_MS,
   MACHINE_POLL_INTERVAL_MS,
-  REMOTE_UNAVAILABLE_MESSAGE
+  MAX_HISTORY_POINTS,
+  REMOTE_UNAVAILABLE_MESSAGE,
+  createMachineCollector
 } from '../../src/blocks/machine/collector.ts'
 import {
+  UNAVAILABLE_METRIC,
+  computeCpuDelta,
   computeCpuPercent,
   formatBytesGb,
+  parseDarwinGpuCoreCount,
+  parseDarwinGpuUtilization,
   parseDarwinVmStat,
   parseDfOutput,
   parseLinuxMeminfo,
-  sampleLocalVitals
+  readStaticHostChipInfo,
+  sampleGpuMetric,
+  sampleLocalVitals,
+  snapshotCpuTimes
 } from '../../src/blocks/machine/local-vitals.ts'
-import type { MachineBlockData } from '../../src/blocks/machine/types.ts'
+import type { HostChipInfo, MachineBlockData } from '../../src/blocks/machine/types.ts'
 import { createMachineView, getMachineMetricTone } from '../../src/blocks/machine/view.ts'
 
 class FakeElement {
@@ -262,23 +275,214 @@ describe('Block 6: Machine parsers & helpers', () => {
     assert.equal(formatBytesGb(16 * gib), '16 GB')
     assert.equal(formatBytesGb(420.4 * gib), '420 GB')
   })
+
+  it('rejects CPU micro-windows (< 1000 ms or < 100 ticks) and preserves previous baseline', async () => {
+    const prev = snapshotCpuTimes([makeCpuInfo(200, 100, 700)], 10_000)
+    assert.ok(prev)
+    assert.equal(prev.sampledAt, 10_000)
+
+    // 20 ms micro-window with 0 idle ticks would spike to 100% without protection.
+    const spikeCurr = snapshotCpuTimes([makeCpuInfo(250, 150, 700)], 10_020)
+    assert.ok(spikeCurr)
+    assert.deepEqual(computeCpuDelta(prev, spikeCurr, 1_000), { status: 'too-short' })
+    assert.equal(computeCpuPercent(prev, spikeCurr, 1_000), null)
+
+    // Even with >= 1000 ms elapsed, tiny tick deltas (< 100) are rejected as too-short.
+    const tinyTickCurr = snapshotCpuTimes([makeCpuInfo(220, 110, 710)], 12_000)
+    assert.deepEqual(computeCpuDelta(prev, tinyTickCurr, 1_000), { status: 'too-short' })
+
+    // Explicit minElapsedMs: 0 bypasses micro-window guard.
+    assert.deepEqual(computeCpuDelta(prev, spikeCurr, 0), { status: 'ok', percent: 100 })
+
+    // sampleLocalVitals preserves lastValidCpuMetric and refuses to overwrite baseline.
+    let updatedBaseline: unknown = null
+    const lastValid = { available: true, percent: 14, valueText: '14%' }
+    const sample = await sampleLocalVitals({
+      prevCpuSample: prev,
+      lastValidCpuMetric: lastValid,
+      minCpuElapsedMs: 1_000,
+      onCpuSample: (next) => {
+        updatedBaseline = next
+      },
+      deps: {
+        platform: 'linux',
+        now: () => 10_025,
+        cpus: () => [makeCpuInfo(290, 190, 700)],
+        totalmem: () => 16 * 1024 ** 3,
+        readTextFile: async () => 'MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n',
+        runCommand: async () => ({
+          stdout: 'Filesystem 1024-blocks Used Available Use% Mounted on\n/dev/d 1000 400 600 40% /'
+        })
+      }
+    })
+    assert.equal(sample.cpuTooShort, true)
+    assert.deepEqual(sample.cpu, lastValid)
+    assert.deepEqual(sample.cpuSample, prev)
+    assert.equal(updatedBaseline, null)
+    // Spaced slash formatting and structured fields populated on Memory and Disk.
+    assert.equal(sample.memory.unit, 'GB')
+    assert.equal(sample.memory.usedText, '7.8')
+    assert.equal(sample.memory.totalText, '15.6')
+    assert.equal(sample.memory.valueText, '7.8 / 15.6 GB')
+    assert.equal(sample.disk.unit, 'GB')
+    assert.equal(sample.disk.valueText, `${sample.disk.usedText} / ${sample.disk.totalText} GB`)
+  })
+
+  it('parses macOS GPU utilization and core counts from IOAccelerator output and handles non-darwin fallback', async () => {
+    const sampleIoreg = [
+      '+-o AGXAcceleratorG16G  <class IOAccelerator>',
+      '  {',
+      '    "Device Utilization %" = 99',
+      '    "PerformanceStatistics" = {"In use system memory (driver)"=0,"Tiler Utilization %"=16,"Renderer Utilization %"=15,"Device Utilization %"=16,"SplitSceneCount"=0}',
+      '    "gpu-core-count" = 10',
+      '  }'
+    ].join('\n')
+
+    assert.equal(parseDarwinGpuUtilization(sampleIoreg), 16)
+    assert.equal(parseDarwinGpuCoreCount(sampleIoreg), 10)
+
+    // Clamping out-of-range values inside PerformanceStatistics and ignoring outside keys.
+    assert.equal(
+      parseDarwinGpuUtilization('"PerformanceStatistics" = {"Device Utilization %"=142}'),
+      100
+    )
+    assert.equal(
+      parseDarwinGpuUtilization('"PerformanceStatistics" = {"Device Utilization %"=-4}'),
+      0
+    )
+    assert.equal(
+      parseDarwinGpuUtilization('"Device Utilization %" = 55'),
+      null
+    )
+    assert.equal(parseDarwinGpuUtilization(''), null)
+    assert.equal(parseDarwinGpuCoreCount('"gpu-core-count" = 0'), null)
+    assert.equal(parseDarwinGpuCoreCount('no gpu info'), null)
+
+    // Non-darwin GPU returns UNAVAILABLE_METRIC without invoking subprocesses.
+    let called = false
+    const linuxGpu = await sampleGpuMetric(
+      'linux',
+      async () => {
+        called = true
+        return { stdout: sampleIoreg }
+      },
+      1_500
+    )
+    assert.equal(called, false)
+    assert.deepEqual(linuxGpu, UNAVAILABLE_METRIC)
+  })
+
+  it('reads static host chip info for Apple Silicon, Intel partial sysctl, and non-darwin fallback', async () => {
+    const gib = 1024 ** 3
+    const appleChip = await readStaticHostChipInfo({
+      platform: 'darwin',
+      arch: 'arm64',
+      totalmem: () => 16 * gib,
+      cpus: () => Array.from({ length: 10 }, () => makeCpuInfo(100, 50, 850)),
+      runCommand: async (command) => {
+        if (command === 'sysctl') {
+          return {
+            stdout: [
+              'machdep.cpu.brand_string: Apple M4',
+              'hw.ncpu: 10',
+              'hw.perflevel0.physicalcpu: 4',
+              'hw.perflevel1.physicalcpu: 6'
+            ].join('\n')
+          }
+        }
+        return { stdout: '"gpu-core-count" = 10' }
+      }
+    })
+    assert.equal(appleChip.brand, 'Apple M4')
+    assert.equal(appleChip.summary, 'Apple M4 · 10C (4P+6E) / 10G')
+    assert.equal(appleChip.detail, 'Apple M4 · 10C (4P+6E) / 10G · arm64 · 16 GB')
+    assert.equal(appleChip.cpuCores, 10)
+    assert.equal(appleChip.perfCores, 4)
+    assert.equal(appleChip.effCores, 6)
+    assert.equal(appleChip.gpuCores, 10)
+    assert.equal(appleChip.arch, 'arm64')
+
+    // Intel Mac: sysctl exits non-zero on missing perflevel keys while still returning valid stdout.
+    const intelChip = await readStaticHostChipInfo({
+      platform: 'darwin',
+      arch: 'x64',
+      totalmem: () => 32 * gib,
+      cpus: () => Array.from({ length: 12 }, () => makeCpuInfo(100, 50, 850)),
+      runCommand: async (command) => {
+        if (command === 'sysctl') {
+          const err = new Error('exit 1') as Error & { stdout: string }
+          err.stdout = [
+            'machdep.cpu.brand_string: Intel Core i7',
+            'hw.ncpu: 12'
+          ].join('\n')
+          throw err
+        }
+        throw new Error('ioreg unavailable')
+      }
+    })
+    assert.equal(intelChip.summary, 'Intel Core i7 · 12C')
+    assert.equal(intelChip.detail, 'Intel Core i7 · 12C · x64 · 32 GB')
+    assert.equal(intelChip.perfCores, null)
+    assert.equal(intelChip.effCores, null)
+    assert.equal(intelChip.gpuCores, null)
+
+    // Non-darwin fallback never runs sysctl or ioreg.
+    let cmdCalls = 0
+    const linuxChip = await readStaticHostChipInfo({
+      platform: 'linux',
+      arch: 'x64',
+      totalmem: () => 64 * gib,
+      cpus: () =>
+        Array.from({ length: 8 }, () => ({
+          model: 'Synthetic Server CPU',
+          speed: 3000,
+          times: { user: 100, nice: 0, sys: 50, idle: 850, irq: 0 }
+        })),
+      runCommand: async () => {
+        cmdCalls += 1
+        return { stdout: '' }
+      }
+    })
+    assert.equal(cmdCalls, 0)
+    assert.equal(linuxChip.summary, 'Synthetic Server CPU · 8C')
+    assert.equal(linuxChip.detail, 'Synthetic Server CPU · 8C · x64 · 64 GB')
+  })
 })
 
 describe('Block 6: Machine collector & fault isolation', () => {
-  it('isolates single df failure so CPU (on valid delta) and Memory remain available, and degrades failed vm_stat/meminfo to N/A', async () => {
+  it('isolates single df failure so CPU (on valid delta) and Memory remain available, ignores GPU failure, and degrades failed vm_stat/meminfo to N/A', async () => {
     const gib = 1024 ** 3
     const bus = new ContextBus('rt-test')
     let cpuTick = 0
     let currentTime = 1_700_000_000_000
+    let chipCalls = 0
     const collector = createMachineCollector({
       now: () => currentTime,
+      readChipInfo: async (): Promise<HostChipInfo> => {
+        chipCalls += 1
+        return {
+          brand: 'Apple M4',
+          summary: 'Apple M4 · 10C (4P+6E) / 10G',
+          detail: 'Apple M4 · 10C (4P+6E) / 10G · arm64 · 16 GB',
+          cpuCores: 10,
+          perfCores: 4,
+          effCores: 6,
+          gpuCores: 10,
+          arch: 'arm64'
+        }
+      },
       deps: {
         platform: 'darwin',
+        statDev: () => 16777234,
         cpus: () => {
           cpuTick += 1
-          return cpuTick === 1
-            ? [makeCpuInfo(200, 50, 750)]
-            : [makeCpuInfo(350, 150, 1500)]
+          if (cpuTick === 1) {
+            return [makeCpuInfo(200, 50, 750)]
+          }
+          if (cpuTick === 2) {
+            return [makeCpuInfo(350, 150, 1500)]
+          }
+          return [makeCpuInfo(500, 250, 2250)]
         },
         loadavg: () => [1.25, 1.1, 0.95],
         totalmem: () => 16 * gib,
@@ -286,6 +490,9 @@ describe('Block 6: Machine collector & fault isolation', () => {
         runCommand: async (command) => {
           if (command === 'df') {
             throw new Error('df timed out')
+          }
+          if (command === 'ioreg') {
+            throw new Error('ioreg unavailable')
           }
           return {
             stdout: [
@@ -305,15 +512,19 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(collector.refreshOnScopeChange, true)
     assert.equal(collector.timeoutMs, MACHINE_COLLECTOR_TIMEOUT_MS)
 
-    // First collect establishes CPU baseline (must not fabricate % from boot lifetime or loadavg).
+    // First collect establishes CPU baseline (must not fabricate % or flash CPU unavailable).
     const warmup = await collector.collect({
       scope: makeScope(),
       signal: new AbortController().signal,
       bus,
       manual: false
     })
+    assert.equal(chipCalls, 1)
+    assert.equal(warmup.status, 'degraded')
+    assert.equal(warmup.degradedReason, 'Disk unavailable')
     assert.equal(warmup.data?.cpu.available, false)
     assert.equal(warmup.data?.cpu.valueText, 'N/A')
+    assert.equal(warmup.data?.gpu.available, false)
     assert.equal(warmup.data?.memory.available, true)
     assert.equal(warmup.data?.disk.available, false)
 
@@ -326,27 +537,31 @@ describe('Block 6: Machine collector & fault isolation', () => {
       manual: false
     })
 
+    assert.equal(chipCalls, 1)
     assert.equal(result.status, 'degraded')
     assert.equal(result.degradedReason, 'Disk unavailable')
     assert.equal(result.data?.state, 'local')
     assert.equal(result.data?.cpu.available, true)
     assert.equal(result.data?.cpu.percent, 25)
     assert.equal(result.data?.cpu.valueText, '25%')
+    assert.equal(result.data?.gpu.available, false)
     assert.equal(result.data?.memory.available, true)
     assert.equal(result.data?.disk.available, false)
     assert.equal(result.data?.disk.percent, null)
     assert.equal(result.data?.disk.valueText, 'N/A')
 
-    // After > 30s sleep gap, stale CPU baseline expires cleanly to N/A instead of sleep-long average.
-    currentTime += 45_000
+    // After > 30s sleep gap, stale CPU baseline re-primes silently and preserves lastValidCpuMetric.
+    currentTime += CPU_BASELINE_MAX_AGE_MS + 15_000
     const postSleep = await collector.collect({
       scope: makeScope(),
       signal: new AbortController().signal,
       bus,
       manual: false
     })
-    assert.equal(postSleep.data?.cpu.available, false)
-    assert.equal(postSleep.data?.cpu.valueText, 'N/A')
+    assert.equal(postSleep.degradedReason, 'Disk unavailable')
+    assert.equal(postSleep.data?.cpu.available, true)
+    assert.equal(postSleep.data?.cpu.percent, 25)
+    assert.equal(postSleep.data?.cpu.valueText, '25%')
     collector.dispose?.()
 
     // Darwin vm_stat failure and Linux /proc/meminfo failure must return N/A (never os.freemem()).
@@ -361,12 +576,17 @@ describe('Block 6: Machine collector & fault isolation', () => {
           if (command === 'vm_stat') {
             throw new Error('vm_stat failed')
           }
+          if (command === 'ioreg') {
+            return { stdout: '"PerformanceStatistics" = {"Device Utilization %"=22}' }
+          }
           return { stdout: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/d 1000 400 600 40% /' }
         }
       }
     })
     assert.equal(darwinMemFail.memory.available, false)
     assert.equal(darwinMemFail.memory.valueText, 'N/A')
+    assert.equal(darwinMemFail.gpu.available, true)
+    assert.equal(darwinMemFail.gpu.percent, 22)
     assert.equal(darwinMemFail.disk.available, true)
 
     const linuxMemFail = await sampleLocalVitals({
@@ -388,7 +608,231 @@ describe('Block 6: Machine collector & fault isolation', () => {
     assert.equal(linuxMemFail.memory.valueText, 'N/A')
   })
 
-  it('returns remote-unavailable with data=null in 0 ms without invoking local commands', async () => {
+  it('reuses cached snapshot on same-host same-volume scope changes, refreshes on new dev or manual refresh, and never flashes CPU degraded on sleep/wake', async () => {
+    const gib = 1024 ** 3
+    const bus = new ContextBus('rt-test')
+    let currentTime = 1_700_000_000_000
+    let commandCalls = 0
+    let cpuTick = 0
+    const devByPath = new Map<string, number>([
+      ['/workspace/alpha', 100],
+      ['/workspace/beta', 100],
+      ['/Volumes/External/gamma', 200]
+    ])
+
+    const collector = createMachineCollector({
+      now: () => currentTime,
+      deps: {
+        platform: 'darwin',
+        statDev: (filePath) => devByPath.get(filePath) ?? null,
+        cpus: () => {
+          cpuTick += 1
+          return [makeCpuInfo(cpuTick * 200, cpuTick * 50, cpuTick * 1750)]
+        },
+        loadavg: () => [1.0, 0.9, 0.8],
+        totalmem: () => 16 * gib,
+        runCommand: async (command) => {
+          commandCalls += 1
+          if (command === 'ioreg') {
+            return { stdout: '"PerformanceStatistics" = {"Device Utilization %"=12}\n"gpu-core-count" = 10' }
+          }
+          if (command === 'sysctl') {
+            return { stdout: 'machdep.cpu.brand_string: Apple M4\nhw.ncpu: 10' }
+          }
+          if (command === 'vm_stat') {
+            return {
+              stdout: [
+                'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+                'Pages active: 250000.',
+                'Pages wired down: 100000.',
+                'Pages occupied by compressor: 50000.'
+              ].join('\n')
+            }
+          }
+          return {
+            stdout: 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/d 1000000 500000 500000 50% /'
+          }
+        }
+      }
+    })
+
+    // Initial warmup returns status: 'ready' (no yellow CPU unavailable banner).
+    const first = await collector.collect({
+      scope: makeScope({ workspacePath: '/workspace/alpha', sessionId: 's1' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(first.status, 'ready')
+    assert.equal(first.data?.history?.timestamps.length, 1)
+    const callsAfterFirst = commandCalls
+
+    // Same-host same-volume thread switch within 8 s: 0 subprocess calls, 0 duplicate history points.
+    currentTime += 200
+    const cached = await collector.collect({
+      scope: makeScope({ workspacePath: '/workspace/beta', sessionId: 's2' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(cached.status, 'ready')
+    assert.equal(commandCalls, callsAfterFirst)
+    assert.equal(cached.data?.history?.timestamps.length, 1)
+
+    // Advance past pollIntervalMs to record a valid CPU reading (12.5%).
+    currentTime += MACHINE_POLL_INTERVAL_MS
+    const second = await collector.collect({
+      scope: makeScope({ workspacePath: '/workspace/beta', sessionId: 's2' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(second.status, 'ready')
+    assert.equal(second.data?.cpu.available, true)
+    assert.equal(second.data?.cpu.percent, 12.5)
+    assert.equal(second.data?.gpu.available, true)
+    assert.equal(second.data?.gpu.percent, 12)
+    assert.equal(second.data?.history?.timestamps.length, 2)
+    const callsAfterSecond = commandCalls
+
+    // Manual refresh inside micro-window bypasses cache, preserves last valid CPU, and does not overwrite baseline.
+    currentTime += 150
+    const manual = await collector.collect({
+      scope: makeScope({ workspacePath: '/workspace/beta', sessionId: 's2' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: true
+    })
+    assert.ok(commandCalls > callsAfterSecond)
+    assert.equal(manual.status, 'ready')
+    assert.equal(manual.data?.cpu.percent, 12.5)
+    assert.equal(manual.data?.history?.timestamps.length, 3)
+    const callsAfterManual = commandCalls
+
+    // Different mounted volume dev triggers a fresh sample even within pollIntervalMs.
+    currentTime += 100
+    const diffVol = await collector.collect({
+      scope: makeScope({ workspacePath: '/Volumes/External/gamma', sessionId: 's3' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.ok(commandCalls > callsAfterManual)
+    assert.equal(diffVol.status, 'ready')
+    assert.equal(diffVol.data?.history?.timestamps.length, 4)
+
+    // Sleep/wake baseline expiry (> 30s) returns status: 'ready' silently without flashing degraded.
+    currentTime += CPU_BASELINE_MAX_AGE_MS + 10_000
+    const postWake = await collector.collect({
+      scope: makeScope({ workspacePath: '/Volumes/External/gamma', sessionId: 's3' }),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(postWake.status, 'ready')
+    assert.equal(postWake.degradedReason, undefined)
+    assert.equal(postWake.data?.cpu.available, true)
+    assert.equal(postWake.data?.cpu.percent, 12.5)
+    assert.equal(postWake.data?.history?.timestamps.length, 5)
+    collector.dispose?.()
+  })
+
+  it('evicts oldest points beyond 240 in the trend ring buffer and stays well under host payload caps', async () => {
+    const bus = new ContextBus('rt-test')
+    let currentTime = 1_700_000_000_000
+    let seq = 0
+
+    const collector = createMachineCollector({
+      now: () => currentTime,
+      sampleVitals: async (opts) => {
+        seq += 1
+        return {
+          cpu: { available: true, percent: seq % 100, valueText: `${seq % 100}%` },
+          gpu: { available: true, percent: (seq * 3) % 100, valueText: `${(seq * 3) % 100}%` },
+          memory: {
+            available: true,
+            percent: 68.5,
+            valueText: '11 / 16 GB',
+            usedText: '11',
+            totalText: '16',
+            unit: 'GB',
+            usedBytes: 11 * 1024 ** 3,
+            totalBytes: 16 * 1024 ** 3
+          },
+          disk: {
+            available: true,
+            percent: 73.2,
+            valueText: '682 / 931 GB',
+            usedText: '682',
+            totalText: '931',
+            unit: 'GB',
+            usedBytes: 682 * 1024 ** 3,
+            totalBytes: 931 * 1024 ** 3
+          },
+          loadAvg: [1.5, 1.2, 1.0],
+          sampledAt: currentTime,
+          cpuSample: opts.prevCpuSample ?? { idle: 1000, total: 2000, sampledAt: currentTime },
+          failedMetrics: []
+        }
+      },
+      readChipInfo: async () => ({
+        brand: 'Apple M4',
+        summary: 'Apple M4 · 10C (4P+6E) / 10G',
+        detail: 'Apple M4 · 10C (4P+6E) / 10G · arm64 · 16 GB',
+        cpuCores: 10,
+        perfCores: 4,
+        effCores: 6,
+        gpuCores: 10,
+        arch: 'arm64'
+      })
+    })
+
+    const totalSamples = MAX_HISTORY_POINTS + 20
+    let lastResult = null
+    for (let i = 0; i < totalSamples; i += 1) {
+      currentTime += MACHINE_POLL_INTERVAL_MS
+      lastResult = await collector.collect({
+        scope: makeScope(),
+        signal: new AbortController().signal,
+        bus,
+        manual: false
+      })
+    }
+
+    assert.ok(lastResult?.data?.history)
+    const history = lastResult.data.history
+    assert.equal(history.timestamps.length, MAX_HISTORY_POINTS)
+    assert.equal(history.cpu.length, MAX_HISTORY_POINTS)
+    assert.equal(history.gpu.length, MAX_HISTORY_POINTS)
+    assert.equal(history.memory.length, MAX_HISTORY_POINTS)
+    assert.equal(history.disk.length, MAX_HISTORY_POINTS)
+    assert.equal(history.windowMinutes, 32)
+    // Oldest 20 points evicted; first timestamp matches sample #21.
+    assert.equal(history.timestamps[0], 1_700_000_000_000 + 21 * MACHINE_POLL_INTERVAL_MS)
+    assert.equal(history.timestamps[MAX_HISTORY_POINTS - 1], currentTime)
+
+    const snapshot = makeSnapshot(lastResult.data)
+    const jsonBytes = new TextEncoder().encode(JSON.stringify(snapshot)).byteLength
+    assert.ok(
+      jsonBytes <= MAX_BLOCK_SNAPSHOT_BYTES,
+      `Expected JSON bytes <= ${MAX_BLOCK_SNAPSHOT_BYTES}, got ${jsonBytes}`
+    )
+    const cost = measureHostPayloadCost(
+      snapshot,
+      MAX_BLOCK_SNAPSHOT_BYTES,
+      MAX_BLOCK_SNAPSHOT_OBJECTS,
+      MAX_BLOCK_SNAPSHOT_DEPTH
+    )
+    assert.equal(cost.ok, true)
+    if (cost.ok) {
+      assert.ok(cost.hostBytes <= MAX_BLOCK_SNAPSHOT_BYTES)
+      assert.ok(cost.objects <= MAX_BLOCK_SNAPSHOT_OBJECTS)
+    }
+
+    collector.dispose?.()
+  })
+
+  it('returns ready remote-unavailable state in 0 ms without invoking local commands', async () => {
     const bus = new ContextBus('rt-test')
     let commandCalls = 0
     const collector = createMachineCollector({
@@ -412,11 +856,19 @@ describe('Block 6: Machine collector & fault isolation', () => {
 
     assert.ok(elapsedMs < 20, `Expected 0 ms return, got ${elapsedMs}ms`)
     assert.equal(commandCalls, 0)
-    assert.equal(remoteRes.status, 'degraded')
-    assert.equal(remoteRes.degradedReason, REMOTE_UNAVAILABLE_MESSAGE)
-    assert.equal(remoteRes.data, null)
+    assert.equal(remoteRes.status, 'ready')
+    assert.equal(remoteRes.degradedReason, undefined)
+    assert.equal(remoteRes.data?.state, 'remote-unavailable')
+    assert.equal(remoteRes.data?.hostLabel, 'remote-box')
+    assert.deepEqual(remoteRes.data?.cpu, UNAVAILABLE_METRIC)
+    assert.deepEqual(remoteRes.data?.gpu, UNAVAILABLE_METRIC)
+    assert.deepEqual(remoteRes.data?.memory, UNAVAILABLE_METRIC)
+    assert.deepEqual(remoteRes.data?.disk, UNAVAILABLE_METRIC)
+    assert.equal(remoteRes.data?.chip, null)
+    assert.equal(remoteRes.data?.history, null)
+    assert.equal(remoteRes.data?.loadAvg, null)
 
-    // Unconfirmed local host must also return degraded data=null without running commands.
+    // Unconfirmed local host must also return quiet ready remote-unavailable without running commands.
     const unconfirmed = await collector.collect({
       scope: makeScope({ isRemote: false, hostConfirmedLocal: false }),
       signal: new AbortController().signal,
@@ -424,8 +876,8 @@ describe('Block 6: Machine collector & fault isolation', () => {
       manual: false
     })
     assert.equal(commandCalls, 0)
-    assert.equal(unconfirmed.status, 'degraded')
-    assert.equal(unconfirmed.data, null)
+    assert.equal(unconfirmed.status, 'ready')
+    assert.equal(unconfirmed.data?.state, 'remote-unavailable')
     collector.dispose?.()
   })
 
@@ -436,7 +888,8 @@ describe('Block 6: Machine collector & fault isolation', () => {
     const startedAt = performance.now()
     const sample = await sampleLocalVitals({
       targetPath: process.cwd(),
-      prevCpuSample: warmup.cpuSample
+      prevCpuSample: warmup.cpuSample,
+      minCpuElapsedMs: 0
     })
     const elapsedMs = performance.now() - startedAt
 
@@ -473,8 +926,11 @@ describe('Block 6: Machine view', () => {
       state: 'local',
       hostLabel: '<img src=x onerror=alert(1)>',
       cpu: { available: true, percent: 84, valueText: '84%' },
-      memory: { available: true, percent: 94, valueText: '15.0/16 GB' },
+      gpu: { available: false, percent: null, valueText: 'N/A' },
+      memory: { available: true, percent: 94, valueText: '15.0 / 16 GB', usedText: '15.0', totalText: '16', unit: 'GB' },
       disk: { available: false, percent: null, valueText: '<script>N/A</script>' },
+      chip: null,
+      history: null,
       loadAvg: [2.15, 1.8, 1.4],
       sampledAt: Date.UTC(2026, 11, 28, 12, 34, 56)
     }
@@ -505,11 +961,14 @@ describe('Block 6: Machine view', () => {
         state: 'remote-unavailable',
         hostLabel: 'remote-box',
         cpu: { available: false, percent: null, valueText: 'N/A' },
+        gpu: { available: false, percent: null, valueText: 'N/A' },
         memory: { available: false, percent: null, valueText: 'N/A' },
         disk: { available: false, percent: null, valueText: 'N/A' },
+        chip: null,
+        history: null,
         loadAvg: null,
         sampledAt: Date.UTC(2026, 11, 28, 12, 34, 56)
-      }, { status: 'degraded' }),
+      }, { status: 'ready' }),
       makeHelpers()
     )
     assert.equal(container.findAll((el) => el.className.includes('sc-meter-row')).length, 0)

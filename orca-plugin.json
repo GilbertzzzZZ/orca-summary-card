@@ -14,7 +14,10 @@
   "main": "src/worker/index.ts",
   "capabilities": [
     { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "workspace:create" },
     { "kind": "agent:read" },
+    { "kind": "agent:launch" },
     { "kind": "storage:own" }
   ],
   "contributes": {

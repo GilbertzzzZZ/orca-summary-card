@@ -73,6 +73,7 @@ export interface GitHubPrMetadata {
   readonly updatedAt: string | null
   readonly headRefName: string | null
   readonly ciStatus: GitHubCiStatus | null
+  readonly commentCount: number | null
   readonly fetchedAt: number
 }
 
@@ -507,7 +508,7 @@ export function buildBatchGraphQlQuery(
       pIdx += 1
       prMeta.push({ alias, number: num })
       fieldLines.push(
-        `${alias}: pullRequest(number: ${num}) { number title state isDraft url createdAt updatedAt headRefName commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }`
+        `${alias}: pullRequest(number: ${num}) { number title state isDraft url createdAt updatedAt headRefName comments { totalCount } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }`
       )
     }
 
@@ -1021,6 +1022,13 @@ export class GitHubCache {
             }>
           } | null | undefined
           const rollupState = commitsObj?.nodes?.[0]?.commit?.statusCheckRollup?.state
+          const commentsObj = node.comments as { totalCount?: unknown } | null | undefined
+          const commentCount =
+            typeof commentsObj?.totalCount === 'number' &&
+            Number.isFinite(commentsObj.totalCount) &&
+            commentsObj.totalCount >= 0
+              ? Math.floor(commentsObj.totalCount)
+              : null
           const headRefName =
             typeof node.headRefName === 'string' && node.headRefName.trim() !== ''
               ? node.headRefName.trim()
@@ -1038,6 +1046,7 @@ export class GitHubCache {
             updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : null,
             headRefName,
             ciStatus: normalizeCiStatus(rollupState),
+            commentCount,
             fetchedAt
           }
           touchLru(this.items, itemKey, meta, MAX_CACHED_ITEMS)

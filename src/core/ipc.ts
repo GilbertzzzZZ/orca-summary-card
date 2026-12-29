@@ -7,9 +7,11 @@ import {
   MAX_BLOCK_SNAPSHOT_OBJECTS,
   isBlockId,
   type ActiveScope,
+  type AllowedHostCommandAction,
   type BlockId,
   type BlockSnapshot
 } from './block-contract.ts'
+import { isResumeSupportedAgent } from '../blocks/tasks-and-threads/types.ts'
 
 export const IPC_METHODS = {
   /** Panel long-poll presence probe (15-20s normal return + immediate renewal, < 30s default Orca timeout). */
@@ -21,8 +23,22 @@ export const IPC_METHODS = {
   /** Persists per-workspace Additional Repos collapse/expand state in worker cache. */
   WORKSPACE_REPOS_SET_EXPANDED: 'workspaceRepos.setExpanded',
   /** Updates in-memory Issue read comment count baseline after confirmed openExternal. */
-  ISSUES_MARK_READ: 'issuesAndPrs.markRead'
+  ISSUES_MARK_READ: 'issuesAndPrs.markRead',
+  /** Focuses an existing terminal/pane inside the active workspace. */
+  ACTION_FOCUS_TERMINAL: 'action.focusTerminal',
+  /** Resumes a provider session inside the active workspace via native sessionId. */
+  ACTION_RESUME_SESSION: 'action.resumeSession',
+  /** Creates a new Git worktree for the current project and resumes a provider session there. */
+  ACTION_RESUME_IN_WORKTREE: 'action.resumeInNewWorktree',
+  /** Runs an allowlisted built-in Orca desktop command (e.g. view.tasks, sourceControl). */
+  ACTION_RUN_COMMAND: 'action.runCommand'
 } as const
+
+export const ALLOWED_HOST_COMMAND_ACTIONS: readonly AllowedHostCommandAction[] = [
+  'view.tasks',
+  'sidebar.sourceControl.toggle',
+  'sidebar.checks.toggle'
+] as const
 
 export const IPC_EVENTS = {
   BLOCK_UPDATED: 'block.updated',
@@ -159,6 +175,132 @@ export interface WorkspaceReposToggleRequest {
 export interface IssueMarkReadRequest {
   readonly readKey: string
   readonly commentCount: number
+}
+
+export interface ActionFocusTerminalRequest {
+  readonly expectedGeneration: number
+  readonly targetWorkspaceId: string
+  readonly terminalId: string
+}
+
+export interface ActionResumeSessionRequest {
+  readonly expectedGeneration: number
+  readonly targetWorkspaceId: string
+  readonly agent: string
+  readonly resumeSessionId: string
+}
+
+export interface ActionResumeInWorktreeRequest {
+  readonly expectedGeneration: number
+  readonly targetWorkspaceId: string
+  readonly agent: string
+  readonly resumeSessionId: string
+  readonly title?: string
+}
+
+export interface ActionRunCommandRequest {
+  readonly expectedGeneration: number
+  readonly targetWorkspaceId: string | null
+  readonly action: AllowedHostCommandAction
+}
+
+function parseExpectedGeneration(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    return null
+  }
+  return value
+}
+
+function parseBoundedId(value: unknown, maxLen: number): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const trimmed = value.trim()
+  if (trimmed.length === 0 || trimmed.length > maxLen) {
+    return null
+  }
+  return trimmed
+}
+
+export function parseFocusTerminalRequest(raw: unknown): ActionFocusTerminalRequest | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  const expectedGeneration = parseExpectedGeneration(rec.expectedGeneration)
+  const targetWorkspaceId = parseBoundedId(rec.targetWorkspaceId, 512)
+  const terminalId = parseBoundedId(rec.terminalId, 256)
+  if (expectedGeneration === null || !targetWorkspaceId || !terminalId) {
+    return null
+  }
+  return { expectedGeneration, targetWorkspaceId, terminalId }
+}
+
+export function parseResumeSessionRequest(raw: unknown): ActionResumeSessionRequest | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  const expectedGeneration = parseExpectedGeneration(rec.expectedGeneration)
+  const targetWorkspaceId = parseBoundedId(rec.targetWorkspaceId, 512)
+  const agentRaw = parseBoundedId(rec.agent, 64)
+  const resumeSessionId = parseBoundedId(rec.resumeSessionId, 256)
+  if (
+    expectedGeneration === null ||
+    !targetWorkspaceId ||
+    !agentRaw ||
+    !isResumeSupportedAgent(agentRaw) ||
+    !resumeSessionId
+  ) {
+    return null
+  }
+  return {
+    expectedGeneration,
+    targetWorkspaceId,
+    agent: agentRaw.toLowerCase(),
+    resumeSessionId
+  }
+}
+
+export function parseResumeInWorktreeRequest(raw: unknown): ActionResumeInWorktreeRequest | null {
+  const base = parseResumeSessionRequest(raw)
+  if (!base) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  const rawTitle = typeof rec.title === 'string' ? rec.title.trim().slice(0, 120) : ''
+  return rawTitle ? { ...base, title: rawTitle } : base
+}
+
+export function parseRunCommandRequest(raw: unknown): ActionRunCommandRequest | null {
+  if (typeof raw !== 'object' || raw === null) {
+    return null
+  }
+  const rec = raw as Record<string, unknown>
+  const expectedGeneration = parseExpectedGeneration(rec.expectedGeneration)
+  if (expectedGeneration === null) {
+    return null
+  }
+  let targetWorkspaceId: string | null = null
+  if (rec.targetWorkspaceId !== null && rec.targetWorkspaceId !== undefined) {
+    const parsedWs = parseBoundedId(rec.targetWorkspaceId, 512)
+    if (!parsedWs) {
+      return null
+    }
+    targetWorkspaceId = parsedWs
+  }
+  const action = rec.action
+  if (
+    typeof action !== 'string' ||
+    !(ALLOWED_HOST_COMMAND_ACTIONS as readonly string[]).includes(action)
+  ) {
+    return null
+  }
+  return {
+    expectedGeneration,
+    targetWorkspaceId,
+    action: action as AllowedHostCommandAction
+  }
 }
 
 export function parseBlockRefreshRequest(raw: unknown): BlockRefreshRequest | null {

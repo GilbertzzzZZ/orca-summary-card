@@ -16,10 +16,10 @@ export const BLOCK_IDS = [
 export type BlockId = (typeof BLOCK_IDS)[number]
 
 export const PANEL_BLOCK_IDS: readonly BlockId[] = [
-  'context',
   'workspace-repos',
   'issues-and-prs',
   'tasks-and-threads',
+  'context',
   'quota',
   'machine'
 ] as const
@@ -149,17 +149,70 @@ export interface BlockCollector<T = unknown> {
   dispose?(): void
 }
 
+export type AllowedHostCommandAction =
+  | 'view.tasks'
+  | 'sidebar.sourceControl.toggle'
+  | 'sidebar.checks.toggle'
+
+export interface ActionFocusTerminalResult {
+  readonly ok: boolean
+  readonly focused?: boolean
+  readonly error?: string
+}
+
+export interface ActionResumeSessionResult {
+  readonly ok: boolean
+  readonly terminalId?: string
+  readonly started?: boolean
+  readonly focused?: boolean
+  readonly error?: string
+}
+
+export interface ActionResumeInWorktreeResult {
+  readonly ok: boolean
+  readonly status: 'resumed' | 'already-running' | 'partial-workspace-created' | 'failed'
+  readonly workspaceId?: string
+  readonly terminalId?: string
+  readonly started?: boolean
+  readonly focused?: boolean
+  readonly error?: string
+}
+
+export interface ActionRunCommandResult {
+  readonly ok: boolean
+  readonly ran?: boolean
+  readonly error?: string
+}
+
 export interface BlockViewHelpers {
   readonly openExternal: (url: string) => Promise<{ opened: boolean; reason?: string }>
   readonly requestRefresh: (blockId: BlockId) => Promise<void>
   readonly getStorage: <T = unknown>(key: string) => Promise<T | null>
   readonly setStorage: (key: string, value: unknown) => Promise<void>
+  readonly focusTerminal?: (terminalId: string) => Promise<ActionFocusTerminalResult>
+  readonly resumeSession?: (params: {
+    readonly agent: string
+    readonly resumeSessionId: string
+  }) => Promise<ActionResumeSessionResult>
+  readonly resumeInNewWorktree?: (params: {
+    readonly agent: string
+    readonly resumeSessionId: string
+    readonly title?: string | null
+  }) => Promise<ActionResumeInWorktreeResult>
+  readonly runHostCommand?: (action: AllowedHostCommandAction) => Promise<ActionRunCommandResult>
+  readonly copyText?: (text: string) => Promise<boolean>
 }
 
 export interface BlockView<T = unknown> {
   readonly id: BlockId
   readonly title: string
   render(container: HTMLElement, snapshot: BlockSnapshot<T>, helpers: BlockViewHelpers): void
+  /**
+   * Optional in-place DOM update hook invoked by PanelShell only when the previous
+   * and incoming snapshots are both `ready` on the same `scopeKey`. Returning `true`
+   * preserves existing DOM nodes and avoids rebuild flicker.
+   */
+  patch?(container: HTMLElement, snapshot: BlockSnapshot<T>, helpers: BlockViewHelpers): boolean
 }
 
 export function isBlockId(value: unknown): value is BlockId {

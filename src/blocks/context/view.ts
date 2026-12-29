@@ -101,26 +101,30 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
         return
       }
 
-      appendContextRow(doc, rows, 'Host', data.hostLabel, {
-        tooltip: data.hostLabel
+      const hostLabel = data.hostLabel ?? ''
+      appendContextRow(doc, rows, 'Host', hostLabel, {
+        tooltip: hostLabel
       })
 
-      const workspaceDisplay = data.workspaceName ?? 'No active workspace'
+      const workspaceName = data.workspaceName ?? null
+      const branch = data.branch ?? null
+      const workspaceDisplay = workspaceName ?? 'No active workspace'
       const workspaceTooltip =
-        data.workspaceName && data.branch
-          ? `${data.workspaceName} (${data.branch})`
-          : workspaceDisplay
+        workspaceName && branch ? `${workspaceName} (${branch})` : workspaceDisplay
       appendContextRow(doc, rows, 'Workspace', workspaceDisplay, {
-        muted: data.workspaceName === null,
+        muted: workspaceName === null,
         tooltip: workspaceTooltip
       })
 
+      const chatTitle = data.chatTitle ?? null
+      const tabKind = data.tabKind ?? null
+
       if (data.mode === 'thread') {
-        const displayTitle = data.chatTitle || data.sessionId || 'Active chat'
+        const displayTitle = chatTitle || data.sessionId || 'Active chat'
         const tooltip = data.agent ? `${displayTitle} (${data.agent})` : displayTitle
         appendContextRow(doc, rows, 'Chat', displayTitle, {
           tooltip,
-          copyValue: data.chatTitle || data.sessionId || undefined
+          copyValue: chatTitle || data.sessionId || undefined
         })
       } else if (data.mode === 'workspace-remote') {
         appendContextRow(doc, rows, 'Scope', 'Workspace view (remote)', {
@@ -128,10 +132,10 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
           tooltip: 'Remote workspace: showing workspace-level view'
         })
       } else if (data.mode === 'no-active-chat') {
-        const label = data.tabKind === 'editor' ? 'Editor active' : 'No active chat'
+        const label = tabKind === 'editor' ? 'Editor active' : 'No active chat'
         const tooltipParts: string[] = []
-        if (data.tabKind) {
-          tooltipParts.push(`Active tab: ${data.tabKind}`)
+        if (tabKind) {
+          tooltipParts.push(`Active tab: ${tabKind}`)
         }
         if (data.degradedNote) {
           tooltipParts.push(data.degradedNote)

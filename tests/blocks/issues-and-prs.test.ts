@@ -362,7 +362,7 @@ describe('issues-and-prs collector', () => {
     const remote = await collector.collect(
       makeCollectContext(makeScope({ isRemote: true, hostConfirmedLocal: false }))
     )
-    assert.equal(remote.status, 'degraded')
+    assert.equal(remote.status, 'hidden')
     assert.equal(remote.data, null)
     assert.equal(cliCalls, 0)
 
@@ -630,6 +630,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T05:00:00Z',
       headRefName: 'feat/merged',
       ciStatus: 'OK',
+      commentCount: 4,
       fetchedAt: 100
     })
     items.set(makeGitHubItemKey('acme', 'app', 'pr', 11), {
@@ -644,6 +645,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T23:00:00Z',
       headRefName: 'feat/fail',
       ciStatus: 'FAIL',
+      commentCount: 7,
       fetchedAt: 100
     })
     items.set(makeGitHubItemKey('acme', 'app', 'pr', 12), {
@@ -658,6 +660,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T02:00:00Z',
       headRefName: 'feat/open',
       ciStatus: 'PEND',
+      commentCount: 0,
       fetchedAt: 100
     })
     items.set(makeGitHubItemKey('acme', 'app', 'pr', 13), {
@@ -672,6 +675,7 @@ describe('issues-and-prs collector', () => {
       updatedAt: '2026-12-28T06:00:00Z',
       headRefName: 'feat/closed',
       ciStatus: 'OK',
+      commentCount: null,
       fetchedAt: 100
     })
 
@@ -714,6 +718,10 @@ describe('issues-and-prs collector', () => {
     assert.deepEqual(
       res.data?.prs.map((p) => p.number),
       [12, 11, 14, 10, 13]
+    )
+    assert.deepEqual(
+      res.data?.prs.map((p) => p.commentCount),
+      [0, 7, null, 4, null]
     )
   })
 
@@ -881,6 +889,7 @@ describe('issues-and-prs collector', () => {
     assert.equal(res.data?.issues[0]?.githubEnriched, false)
     assert.equal(res.data?.prs.length, 1)
     assert.equal(res.data?.prs[0]?.url, 'https://github.com/acme/app/pull/12')
+    assert.equal(res.data?.prs[0]?.commentCount, null)
   })
 })
 
@@ -1000,6 +1009,7 @@ describe('issues-and-prs view', () => {
           title: 'Draft summary card PR',
           state: 'DRAFT',
           ciStatus: 'FAIL',
+          commentCount: 3,
           url: 'https://github.com/acme/app/pull/21',
           createdAt: '2026-12-28T09:00:00Z',
           updatedAt: '2026-12-28T11:00:00Z',
@@ -1014,6 +1024,7 @@ describe('issues-and-prs view', () => {
           title: 'Second open PR',
           state: 'OPEN',
           ciStatus: null,
+          commentCount: null,
           url: 'https://github.com/acme/app/pull/23',
           createdAt: '2026-12-27T09:00:00Z',
           updatedAt: '2026-12-28T10:30:00Z',
@@ -1028,6 +1039,7 @@ describe('issues-and-prs view', () => {
           title: 'No URL PR',
           state: 'MERGED',
           ciStatus: 'OK',
+          commentCount: 1,
           url: null,
           createdAt: '2026-12-25T08:00:00Z',
           updatedAt: '2026-12-28T08:00:00Z',
@@ -1185,6 +1197,7 @@ describe('issues-and-prs view', () => {
               title: 'Open PR',
               state: 'OPEN',
               ciStatus: null,
+              commentCount: null,
               url: 'https://github.com/acme/app/pull/3',
               createdAt: null,
               updatedAt: null,
@@ -1199,6 +1212,7 @@ describe('issues-and-prs view', () => {
               title: 'Merged PR',
               state: 'MERGED',
               ciStatus: null,
+              commentCount: null,
               url: 'https://github.com/acme/app/pull/4',
               createdAt: null,
               updatedAt: null,
@@ -1347,6 +1361,7 @@ describe('issues-and-prs view', () => {
               title: null,
               state: null,
               ciStatus: null,
+              commentCount: null,
               url: 'https://github.com/acme/app/pull/12',
               createdAt: null,
               updatedAt: null,
@@ -1500,6 +1515,7 @@ describe('issues-and-prs view', () => {
                 title: 'Old closed failing PR',
                 state: 'CLOSED',
                 ciStatus: 'FAIL',
+                commentCount: 2,
                 url: 'https://github.com/acme/app/pull/80',
                 createdAt: '2026-12-28T12:00:00Z',
                 updatedAt: '2026-12-28T12:00:00Z',
@@ -1517,6 +1533,7 @@ describe('issues-and-prs view', () => {
                 title: 'Active open PR',
                 state: 'OPEN',
                 ciStatus: 'OK',
+                commentCount: 6,
                 url: 'https://github.com/acme/app/pull/81',
                 createdAt: '2026-12-26T11:00:00Z',
                 updatedAt: '2026-12-28T11:00:00Z',

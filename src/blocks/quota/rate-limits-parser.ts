@@ -80,13 +80,13 @@ export const AGENT_TO_PROVIDER_KEY: Readonly<Record<string, string>> = {
 }
 
 const STANDARD_WINDOWS: ReadonlyArray<{ readonly key: string; readonly defaultLabel: string }> = [
-  { key: 'session', defaultLabel: '5h' },
-  { key: 'weekly', defaultLabel: 'Weekly' },
+  { key: 'session', defaultLabel: '5H' },
+  { key: 'weekly', defaultLabel: '7D' },
   { key: 'fableWeekly', defaultLabel: 'Fable Weekly' },
   { key: 'monthly', defaultLabel: 'Monthly' }
 ]
 
-const MAX_ACCOUNT_LABEL_CHARS = 24
+const MAX_ACCOUNT_LABEL_CHARS = 120
 const MAX_ERROR_MESSAGE_CHARS = 240
 const SECONDS_TO_MS_THRESHOLD = 1e12
 
@@ -151,19 +151,33 @@ export function normalizeEpochMs(value: unknown): number | null {
 }
 
 /**
- * Formats an email or account identifier into a concise sidebar-safe label.
+ * Preserves the full email or account identifier for CSS-based truncation.
  */
 export function formatAccountLabel(raw: string | null | undefined): string | null {
   const trimmed = readNonEmptyString(raw)
   if (!trimmed) {
     return null
   }
-  const atIdx = trimmed.indexOf('@')
-  const candidate = atIdx > 0 ? trimmed.slice(0, atIdx).trim() : trimmed
-  if (!candidate) {
-    return null
-  }
-  return truncateText(candidate, MAX_ACCOUNT_LABEL_CHARS)
+  return truncateText(trimmed, MAX_ACCOUNT_LABEL_CHARS)
+}
+
+/**
+ * Formats a provider window label into a compact uppercase form (`5H` / `7D`)
+ * while callers keep the original `bar.label` for tooltips and aria-labels.
+ */
+export function formatCompactQuotaWindowLabel(label: string): string {
+  const compact = label
+    .replace(/\s*·\s*Five Hour$/i, ' 5H')
+    .replace(/\s*·\s*Weekly$/i, ' 7D')
+    .replace(/\s+models\b/gi, '')
+    .replace(/\s+and\s+/gi, '/')
+    .replace(/\b(\d+)h\b/g, '$1H')
+    .replace(/\b(\d+)d\b/g, '$1D')
+    .replace(/\bweekly\b/gi, '7D')
+    .replace(/\bfive\s+hour\b/gi, '5H')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return compact || label.trim()
 }
 
 function formatDurationLabel(windowMinutes: number | null, defaultLabel: string): string {
@@ -171,18 +185,89 @@ function formatDurationLabel(windowMinutes: number | null, defaultLabel: string)
     return defaultLabel
   }
   if (windowMinutes === 10_080) {
-    return 'Weekly'
+    return '7D'
   }
   if (windowMinutes === 43_200) {
     return 'Monthly'
   }
   if (windowMinutes >= 1440 && windowMinutes % 1440 === 0) {
-    return `${windowMinutes / 1440}d`
+    return `${windowMinutes / 1440}D`
   }
   if (windowMinutes >= 60 && windowMinutes % 60 === 0) {
-    return `${windowMinutes / 60}h`
+    return `${windowMinutes / 60}H`
   }
   return `${Math.round(windowMinutes)}m`
+}
+
+function extractBarGroupKey(label: string): string {
+  const compact = formatCompactQuotaWindowLabel(label)
+  const stripped = compact
+    .replace(/\s+(?:5H|7D|Monthly|Daily|\d+[HDm])$/i, '')
+    .trim()
+  return stripped.toLowerCase()
+}
+
+function getWindowSortRank(bar: QuotaWindowBar): number {
+  if (bar.windowMinutes !== null && bar.windowMinutes > 0) {
+    if (bar.windowMinutes <= 360) {
+      return 0
+    }
+    if (bar.windowMinutes <= 1440) {
+      return 1
+    }
+    if (bar.windowMinutes <= 10_080) {
+      return 2
+    }
+    if (bar.windowMinutes <= 43_200) {
+      return 3
+    }
+    return 4
+  }
+  const lower = formatCompactQuotaWindowLabel(bar.label).toLowerCase()
+  if (/\b5h\b|session/.test(lower)) {
+    return 0
+  }
+  if (/\bdaily\b|\b1d\b/.test(lower)) {
+    return 1
+  }
+  if (/\b7d\b|weekly/.test(lower)) {
+    return 2
+  }
+  if (/monthly/.test(lower)) {
+    return 3
+  }
+  return 4
+}
+
+function sortQuotaBars(bars: readonly QuotaWindowBar[]): QuotaWindowBar[] {
+  if (bars.length <= 1) {
+    return [...bars]
+  }
+  const groupOrder = new Map<string, number>()
+  const indexed = bars.map((bar, index) => {
+    const groupKey = extractBarGroupKey(bar.label)
+    let order = groupOrder.get(groupKey)
+    if (order === undefined) {
+      order = groupOrder.size
+      groupOrder.set(groupKey, order)
+    }
+    return {
+      bar,
+      index,
+      groupOrder: order,
+      windowRank: getWindowSortRank(bar)
+    }
+  })
+  indexed.sort((a, b) => {
+    if (a.groupOrder !== b.groupOrder) {
+      return a.groupOrder - b.groupOrder
+    }
+    if (a.windowRank !== b.windowRank) {
+      return a.windowRank - b.windowRank
+    }
+    return a.index - b.index
+  })
+  return indexed.map((entry) => entry.bar)
 }
 
 function parseWindowBar(
@@ -256,7 +341,9 @@ function parseStandardWindows(entry: Record<string, unknown>): QuotaWindowBar[] 
     const rawMinutes = readFiniteNumber(rawWindow.windowMinutes)
     const windowMinutes = rawMinutes !== null && rawMinutes > 0 ? rawMinutes : null
     const label =
-      spec.key === 'session' ? formatDurationLabel(windowMinutes, spec.defaultLabel) : spec.defaultLabel
+      spec.key === 'session' || spec.key === 'weekly'
+        ? formatDurationLabel(windowMinutes, spec.defaultLabel)
+        : spec.defaultLabel
     const parsed = parseWindowBar(spec.key, label, rawWindow)
     if (parsed) {
       bars.push(parsed)
@@ -422,7 +509,7 @@ function parseProviderEntry(
   const accountLabel = resolveAccountLabel(result, providerKey, entry)
 
   const bucketBars = parseBuckets(entry.buckets)
-  const bars = bucketBars.length > 0 ? bucketBars : parseStandardWindows(entry)
+  const bars = sortQuotaBars(bucketBars.length > 0 ? bucketBars : parseStandardWindows(entry))
 
   const prepaidText = parsePrepaidBalance(entry.prepaidBalance)
   const apiSpendText = parseApiSpend(entry.apiSpend)
@@ -579,7 +666,7 @@ export function parseAccountListRateLimits(
 }
 
 /**
- * Formats a compact reset countdown such as '3d 18h', '4h 12m', or '28m'.
+ * Formats a compact reset countdown such as '3D 18H', '4H 12m', or '28m'.
  */
 export function formatCountdown(resetsAt: number | null, nowMs: number): string | null {
   if (resetsAt === null || !Number.isFinite(resetsAt) || !Number.isFinite(nowMs)) {
@@ -595,10 +682,10 @@ export function formatCountdown(resetsAt: number | null, nowMs: number): string 
   const minutes = totalMinutes % 60
 
   if (days > 0) {
-    return hours > 0 ? `${days}d ${hours}h` : `${days}d`
+    return hours > 0 ? `${days}D ${hours}H` : `${days}D`
   }
   if (hours > 0) {
-    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`
+    return minutes > 0 ? `${hours}H ${minutes}m` : `${hours}H`
   }
   return `${minutes}m`
 }

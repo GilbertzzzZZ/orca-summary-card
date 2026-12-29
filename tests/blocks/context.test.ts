@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, describe, it } from 'node:test'
 import { createContextCollector } from '../../src/blocks/context/collector.ts'
+import {
+  CONTEXT_USAGE_QUERY,
+  ContextUsageReader
+} from '../../src/blocks/context/context-usage-reader.ts'
 import { ProfileStateReader } from '../../src/blocks/context/profile-state-reader.ts'
 import type { ContextBlockData } from '../../src/blocks/context/types.ts'
 import { createContextView } from '../../src/blocks/context/view.ts'
-import { ContextBus } from '../../src/core/context-bus.ts'
 import type { BlockSnapshot, BlockViewHelpers } from '../../src/core/block-contract.ts'
+import { ContextBus } from '../../src/core/context-bus.ts'
 
 const tempDirs: string[] = []
 
@@ -57,6 +61,78 @@ function upsertPart(
   db.prepare(
     'INSERT INTO profile_state_document_parts (domain, part_key, ordinal, payload, content_hash) VALUES (?, ?, 0, ?, ?)'
   ).run(domain, partKey, JSON.stringify(payload), 'h')
+}
+
+function createSessionDomainDb(
+  dbPath: string,
+  options: { readonly walMode?: boolean; readonly includeKindIndex?: boolean } = {}
+): DatabaseSync {
+  const db = new DatabaseSync(dbPath)
+  if (options.walMode) {
+    db.exec('PRAGMA journal_mode = WAL;')
+  }
+  db.exec(`
+    CREATE TABLE journal_chat_state (
+      session_id TEXT PRIMARY KEY,
+      epoch TEXT,
+      context_boundary INTEGER
+    );
+    CREATE TABLE agent_session_records (
+      session_id TEXT PRIMARY KEY,
+      record_json TEXT NOT NULL
+    );
+    CREATE TABLE journal_items (
+      session_id TEXT NOT NULL,
+      epoch TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      ordinal INTEGER NOT NULL,
+      sequence INTEGER NOT NULL,
+      hidden INTEGER NOT NULL DEFAULT 0,
+      kind TEXT,
+      context_window INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT NOT NULL
+    );
+  `)
+  if (options.includeKindIndex !== false) {
+    db.exec(`
+      CREATE INDEX journal_items_kind
+      ON journal_items(session_id, epoch, kind, ordinal)
+      WHERE hidden = 0;
+    `)
+  }
+  return db
+}
+
+function seedTurnRow(
+  db: DatabaseSync,
+  params: {
+    sessionId: string
+    epoch: string
+    itemId: string
+    ordinal: number
+    sequence: number
+    hidden?: number
+    kind?: string
+    contextWindow?: number
+    payload: unknown
+  }
+): void {
+  const payloadJson =
+    typeof params.payload === 'string' ? params.payload : JSON.stringify(params.payload)
+  db.prepare(
+    `INSERT INTO journal_items (session_id, epoch, item_id, ordinal, sequence, hidden, kind, context_window, payload_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    params.sessionId,
+    params.epoch,
+    params.itemId,
+    params.ordinal,
+    params.sequence,
+    params.hidden ?? 0,
+    params.kind ?? 'turn',
+    params.contextWindow ?? 0,
+    payloadJson
+  )
 }
 
 async function createStartedBus(params: {
@@ -192,21 +268,22 @@ function makeSnapshot(data: ContextBlockData): BlockSnapshot<ContextBlockData> {
 }
 
 describe('Block 1: Context', () => {
-  it('follows local agent-session thread via identity alias and avoids feedback loops', async () => {
+  it('follows local thread, skips duplicate DB read on updateThreadIdentity, and omits deprecated fields', async () => {
     const dir = makeTempDir('ctx-split-')
-    const dbPath = path.join(dir, 'profile-state.db')
-    const db = createSplitPartsDb(dbPath)
+    const profileDbPath = path.join(dir, 'profile-state.db')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
     const worktreeKey = 'repo-1::/tmp/demo-ws'
     const identityId = 'identity:wt2:local:11111111-2222-3333-4444-555555555555'
 
-    upsertPart(db, 'worktreeIdentityAliases', JSON.stringify([`local|${worktreeKey}`]), [
+    const pDb = createSplitPartsDb(profileDbPath)
+    upsertPart(pDb, 'worktreeIdentityAliases', JSON.stringify([`local|${worktreeKey}`]), [
       'wt2:local:11111111-2222-3333-4444-555555555555'
     ])
-    upsertPart(db, 'workspaceSession', JSON.stringify(['activeGroupIdByWorktree', worktreeKey]), 'grp-1')
-    upsertPart(db, 'workspaceSession', JSON.stringify(['tabGroups', worktreeKey]), [
+    upsertPart(pDb, 'workspaceSession', JSON.stringify(['activeGroupIdByWorktree', worktreeKey]), 'grp-1')
+    upsertPart(pDb, 'workspaceSession', JSON.stringify(['tabGroups', worktreeKey]), [
       { id: 'grp-1', activeTabId: 'tab-chat-1', tabOrder: ['tab-chat-1'] }
     ])
-    upsertPart(db, 'workspaceSession', JSON.stringify(['unifiedTabs', worktreeKey]), [
+    upsertPart(pDb, 'workspaceSession', JSON.stringify(['unifiedTabs', worktreeKey]), [
       {
         id: 'tab-chat-1',
         entityId: 'sess-alpha',
@@ -217,7 +294,43 @@ describe('Block 1: Context', () => {
         customLabel: 'Fix layout glitch'
       }
     ])
-    db.close()
+    pDb.close()
+
+    const sDb = createSessionDomainDb(sessionDbPath)
+    sDb
+      .prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)')
+      .run('sess-alpha', 'ep-1', 0)
+    sDb
+      .prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)')
+      .run(
+        'sess-alpha',
+        JSON.stringify({ provider: 'codex', options: { model: 'codex-model-5', effort: 'high' } })
+      )
+    seedTurnRow(sDb, {
+      sessionId: 'sess-alpha',
+      epoch: 'ep-1',
+      itemId: 'turn-1',
+      ordinal: 10,
+      sequence: 5,
+      contextWindow: 0,
+      payload: {
+        body: {
+          durationMs: 12_340,
+          contextUsage: {
+            used: {
+              kind: 'report',
+              model: 'unknown',
+              usedTokens: 60_000,
+              windowTokens: 400_000,
+              percentage: 15,
+              categories: [],
+              capturedAt: 1_700_000_001_000
+            }
+          }
+        }
+      }
+    })
+    sDb.close()
 
     const bus = await createStartedBus({
       workspaceId: identityId,
@@ -231,12 +344,27 @@ describe('Block 1: Context', () => {
       scopeChanges += 1
     })
 
+    const usageReader = new ContextUsageReader({ dbPath: sessionDbPath })
+    let usageReadCalls = 0
+    const origRead = usageReader.read.bind(usageReader)
+    usageReader.read = async (sessionId: string) => {
+      usageReadCalls += 1
+      return origRead(sessionId)
+    }
+    let invalidateCalls = 0
+    const origInvalidate = usageReader.invalidate.bind(usageReader)
+    usageReader.invalidate = () => {
+      invalidateCalls += 1
+      origInvalidate()
+    }
+
     const collector = createContextCollector({
-      dbPath,
-      localHostname: 'dev-box.local'
+      dbPath: profileDbPath,
+      usageReader
     })
 
     const controller = new AbortController()
+    // Generation 1 updates thread identity on the bus and MUST skip the DB read.
     const first = await collector.collect({
       scope: bus.getScope(),
       signal: controller.signal,
@@ -244,23 +372,15 @@ describe('Block 1: Context', () => {
       manual: false
     })
 
-    assert.equal(first.status, 'ready')
-    assert.deepEqual(first.data, {
-      hostLabel: 'dev-box',
-      workspaceName: 'acme-app',
-      branch: 'feat/demo',
-      mode: 'thread',
-      chatTitle: 'Fix layout glitch',
-      sessionId: 'sess-alpha',
-      agent: 'codex',
-      tabKind: 'agent-session'
-    })
+    assert.equal(first.status, 'hidden')
+    assert.equal(first.data, null)
+    assert.equal(usageReadCalls, 0)
     assert.equal(bus.getScope().sessionId, 'sess-alpha')
     assert.equal(bus.getScope().sessionTitle, 'Fix layout glitch')
     assert.equal(bus.getScope().agent, 'codex')
     assert.equal(scopeChanges, 1)
 
-    // Re-collecting with updated scope must NOT emit another scope change (no infinite loop).
+    // Generation 2 (already matching identity) performs the single DB read and emits ready without legacy fields.
     const second = await collector.collect({
       scope: bus.getScope(),
       signal: controller.signal,
@@ -268,13 +388,416 @@ describe('Block 1: Context', () => {
       manual: false
     })
     assert.equal(second.status, 'ready')
+    assert.equal(usageReadCalls, 1)
     assert.equal(scopeChanges, 1)
+    assert.ok(second.data)
+    assert.equal('hostLabel' in second.data, false)
+    assert.equal('workspaceName' in second.data, false)
+    assert.equal('branch' in second.data, false)
+    assert.equal('chatTitle' in second.data, false)
+    assert.equal('tabKind' in second.data, false)
+    assert.equal(second.data.mode, 'thread')
+    assert.equal(second.data.sessionId, 'sess-alpha')
+    assert.equal(second.data.agent, 'codex')
+    assert.equal(second.data.usage?.model, 'codex-model-5')
+    assert.equal(second.data.usage?.effort, 'high')
+    assert.equal(second.data.usage?.durationMs, 12_340)
 
+    const beforeDisposeInvalidates = invalidateCalls
     collector.dispose?.()
+    assert.ok(invalidateCalls > beforeDisposeInvalidates)
     bus.dispose()
   })
 
-  it('detects WAL-only writes without checkpoint via dual .db + -wal fingerprint', async () => {
+  it('parses Claude report categories with free_space and deferred split without subtracting usedTokens', async () => {
+    const dir = makeTempDir('ctx-claude-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const db = createSessionDomainDb(dbPath)
+    db.prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)').run(
+      'sess-claude',
+      'ep-c',
+      2
+    )
+    db.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)').run(
+      'sess-claude',
+      JSON.stringify({ provider: 'claude', options: { model: 'claude-fallback', effort: 'max' } })
+    )
+    seedTurnRow(db, {
+      sessionId: 'sess-claude',
+      epoch: 'ep-c',
+      itemId: 'turn-claude',
+      ordinal: 30,
+      sequence: 10,
+      contextWindow: 1,
+      payload: {
+        body: {
+          durationMs: 22_005,
+          contextUsage: {
+            used: {
+              kind: 'report',
+              model: 'claude-opus-4',
+              usedTokens: 180_000,
+              windowTokens: 700_000,
+              percentage: 26,
+              autoCompactAtTokens: 667_000,
+              capturedAt: 1_700_000_002_000,
+              categories: [
+                { id: 'system_prompt', name: 'System prompt', tokens: 3_500 },
+                { id: 'messages', name: 'Messages', tokens: 80_500 },
+                { id: 'mcp_tools_deferred', name: 'MCP tools (deferred)', tokens: 266_000, deferred: true },
+                { id: 'system_tools_deferred', name: 'System tools (deferred)', tokens: 25_000, deferred: true },
+                // Deliberately different from windowTokens - usedTokens (520_000) to prove direct usage.
+                { id: 'free_space', name: 'Free space', tokens: 500_500 }
+              ]
+            }
+          }
+        }
+      }
+    })
+    db.close()
+
+    const reader = new ContextUsageReader({ dbPath })
+    const usage = await reader.read('sess-claude')
+    assert.ok(usage)
+    assert.equal(usage.sourceKind, 'report')
+    assert.equal(usage.model, 'claude-opus-4')
+    assert.equal(usage.effort, 'max')
+    assert.equal(usage.usedTokens, 180_000)
+    assert.equal(usage.windowTokens, 700_000)
+    assert.equal(usage.percent, 26)
+    assert.equal(usage.autoCompactAtTokens, 667_000)
+    assert.equal(usage.durationMs, 22_005)
+    assert.equal(usage.capturedAt, 1_700_000_002_000)
+    assert.equal(usage.freeSpaceTokens, 500_500)
+    assert.equal(usage.freeSpacePercent, 71.5)
+    assert.deepEqual(
+      usage.categories.map((c) => c.id),
+      ['system_prompt', 'messages', 'free_space']
+    )
+    assert.deepEqual(
+      usage.deferredCategories.map((c) => c.id),
+      ['mcp_tools_deferred', 'system_tools_deferred']
+    )
+    assert.equal(usage.deferredCategories[0]?.deferred, true)
+    assert.equal(usage.categories[0]?.percent, 0.5)
+  })
+
+  it('parses Codex report with context_window = 0 and unknown model fallback, plus Antigravity estimate', async () => {
+    const dir = makeTempDir('ctx-providers-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const db = createSessionDomainDb(dbPath)
+
+    // Codex session (context_window = 0, used.model = 'unknown')
+    db.prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)').run(
+      'sess-codex',
+      'ep-x',
+      0
+    )
+    db.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)').run(
+      'sess-codex',
+      JSON.stringify({ provider: 'codex', options: { model: 'o-series-demo', effort: 'medium' } })
+    )
+    seedTurnRow(db, {
+      sessionId: 'sess-codex',
+      epoch: 'ep-x',
+      itemId: 'turn-codex',
+      ordinal: 12,
+      sequence: 3,
+      contextWindow: 0,
+      payload: {
+        body: {
+          durationMs: 22_584,
+          contextUsage: {
+            used: {
+              kind: 'report',
+              model: 'unknown',
+              usedTokens: 62_000,
+              windowTokens: 400_000,
+              percentage: 15.5,
+              categories: [],
+              capturedAt: 1_700_000_003_000
+            }
+          }
+        }
+      }
+    })
+
+    // Antigravity session (estimate)
+    db.prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)').run(
+      'sess-ag',
+      'ep-a',
+      0
+    )
+    db.prepare('INSERT INTO agent_session_records (session_id, record_json) VALUES (?, ?)').run(
+      'sess-ag',
+      JSON.stringify({ provider: 'antigravity', options: { model: 'ag-model-demo', effort: 'high' } })
+    )
+    seedTurnRow(db, {
+      sessionId: 'sess-ag',
+      epoch: 'ep-a',
+      itemId: 'turn-ag',
+      ordinal: 8,
+      sequence: 2,
+      contextWindow: 1,
+      payload: {
+        body: {
+          completedAt: 1_700_000_004_000,
+          contextUsage: {
+            used: {
+              kind: 'estimate',
+              usage: {
+                inputTokens: 100_000,
+                outputTokens: 5_000,
+                cacheReadInputTokens: 40_000,
+                cacheCreationInputTokens: 15_000
+              },
+              capturedAt: 1_700_000_004_100
+            },
+            window: {
+              tokens: 1_000_000,
+              capturedAt: 1_700_000_004_050
+            }
+          }
+        }
+      }
+    })
+    db.close()
+
+    const reader = new ContextUsageReader({ dbPath })
+
+    const codexUsage = await reader.read('sess-codex')
+    assert.ok(codexUsage)
+    assert.equal(codexUsage.sourceKind, 'report')
+    assert.equal(codexUsage.model, 'o-series-demo')
+    assert.equal(codexUsage.effort, 'medium')
+    assert.equal(codexUsage.durationMs, 22_584)
+    assert.equal(codexUsage.percent, 15.5)
+    assert.equal(codexUsage.freeSpaceTokens, 338_000)
+    assert.equal(codexUsage.freeSpacePercent, 84.5)
+
+    const agUsage = await reader.read('sess-ag')
+    assert.ok(agUsage)
+    assert.equal(agUsage.sourceKind, 'estimate')
+    assert.equal(agUsage.model, 'ag-model-demo')
+    assert.equal(agUsage.effort, 'high')
+    assert.equal(agUsage.inputTokens, 100_000)
+    assert.equal(agUsage.outputTokens, 5_000)
+    assert.equal(agUsage.cacheReadTokens, 40_000)
+    assert.equal(agUsage.cacheCreationTokens, 15_000)
+    assert.equal(agUsage.usedTokens, 160_000)
+    assert.equal(agUsage.windowTokens, 1_000_000)
+    assert.equal(agUsage.percent, 16)
+    assert.equal(agUsage.freeSpaceTokens, 840_000)
+    assert.equal(agUsage.freeSpacePercent, 84)
+    assert.equal(agUsage.autoCompactAtTokens, null)
+    assert.deepEqual(agUsage.categories, [])
+    assert.deepEqual(agUsage.deferredCategories, [])
+  })
+
+  it('skips unknown/missing/corrupt turns and enforces index plan with no TEMP B-TREE', async () => {
+    const dir = makeTempDir('ctx-plan-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const db = createSessionDomainDb(dbPath)
+    db.prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)').run(
+      'sess-skip',
+      'ep-s',
+      5
+    )
+
+    // Verify EXPLAIN QUERY PLAN uses journal_items_kind with NO TEMP B-TREE.
+    const planRows = db
+      .prepare(`EXPLAIN QUERY PLAN ${CONTEXT_USAGE_QUERY}`)
+      .all('sess-skip', 'ep-s', 5) as Array<{ detail?: string }>
+    const planText = planRows.map((row) => String(row.detail ?? '')).join('\n')
+    assert.match(planText, /SEARCH journal_items USING INDEX journal_items_kind/)
+    assert.doesNotMatch(planText, /TEMP B-TREE/i)
+
+    // Valid older turn inside boundary.
+    seedTurnRow(db, {
+      sessionId: 'sess-skip',
+      epoch: 'ep-s',
+      itemId: 'turn-valid',
+      ordinal: 10,
+      sequence: 6,
+      payload: {
+        body: {
+          contextUsage: {
+            used: {
+              kind: 'report',
+              model: 'demo-valid',
+              usedTokens: 50_000,
+              windowTokens: 200_000,
+              percentage: 25
+            }
+          }
+        }
+      }
+    })
+    // Newer unknown turn.
+    seedTurnRow(db, {
+      sessionId: 'sess-skip',
+      epoch: 'ep-s',
+      itemId: 'turn-unknown',
+      ordinal: 20,
+      sequence: 7,
+      payload: { body: { contextUsage: { used: { kind: 'unknown' } } } }
+    })
+    // Newer missing contextUsage turn.
+    seedTurnRow(db, {
+      sessionId: 'sess-skip',
+      epoch: 'ep-s',
+      itemId: 'turn-missing',
+      ordinal: 30,
+      sequence: 8,
+      payload: { body: {} }
+    })
+    // Newer corrupt JSON turn.
+    seedTurnRow(db, {
+      sessionId: 'sess-skip',
+      epoch: 'ep-s',
+      itemId: 'turn-corrupt',
+      ordinal: 40,
+      sequence: 9,
+      payload: '{not-valid-json'
+    })
+    // Turn before context_boundary should be ignored (tested via another session).
+    db.prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)').run(
+      'sess-cleared',
+      'ep-s',
+      10
+    )
+    seedTurnRow(db, {
+      sessionId: 'sess-cleared',
+      epoch: 'ep-s',
+      itemId: 'turn-old',
+      ordinal: 50,
+      sequence: 10,
+      payload: {
+        body: {
+          contextUsage: {
+            used: { kind: 'report', usedTokens: 10, windowTokens: 100 }
+          }
+        }
+      }
+    })
+    db.close()
+
+    const reader = new ContextUsageReader({ dbPath })
+    const valid = await reader.read('sess-skip')
+    assert.ok(valid)
+    assert.equal(valid.model, 'demo-valid')
+    assert.equal(valid.usedTokens, 50_000)
+
+    const cleared = await reader.read('sess-cleared')
+    assert.equal(cleared, null)
+  })
+
+  it('invalidates ContextUsageReader cache on WAL-only writes and enforces byte budget / missing index / driver errors', async () => {
+    const dir = makeTempDir('ctx-usage-wal-')
+    const dbPath = path.join(dir, 'agent-session-domain.db')
+    const writer = createSessionDomainDb(dbPath, { walMode: true })
+
+    try {
+      writer
+        .prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)')
+        .run('sess-wal', 'ep-w', 0)
+      seedTurnRow(writer, {
+        sessionId: 'sess-wal',
+        epoch: 'ep-w',
+        itemId: 'turn-1',
+        ordinal: 1,
+        sequence: 1,
+        payload: {
+          body: {
+            contextUsage: {
+              used: { kind: 'report', model: 'm1', usedTokens: 10_000, windowTokens: 100_000 }
+            }
+          }
+        }
+      })
+
+      const reader = new ContextUsageReader({ dbPath, forceRecheckMs: 60_000 })
+      const first = await reader.read('sess-wal')
+      assert.equal(first?.usedTokens, 10_000)
+
+      // WAL-only insert without checkpoint must invalidate the cache.
+      const beforeSize = statSync(dbPath).size
+      seedTurnRow(writer, {
+        sessionId: 'sess-wal',
+        epoch: 'ep-w',
+        itemId: 'turn-2',
+        ordinal: 2,
+        sequence: 2,
+        payload: {
+          body: {
+            contextUsage: {
+              used: { kind: 'report', model: 'm2', usedTokens: 45_000, windowTokens: 100_000 }
+            }
+          }
+        }
+      })
+      assert.equal(statSync(dbPath).size, beforeSize)
+
+      const second = await reader.read('sess-wal')
+      assert.equal(second?.usedTokens, 45_000)
+      assert.equal(second?.model, 'm2')
+
+      // Oversized payload stops scanning at byte budget and returns null.
+      const hugePad = 'x'.repeat(300 * 1024)
+      seedTurnRow(writer, {
+        sessionId: 'sess-wal',
+        epoch: 'ep-w',
+        itemId: 'turn-huge',
+        ordinal: 3,
+        sequence: 3,
+        payload: {
+          pad: hugePad,
+          body: {
+            contextUsage: {
+              used: { kind: 'report', model: 'm3', usedTokens: 99_000, windowTokens: 100_000 }
+            }
+          }
+        }
+      })
+      const oversized = await reader.read('sess-wal')
+      assert.equal(oversized, null)
+    } finally {
+      writer.close()
+    }
+
+    // Missing journal_items_kind index returns null safely.
+    const noIdxPath = path.join(dir, 'no-index.db')
+    const noIdxDb = createSessionDomainDb(noIdxPath, { includeKindIndex: false })
+    noIdxDb
+      .prepare('INSERT INTO journal_chat_state (session_id, epoch, context_boundary) VALUES (?, ?, ?)')
+      .run('sess-1', 'ep-1', 0)
+    seedTurnRow(noIdxDb, {
+      sessionId: 'sess-1',
+      epoch: 'ep-1',
+      itemId: 't1',
+      ordinal: 1,
+      sequence: 1,
+      payload: {
+        body: { contextUsage: { used: { kind: 'report', usedTokens: 10, windowTokens: 100 } } }
+      }
+    })
+    noIdxDb.close()
+    assert.equal(await new ContextUsageReader({ dbPath: noIdxPath }).read('sess-1'), null)
+
+    // Missing DB and missing node:sqlite return null safely.
+    assert.equal(await new ContextUsageReader({ dbPath: path.join(dir, 'missing.db') }).read('sess-1'), null)
+    assert.equal(
+      await new ContextUsageReader({
+        dbPath,
+        sqliteLoader: async () => {
+          throw new Error('node:sqlite missing')
+        }
+      }).read('sess-wal'),
+      null
+    )
+  })
+
+  it('detects WAL-only writes in ProfileStateReader without checkpoint', async () => {
     const dir = makeTempDir('ctx-wal-')
     const dbPath = path.join(dir, 'profile-state.db')
     const writer = createSplitPartsDb(dbPath, true)
@@ -312,7 +835,6 @@ describe('Block 1: Context', () => {
       assert.equal(first.sessionId, 'sess-1')
       assert.equal(first.sessionTitle, 'Initial thread')
 
-      // Commit a WAL-only update (keep writer open, no checkpoint).
       upsertPart(
         writer,
         'workspaceSession',
@@ -334,7 +856,7 @@ describe('Block 1: Context', () => {
     }
   })
 
-  it('returns no-active-chat and clears previous sessionId when an editor tab is active', async () => {
+  it('returns hidden and clears previous sessionId when editor tab active, no usage, or node:sqlite unavailable', async () => {
     const dir = makeTempDir('ctx-editor-')
     const dbPath = path.join(dir, 'profile-state.db')
     const db = createSplitPartsDb(dbPath)
@@ -364,7 +886,7 @@ describe('Block 1: Context', () => {
 
     const collector = createContextCollector({
       dbPath,
-      localHostname: 'dev-box'
+      sessionDbPath: path.join(dir, 'missing-session.db')
     })
     const result = await collector.collect({
       scope: bus.getScope(),
@@ -373,46 +895,63 @@ describe('Block 1: Context', () => {
       manual: false
     })
 
-    assert.equal(result.status, 'ready')
-    assert.equal(result.data?.mode, 'no-active-chat')
-    assert.equal(result.data?.tabKind, 'editor')
-    assert.equal(result.data?.sessionId, null)
+    assert.equal(result.status, 'hidden')
+    assert.equal(result.data, null)
     assert.equal(bus.getScope().sessionId, null)
     assert.equal(bus.getScope().sessionTitle, null)
     assert.equal(bus.getScope().agent, null)
 
-    collector.dispose?.()
-    bus.dispose()
-  })
-
-  it('soft-degrades to workspace-local when node:sqlite is unavailable', async () => {
-    const bus = await createStartedBus({
-      workspaceId: 'repo-4::/tmp/demo-nosqlite',
-      workspaceName: 'acme-app',
-      workspacePath: '/tmp/demo-nosqlite'
-    })
-
-    const collector = createContextCollector({
-      dbPath: '/tmp/does-not-matter/profile-state.db',
-      localHostname: 'dev-box',
+    const noSqliteCollector = createContextCollector({
+      dbPath: path.join(dir, 'does-not-matter.db'),
+      sessionDbPath: path.join(dir, 'does-not-matter-session.db'),
       sqliteLoader: async () => {
         throw new Error('node:sqlite missing')
       }
     })
-
-    const result = await collector.collect({
+    const noSqliteResult = await noSqliteCollector.collect({
       scope: bus.getScope(),
       signal: new AbortController().signal,
       bus,
       manual: false
     })
+    assert.equal(noSqliteResult.status, 'hidden')
+    assert.equal(noSqliteResult.data, null)
 
-    assert.equal(result.status, 'ready')
-    assert.equal(result.data?.mode, 'workspace-local')
-    assert.equal(result.data?.chatTitle, null)
-    assert.match(result.data?.degradedNote ?? '', /node:sqlite missing/)
+    // Active thread without any session DB usage row also returns hidden.
+    const threadDbPath = path.join(dir, 'thread-only.db')
+    const tDb = createSplitPartsDb(threadDbPath)
+    upsertPart(tDb, 'workspaceSession', JSON.stringify(['activeTabIdByWorktree', worktreeKey]), 'tab-t')
+    upsertPart(tDb, 'workspaceSession', JSON.stringify(['unifiedTabs', worktreeKey]), [
+      {
+        id: 'tab-t',
+        entityId: 'sess-empty',
+        contentType: 'agent-session',
+        agentSessionAgent: 'claude',
+        label: 'Empty chat'
+      }
+    ])
+    tDb.close()
+    bus.updateThreadIdentity(worktreeKey, bus.getScope().generation, {
+      sessionId: 'sess-empty',
+      sessionTitle: 'Empty chat',
+      agent: 'claude'
+    })
+    const noUsageCollector = createContextCollector({
+      dbPath: threadDbPath,
+      sessionDbPath: path.join(dir, 'missing-session.db')
+    })
+    const noUsageResult = await noUsageCollector.collect({
+      scope: bus.getScope(),
+      signal: new AbortController().signal,
+      bus,
+      manual: false
+    })
+    assert.equal(noUsageResult.status, 'hidden')
+    assert.equal(noUsageResult.data, null)
 
     collector.dispose?.()
+    noSqliteCollector.dispose?.()
+    noUsageCollector.dispose?.()
     bus.dispose()
   })
 
@@ -459,8 +998,8 @@ describe('Block 1: Context', () => {
     reader.invalidate()
   })
 
-  it('skips local DB read and returns workspace-remote for remote workspaces', async () => {
-    const bus = await createStartedBus({
+  it('skips local DB read and returns hidden for remote or empty workspaces', async () => {
+    const remoteBus = await createStartedBus({
       workspaceId: 'repo-5::/remote/acme-app',
       workspaceName: 'acme-remote',
       workspacePath: '/remote/acme-app',
@@ -470,48 +1009,40 @@ describe('Block 1: Context', () => {
     let loaderCalled = false
     const collector = createContextCollector({
       dbPath: '/tmp/nonexistent/profile-state.db',
+      sessionDbPath: '/tmp/nonexistent/agent-session-domain.db',
       sqliteLoader: async () => {
         loaderCalled = true
         return {}
       }
     })
 
-    const result = await collector.collect({
-      scope: bus.getScope(),
+    const remoteRes = await collector.collect({
+      scope: remoteBus.getScope(),
       signal: new AbortController().signal,
-      bus,
+      bus: remoteBus,
       manual: false
     })
-
     assert.equal(loaderCalled, false)
-    assert.equal(result.status, 'ready')
-    assert.equal(result.data?.mode, 'workspace-remote')
-    assert.equal(result.data?.hostLabel, 'remote-box')
-    assert.equal(result.data?.sessionId, null)
+    assert.equal(remoteRes.status, 'hidden')
+    assert.equal(remoteRes.data, null)
+
+    const emptyBus = await createStartedBus({ workspaceId: null })
+    const emptyRes = await collector.collect({
+      scope: emptyBus.getScope(),
+      signal: new AbortController().signal,
+      bus: emptyBus,
+      manual: false
+    })
+    assert.equal(loaderCalled, false)
+    assert.equal(emptyRes.status, 'hidden')
+    assert.equal(emptyRes.data, null)
 
     collector.dispose?.()
-    bus.dispose()
+    remoteBus.dispose()
+    emptyBus.dispose()
   })
 
-  it('handles no active workspace and empty hostname fallback, and escapes text in view', async () => {
-    const bus = await createStartedBus({ workspaceId: null })
-    const collector = createContextCollector({
-      dbPath: '/tmp/nonexistent/profile-state.db',
-      localHostname: '   .local  '
-    })
-
-    const emptyRes = await collector.collect({
-      scope: bus.getScope(),
-      signal: new AbortController().signal,
-      bus,
-      manual: false
-    })
-    assert.equal(emptyRes.status, 'ready')
-    assert.equal(emptyRes.data?.hostLabel, 'local')
-    assert.equal(emptyRes.data?.mode, 'no-workspace')
-    assert.equal(emptyRes.data?.workspaceName, null)
-
-    // Render XSS payload and confirm textContent-only output.
+  it('escapes text in view and tolerates omitted legacy optional fields', async () => {
     const doc = makeFakeDocument()
     const view = createContextView(doc)
     const container = doc.createElement('div') as unknown as HTMLElement
@@ -541,7 +1072,8 @@ describe('Block 1: Context', () => {
           chatTitle: xssTitle,
           sessionId: 'sess-xss',
           agent: 'codex',
-          tabKind: 'agent-session'
+          tabKind: 'agent-session',
+          usage: null
         }),
         makeViewHelpers()
       )
@@ -559,42 +1091,31 @@ describe('Block 1: Context', () => {
       valEls[2]?.click()
       assert.equal(copied, xssTitle)
 
-      // Check remote view label.
+      // Omitted legacy optional fields must render without throwing.
       view.render(
         container,
         makeSnapshot({
-          hostLabel: 'remote-box',
-          workspaceName: 'acme-remote',
-          branch: null,
-          mode: 'workspace-remote',
-          chatTitle: null,
-          sessionId: null,
-          agent: null,
-          tabKind: null
+          mode: 'thread',
+          sessionId: 'sess-only-usage',
+          agent: 'claude',
+          usage: null
         }),
         makeViewHelpers()
       )
-      const remoteVals = fakeContainer.findAll((el) => el.className.includes('sc-ctx-val'))
-      assert.equal(remoteVals[2]?.textContent, 'Workspace view (remote)')
-
-      // Check no-workspace omits row 3.
-      view.render(container, makeSnapshot(emptyRes.data!), makeViewHelpers())
-      const emptyRows = fakeContainer.findAll((el) => el.className === 'sc-ctx-row')
-      assert.equal(emptyRows.length, 2)
-      assert.match(fakeContainer.textContent, /No active workspace/)
+      const minimalVals = fakeContainer.findAll((el) => el.className.includes('sc-ctx-val'))
+      assert.equal(minimalVals[0]?.textContent, '')
+      assert.equal(minimalVals[1]?.textContent, 'No active workspace')
+      assert.equal(minimalVals[2]?.textContent, 'sess-only-usage')
 
       // Check editor-active label.
       view.render(
         container,
         makeSnapshot({
-          hostLabel: 'dev-box',
-          workspaceName: 'acme-app',
-          branch: 'main',
           mode: 'no-active-chat',
-          chatTitle: null,
           sessionId: null,
           agent: null,
-          tabKind: 'editor'
+          tabKind: 'editor',
+          usage: null
         }),
         makeViewHelpers()
       )
@@ -607,9 +1128,6 @@ describe('Block 1: Context', () => {
         delete (globalThis as { navigator?: unknown }).navigator
       }
     }
-
-    collector.dispose?.()
-    bus.dispose()
   })
 
   it('clears stale bus thread identity on unmatched DB and resolves alias beyond 500 historical rows', async () => {
@@ -617,7 +1135,6 @@ describe('Block 1: Context', () => {
     const dbPath = path.join(dir, 'profile-state.db')
     const db = createSplitPartsDb(dbPath, false)
 
-    // Seed 520 historical aliases plus target alias #521.
     const insert = db.prepare(
       'INSERT INTO profile_state_document_parts (domain, part_key, ordinal, payload, content_hash) VALUES (?, ?, ?, ?, ?)'
     )
@@ -654,7 +1171,10 @@ describe('Block 1: Context', () => {
       workspaceName: 'ws-521',
       workspacePath: '/tmp/ws-521'
     })
-    const collector = createContextCollector({ dbPath, localHostname: 'dev-box' })
+    const collector = createContextCollector({
+      dbPath,
+      sessionDbPath: path.join(dir, 'missing-session.db')
+    })
 
     const matched = await collector.collect({
       scope: bus.getScope(),
@@ -662,11 +1182,10 @@ describe('Block 1: Context', () => {
       bus,
       manual: false
     })
-    assert.equal(matched.data?.mode, 'thread')
+    assert.equal(matched.status, 'hidden')
     assert.equal(bus.getScope().sessionId, 'sess-521')
     assert.equal(bus.getScope().agent, 'codex')
 
-    // Prune workspace session rows so DB becomes unmatched; bus MUST clear stale sessionId & agent.
     db.exec("DELETE FROM profile_state_document_parts WHERE domain = 'workspaceSession'")
     db.close()
 
@@ -676,7 +1195,7 @@ describe('Block 1: Context', () => {
       bus,
       manual: true
     })
-    assert.equal(unmatched.data?.mode, 'workspace-local')
+    assert.equal(unmatched.status, 'hidden')
     assert.equal(bus.getScope().sessionId, null)
     assert.equal(bus.getScope().agent, null)
 

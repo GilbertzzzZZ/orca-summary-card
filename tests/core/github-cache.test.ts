@@ -66,11 +66,12 @@ describe('Core: GitHubCache', () => {
     assert.ok(built.args.includes('r0b0=feat/card'))
     assert.equal(built.query.includes('feat/card'), false)
     assert.equal(built.query.includes('other-repo'), false)
-    // Both issue and pullRequest queries request createdAt in the same batch call.
+    // Both issue and pullRequest queries request createdAt and comments { totalCount } in the same batch call.
     const issueQueryPart = built.query.slice(built.query.indexOf('issue(number: 11)'))
     const prQueryPart = built.query.slice(built.query.indexOf('pullRequest(number: 12)'))
     assert.ok(issueQueryPart.includes('createdAt'))
     assert.ok(prQueryPart.includes('createdAt'))
+    assert.ok(prQueryPart.includes('comments { totalCount }'))
   })
 
   it('enforces TTL hits, single-flight dedup, branch PR lookup, partial GraphQL error tolerance, and offline backoff', async () => {
@@ -122,6 +123,7 @@ describe('Core: GitHubCache', () => {
                   createdAt: '2026-12-27T09:30:00Z',
                   updatedAt: '2026-12-28T11:00:00Z',
                   headRefName: 'feat/issues',
+                  comments: { totalCount: 5 },
                   commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] }
                 },
                 // Simulate a 404 PR returning null alongside partial GraphQL errors.
@@ -204,6 +206,7 @@ describe('Core: GitHubCache', () => {
     assert.equal(prMeta?.kind, 'pr')
     assert.equal(prMeta?.createdAt, '2026-12-27T09:30:00Z')
     assert.equal(prMeta?.kind === 'pr' ? prMeta.ciStatus : null, 'FAIL')
+    assert.equal(prMeta?.kind === 'pr' ? prMeta.commentCount : null, 5)
     // Branch PR lookup works synchronously from shared cache while fresh.
     const branchPr = cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1')
     assert.equal(branchPr?.number, 12)
@@ -339,6 +342,7 @@ describe('Core: GitHubCache', () => {
     assert.equal(pr12?.title, 'Still valid PR')
     assert.equal(pr12?.createdAt, null)
     assert.equal(pr12?.kind === 'pr' ? pr12.ciStatus : null, 'OK')
+    assert.equal(pr12?.kind === 'pr' ? pr12.commentCount : undefined, null)
 
     // Subsequent poll within TTL uses negative cache for 404 issue #11 without re-running gh.
     nowMs += 10_000
