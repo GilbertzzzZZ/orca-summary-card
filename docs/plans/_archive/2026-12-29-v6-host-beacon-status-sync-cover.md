@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # Summary Card v2026.1229.6 Implementation Plan
 
-Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与整体交互设计](../designs/ui-and-interaction.md), [Host](../designs/blocks/machine.md), [Tasks & Threads](../designs/blocks/tasks-and-threads.md), [Context](../designs/blocks/context.md), [Workspace Repos](../designs/blocks/workspace-repos.md), [Status Bar](../designs/blocks/status-bar.md)
+Design: [Summary Card 整体设计](../../designs/summary-card.md), [UI 呈现与整体交互设计](../../designs/ui-and-interaction.md), [Host](../../designs/blocks/machine.md), [Tasks & Threads](../../designs/blocks/tasks-and-threads.md), [Context](../../designs/blocks/context.md), [Workspace Repos](../../designs/blocks/workspace-repos.md), [Status Bar](../../designs/blocks/status-bar.md)
 
 **Goal:** Ship `v2026.1229.6` with marketplace `cover` & `screenshots`, cross-machine Host full tier via zero-SSH `SC_HOST1` log beacons, Orca-native Thread Tree status language & animations with sub-50 ms local event updates, authoritative mid-thread provider/title sync for `AI Provider` & `Chat`, and empirically tuned multi-block polling frequencies.
 
@@ -65,7 +65,7 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
   - `ContextBus.matchesActiveWorkspace(candidate)` in `src/core/context-bus.ts`: returns `false` if active `workspaceId` is null or both candidate fields are empty; returns `true` on exact match of `workspaceListId`/`workspaceId` against `scope.workspaceId` or `scope.worktreeSelector`; ONLY when `scope.hostConfirmedLocal && !scope.isRemote && scope.workspacePath` is set, extracts the path after `::` (stripping optional `id:` prefix) and compares exact normalized path (forward slashes, trimmed trailing slash except root, lowercase Windows drive letter) against normalized `scope.workspacePath`.
   - `FaultIsolator.hasInFlight(blockId: BlockId): boolean` and `FaultIsolator.patchLatestSnapshot<T>(blockId: BlockId, expectedScopeKey: string, expectedGeneration: number, updater: (prev: T) => T | null): BlockSnapshot<T> | null` in `src/core/fault-isolator.ts`.
 
-- [ ] **Step 1: Write failing unit tests for all 5 core capabilities**
+- [x] **Step 1: Write failing unit tests for all 5 core capabilities**
   - `tests/core/scheduler.test.ts`:
     - `remotePollIntervalMs` active on remote scope and timer resyncs immediately on local ↔ remote switch.
     - `keepAliveWhenPanelClosed` stays active when panel closes on remote scope (`quota` & `machine` not stopped).
@@ -79,14 +79,14 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
     - Test `hasInFlight(blockId)` reports `true` while collecting and `false` after settlement.
     - Test `patchLatestSnapshot` increments `version` and notifies listeners when `scopeKey` & `generation` match, returns `null` on mismatch or `null` updater result, and enforces `sanitizeSnapshotForIpc` payload budget.
 
-- [ ] **Step 2: Run targeted core tests to verify failure**
+- [x] **Step 2: Run targeted core tests to verify failure**
   - Run: `node --test tests/core/scheduler.test.ts tests/core/orca-cli.test.ts tests/core/context-bus.test.ts tests/core/fault-isolator.test.ts`
   - Expected: FAIL.
 
-- [ ] **Step 3: Implement minimal core changes**
+- [x] **Step 3: Implement minimal core changes**
   - Implement all interfaces above cleanly across `src/core/{block-contract,scheduler,orca-cli,context-bus,fault-isolator}.ts`.
 
-- [ ] **Step 4: Run verification and commit**
+- [x] **Step 4: Run verification and commit**
   - Run: `npm run typecheck && node --test tests/core/scheduler.test.ts tests/core/orca-cli.test.ts tests/core/context-bus.test.ts tests/core/fault-isolator.test.ts`
   - Expected: 0 type errors, all core tests PASS.
   - Commit: `feat(core): add remote poll cadence, pool priority, dual workspace matching, and snapshot patching`
@@ -142,7 +142,7 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
     - `fetchHistory` verifies `res.scopeKey === live.scopeKey && res.generation === live.generation && live.data.supportsHistory !== false` before rendering; ignores stale/cross-host responses.
     - `buildHostSummaryText` renders chip summary cleanly without appending `· load X.XX` when `remoteTier === 'full'`.
 
-- [ ] **Step 1: Write failing unit tests**
+- [x] **Step 1: Write failing unit tests**
   - `tests/blocks/machine-beacon.test.ts`:
     - Pure round-trip encoding/decoding, strict `<= 512` UTF-8 bytes check, canonical brand allowlist accepting real Apple/Intel/AMD models while rejecting `../private/data`, `dev-box.local`, `demo_user`, paths `/Users/...`, emails `a@b.com`, URLs, overlong UTF-8; arch enum allowlist; strict `iv` allowlist rejecting values other than `5000` and `60000`.
     - `isHostBeaconFresh` for `iv: 5000` (fresh 20 s, stale 30 s), `iv: 60000` (fresh 120 s, stale 200 s), and ±clock-skew bounds.
@@ -157,14 +157,14 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
     - Remote closed panel makes **0 remote CLI calls** while still ticking local beacon/history.
     - `MachineView` rejects stale `host.getHistory` response with mismatched `scopeKey`/`generation` even when two remote environments share the same `hostLabel` and `diskVolumeKey: null`.
 
-- [ ] **Step 2: Run targeted tests to verify failure**
+- [x] **Step 2: Run targeted tests to verify failure**
   - Run: `node --test tests/blocks/machine-beacon.test.ts tests/blocks/machine.test.ts tests/blocks/machine-history.test.ts tests/panel/trend-chart.test.ts`
   - Expected: FAIL.
 
-- [ ] **Step 3: Implement `beacon.ts`, `types.ts`, `history-store.ts`, `collector.ts`, `view.ts`, and `src/panel/index.ts` history validation**
+- [x] **Step 3: Implement `beacon.ts`, `types.ts`, `history-store.ts`, `collector.ts`, `view.ts`, and `src/panel/index.ts` history validation**
   - Implement all contracts cleanly with zero overlap outside Task 2 files.
 
-- [ ] **Step 4: Run verification**
+- [x] **Step 4: Run verification**
   - Run: `npm run typecheck && node --test tests/blocks/machine-beacon.test.ts tests/blocks/machine.test.ts tests/blocks/machine-history.test.ts tests/panel/trend-chart.test.ts`
   - Expected: 0 type errors, all tests PASS.
 
@@ -197,7 +197,7 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
     - `applyToData(data: TasksAndThreadsData, currentSessionId: string | null): TasksAndThreadsData | null`: links node aliases (`sessionId`, `resumeSessionId`, `terminalId`), clears `unreadDone` on any node with `isCurrent === true`, overlays `state` and `unread` immutably onto matching `ThreadTreeNode`s, returns `null` if nothing changed.
   - `TasksAndThreadsCollectorOptions`: add `readonly liveStateTracker?: LiveStateTracker` and `priority?: 'high' | 'normal'` on `runOrcaJson` options.
 
-- [ ] **Step 1: Write failing unit tests**
+- [x] **Step 1: Write failing unit tests**
   - `tests/blocks/live-state-tracker.test.ts`:
     - Alias linking: event arrives with provider native `sessionId` (`native-1`), `reconcilePolledStates` / `applyToData` links `{ orcaSessionId: 'orca-1', nativeSessionId: 'native-1', terminalId: 'term-1' }`; when `orca-1` is `currentSessionId`, `done` event on `native-1` does NOT mark unread green; when unfocused, `working → done` marks unread green and `markRead({ sessionId: 'orca-1' })` clears it permanently (never resurrects via `native-1`).
     - Failure semantics: `outcome: 'failure'` sets `state: 'failed'`, `unread: false`; subsequent `agents.list` reporting `done` does NOT overwrite `'failed'` back to `'done'`; new `'working'` event clears `'failed'`.
@@ -208,14 +208,14 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
   - `tests/blocks/side-chats.test.ts` & `tests/blocks/thread-tree.test.ts`:
     - Assert `pollIntervalMs === 5_000`, `remotePollIntervalMs === 3_000`, remote `orca agent list` passes `priority: 'high'`, `normalizeSideChatState('failed') === 'failed'`, and subagent `'failed'`/`'error'` maps to `'failed'` in `thread-tree-collector.ts`.
 
-- [ ] **Step 2: Run targeted tests to verify failure**
+- [x] **Step 2: Run targeted tests to verify failure**
   - Run: `node --test tests/blocks/live-state-tracker.test.ts tests/blocks/tasks-and-threads-view.test.ts tests/blocks/thread-tree.test.ts tests/blocks/side-chats.test.ts tests/panel/icons-and-shell.test.ts`
   - Expected: FAIL.
 
-- [ ] **Step 3: Implement tracker, collector/subagent mapping, view markers, and CSS animations**
+- [x] **Step 3: Implement tracker, collector/subagent mapping, view markers, and CSS animations**
   - Update `types.ts`, `session-db.ts`, `side-chats-collector.ts`, `thread-tree-collector.ts` (map subagent `failed`/`error` to `'failed'`), `live-state-tracker.ts`, `collector.ts` (record `pollStartedAt` right before `agentsPromise` starts, reconcile + overlay via `liveStateTracker`), `view.ts` (thread `unread?: boolean` through `appendTreeMain` / `renderTreeMarker` / `renderStatusDot` / `buildNodeTooltip`), and `styles.css` (exact Orca dark/light `--sc-status-*` tokens, `@keyframes sc-spin`, `@keyframes sc-waiting-pulse`, opaque corner-dot mask for crisp spinning yellow ring over provider icons, `@media (prefers-reduced-motion: reduce)`).
 
-- [ ] **Step 4: Run verification**
+- [x] **Step 4: Run verification**
   - Run: `npm run typecheck && node --test tests/blocks/live-state-tracker.test.ts tests/blocks/tasks-and-threads-view.test.ts tests/blocks/thread-tree.test.ts tests/blocks/side-chats.test.ts tests/panel/icons-and-shell.test.ts`
   - Expected: 0 type errors, all tests PASS.
 
@@ -245,17 +245,17 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
   - `DEFAULT_DEBOUNCE_MS = 100` (`src/blocks/status-bar/collector.ts`)
   - `orca-plugin.json` version `2026.1229.6` with `cover` (`docs/_assets/hero-dark.png`) and 3 `screenshots` (`hero-dark.png` dark, `hero-light.png` light, `themes-showcase.png` both)
 
-- [ ] **Step 1: Write/update tests asserting the new cadences and mid-thread provider sync**
+- [x] **Step 1: Write/update tests asserting the new cadences and mid-thread provider sync**
   - `tests/blocks/context.test.ts`:
     - Assert default `pollIntervalMs === 5_000`.
     - Test mid-thread provider switch (`profile-state.db` retains `agentSessionAgent: 'claude'` and stale `label`, while `agent_session_records` updates `provider: 'antigravity'` and `conversationName`): verifies `ContextCollector` updates `bus.getScope().agent` to `'antigravity'` and `sessionTitle` to `conversationName` (while keeping explicit `customLabel` when set), does NOT ping-pong back to `'claude'` on subsequent polls, and works even when `journal_chat_state` has no turns yet.
   - `tests/blocks/workspace-repos.test.ts`: assert `pollIntervalMs === 8_000` and `remotePollIntervalMs === 12_000`.
   - `tests/blocks/status-bar.test.ts`: verify 100 ms debounce passes cleanly.
 
-- [ ] **Step 2: Apply context provider-sync fix, collector constant updates, and `orca-plugin.json`**
+- [x] **Step 2: Apply context provider-sync fix, collector constant updates, and `orca-plugin.json`**
   - Update `profile-state-reader.ts`, `context-usage-reader.ts`, `context/collector.ts`, `workspace-repos/collector.ts`, `status-bar/collector.ts`, and add `cover` + 3 `screenshots` + `"version": "2026.1229.6"` to `orca-plugin.json` (all `alt` ≤ 160 chars, `caption` ≤ 120 chars).
 
-- [ ] **Step 3: Run verification**
+- [x] **Step 3: Run verification**
   - Run: `npm run typecheck && npm run validate && node --test tests/blocks/context.test.ts tests/blocks/workspace-repos.test.ts tests/blocks/status-bar.test.ts`
   - Expected: `orca plugin validate . --json` reports `ok: true` with `cover` and 3 `screenshots` accepted, 0 type errors, all tests PASS.
 
@@ -282,15 +282,15 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
   4. `bus.onScopeChange` registration order: register `liveStateTracker.markRead({ sessionId: scope.sessionId })` on `bus.onScopeChange` **BEFORE** constructing `new BlockScheduler(bus, isolator, ...)` so `markRead` always executes before `BlockScheduler`'s synchronous scope-change collect runs, guaranteeing same-workspace tab switches produce a fresh-generation snapshot with `unread: false` immediately.
   5. `ACTION_FOCUS_TERMINAL` (after confirmed focus) calls `liveStateTracker.markRead({ terminalId: parsed.terminalId })` and immediately runs `isolator.patchLatestSnapshot('tasks-and-threads', scope.scopeKey, scope.generation, ...)` so clicking an unread thread turns green → white instantly.
 
-- [ ] **Step 1: Write failing integration tests in `tests/core/ipc-integration.test.ts`**
+- [x] **Step 1: Write failing integration tests in `tests/core/ipc-integration.test.ts`**
   - Test `agent.status.changed` with legacy `repoId::path` matching active workspace emits 0 ms optimistic `block.updated` push, maps `mainAgent.outcome: 'failure'` to `'failed'`, runs single 50 ms reconcile when idle and 1 trailing reconcile when an in-flight collect was already running.
   - Test `bus.onScopeChange` (same-workspace tab switch) and `action.focusTerminal` clear unread immediately (with native/Orca alias linking!).
   - Test `host.getHistory` on remote Full tier returns `scopeKey`/`generation`-tagged remote history, and returns `null` on remote Basic tier.
 
-- [ ] **Step 2: Implement `src/worker/index.ts` wiring**
+- [x] **Step 2: Implement `src/worker/index.ts` wiring**
   - Clean up `contextDoneRefreshTimer` and `remoteHistoryRegistry.clear()` / `liveStateTracker.clear()` in `dispose()`.
 
-- [ ] **Step 3: Run full test suite and commit**
+- [x] **Step 3: Run full test suite and commit**
   - Run: `npm run types && npm run typecheck && npm run validate && npm run test`
   - Expected: All tests PASS, 0 type errors, `orca plugin validate` PASS.
   - Commit: `feat(worker): wire host beacon history, instant status overlay, and tuned refresh cadences`
@@ -302,13 +302,13 @@ Design: [Summary Card 整体设计](../designs/summary-card.md), [UI 呈现与�
 **Files:**
 - Move: `docs/plans/2026-12-29-v6-host-beacon-status-sync-cover.md` → `docs/plans/_archive/2026-12-29-v6-host-beacon-status-sync-cover.md` (with `status: completed` and updated relative links)
 
-- [ ] **Step 1: Sync docs & run full repository + live runtime verification**
+- [x] **Step 1: Sync docs & run full repository + live runtime verification**
   - Run docs link & structure checker (`check_docs.py --structure docs`) via the installed `docs-manager` skill script.
   - Run `npm run typecheck && npm run validate && npm run test && orca plugin release-entry . --json`.
   - Live-reload local dev plugin (`orca plugin dev reload .`), confirm `orca plugin list` shows `local.summary-card 2026.1229.6 running`, inspect `orca plugin logs local.summary-card --json` to confirm valid `SC_HOST1` beacon output (≤ 512 UTF-8 bytes, zero PII/paths), and verify real cross-machine `orca plugin logs local.summary-card --environment <paired-host> --json` parsing end-to-end.
   - Scan full branch diff (`git diff origin/main..HEAD` and commit log) against public boundary rules (zero personal/company/machine paths or secrets).
 
-- [ ] **Step 2: Archive plan & freeze commit for Tier 2 Code External Review**
+- [x] **Step 2: Archive plan & freeze commit for Tier 2 Code External Review**
   - Move plan to `docs/plans/_archive/2026-12-29-v6-host-beacon-status-sync-cover.md`, set `status: completed`, update relative Design links (`../designs/...` → `../../designs/...`), re-run `check_docs.py --structure docs`, and commit locally.
   - Dispatch **Tier 2 Read-Only Code Review (Round 1/2)** to Codex (`gpt-6.3-astra`, `high`) + Antigravity (`gemini-4-neon`, `high`) against `origin/main..HEAD`.
   - Adjudicate every finding by evidence, fix any valid Critical/High (and worthwhile Medium/Low), re-verify, and run Round 2/2 only if a Critical/High fix changed structure/approach.

@@ -101,7 +101,7 @@ Styled strictly from Orca's live `--orca-*` theme tokens and interface font stac
 
 ## Paired Remote Hosts — Zero Remote Install
 
-Focus any workspace on a paired remote Orca server and Summary Card automatically adapts through Orca's native environment channel — showing remote repos, active threads, linked PRs, and live remote host cores, load & memory without installing the plugin on the remote machine.
+Focus any workspace on a paired remote Orca server and Summary Card automatically adapts through Orca's native environment channel — showing remote repos, active threads, linked PRs, and live remote host cores, load & memory without installing the plugin on the remote machine. Install Summary Card on the paired remote Orca desktop too to automatically unlock full remote chip specs, CPU, GPU, memory, disk & live trend charts over Orca's pairing channel with zero SSH.
 
 <p align="center">
   <picture>
@@ -135,7 +135,7 @@ Summary Card runs as a local Orca `trusted-worker` plugin. Background polling is
 
 - **Local SQLite & Git**: Opens Orca's local databases (`profile-state.db`, `agent-session-domain.db`, `orchestration.db`) strictly with `readOnly: true`, bounded row/byte limits, and no WAL sidecar writes; local Git commands run with `GIT_OPTIONAL_LOCKS=0` and never perform network fetches.
 - **GitHub & provider quota queries**: When local `gh` CLI is installed and authenticated, `Issues & PRs` and branch PR badges query GitHub via batched `gh api graphql` calls (falling back cleanly offline). Refreshing `AI Provider` invokes Orca's `orca account list` CLI, which may prompt Orca to refresh usage from your signed-in provider accounts.
-- **Background cadence when sidebar is hidden**: Closing the sidebar pauses polling for `Workspace Repos`, `Tasks & Threads`, `Issues & PRs`, and `Context`; `Host` steps down from 8 s to 60 s light sampling to preserve multi-day history; `AI Provider` and `Status Bar` stay active to keep the bottom bar accurate.
+- **Background cadence when sidebar is hidden**: Closing the sidebar pauses polling for `Workspace Repos`, `Tasks & Threads`, `Issues & PRs`, and `Context` (and stops all remote CLI queries); `Host` keeps 5 s local sampling while active and steps down to 60 s after 5 min idle to preserve multi-day history and remote beacons; `AI Provider` and `Status Bar` stay active to keep the bottom bar accurate.
 - **Private plugin storage**: Stores branch PR caches, GitHub Issue unread comment baselines, additional-repo collapse preferences, UI display preferences (quota mode and host trend range), and 3-tier host resource history (`10m`–`28d`) locally via Orca's plugin storage API.
 
 </details>
