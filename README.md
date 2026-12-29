@@ -1,31 +1,147 @@
-# Orca Summary Card
+<p align="center">
+  <img src="icon.png" alt="Orca Summary Card icon" width="96" height="96" />
+</p>
 
-[Orca](https://github.com/stablyai/orca) 插件（插件 ID：`summary-card`）：用右侧栏的一张统一卡片和底部状态栏，实时汇总当前 thread 的工作区仓库、线程家族树与当前任务、关联 Issue 与 PR、上下文窗口占用、AI Provider 额度以及宿主机资源与历史趋势。
+<h1 align="center">Orca Summary Card</h1>
 
-## 功能概览
+<p align="center">
+  One compact sidebar card and status bar for <a href="https://github.com/stablyai/orca">Orca</a> — aggregating workspace repositories, thread tree &amp; tasks, linked Issues &amp; PRs, context window usage, AI provider quotas, and host vitals in real time.
+</p>
 
-- **Workspace Repos**：展示当前 `Workspace` 与 `Chat` 身份、主仓库与可折叠平级附加仓库、自适应仓库/分支行、分支 PR 标签（含可选 CI 状态图标）以及整体可点击的领先/落后、工作区状态与代码变更按钮。
-- **Tasks & Threads**：统一展示始终锚定 L1 根节点的当前工作区 `Thread Tree`（收纳派发子线程、带 `Fork` 标记的分叉对话、会话内子代理与独立根对话，支持聚焦、终端恢复与新 worktree 恢复）及默认收起的 `Current Task` 步骤清单。
-- **Issues & PRs**：聚合 Orca 关联事项与共享缓存查得的仓库分支 PR，按创建时间倒序排列，未关闭项常驻展开、全关闭时默认展示最新 1 条，右侧展示评论数与语义化 CI 状态图标。
-- **Context**：读取本机 Orca 会话库展示当前对话的上下文窗口占用、模型与推理档位、自动压缩阈值线，点击展开原生分类占比或非零 Token 明细。
-- **AI Provider**：以 Orca 原生 16×16 品牌图标与无框高斯模糊账号展示当前活跃 Provider 额度、周期倒计时与 `Remaining` / `Used` 口径切换。
-- **Host**：展示本机名称、芯片规格与 `CPU`、`GPU`、`Memory`、`Disk` 实时进度条，支持单条与一键展开 68px 交互式历史趋势图（10 档时间范围、`10m` 至 `28d` 本地分片持久化）。
-- **Status Bar**：底部状态栏常驻最紧张额度余量与等待回复数量，点击切换右侧栏显隐。
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Orca-%3E%3D1.4.302-171717.svg" alt="Orca >= 1.4.302" />
+  <img src="https://img.shields.io/badge/TypeScript-zero--build-3178c6.svg" alt="Zero-build TypeScript" />
+</p>
 
-## 开发与校验
+---
 
-本插件采用 Orca 原生零构建 TypeScript 架构（`orca-plugin.json` 直接指向 `.ts` 入口，安装即可运行）：
+## Preview
+
+### Dark & Light Themes
+
+<table>
+  <tr>
+    <th align="center">Dark Theme (with Host CPU Trend)</th>
+    <th align="center">Light Theme</th>
+  </tr>
+  <tr>
+    <td valign="top" align="center">
+      <img src="docs/_assets/sidebar-dark.png" alt="Orca Summary Card dark theme sidebar" width="360" />
+    </td>
+    <td valign="top" align="center">
+      <img src="docs/_assets/sidebar-light.png" alt="Orca Summary Card light theme sidebar" width="360" />
+    </td>
+  </tr>
+</table>
+
+### Paired Remote Workspaces
+
+When you focus a workspace on a paired remote Orca host, Summary Card uses the same unified pipeline to display every metric Orca provides remotely and quietly omits local-only blocks (`Context`, `AI Provider`, local Git diff, and local host trend history).
+
+<p align="center">
+  <img src="docs/_assets/remote-workspace-dark.png" alt="Orca Summary Card paired remote workspace view" width="360" />
+</p>
+
+---
+
+## Features
+
+- **Workspace Repos**: Shows the active workspace and chat title, primary and collapsible additional repositories, copyable branch names, branch PR badges with optional CI status icons, and a single clickable Git summary control (ahead/behind counts, working-tree file flags, and `+add / -del` line diffs) that opens Orca's native Source Control view.
+- **Tasks & Threads**: Renders a unified workspace `Thread Tree` anchored at L1 roots (including orchestrated child threads, `Fork` branches, in-session subagents, and sibling chats with provider icons, corner status dots, focus actions, and resume controls) plus a compact `Current Task` checklist showing the active step when collapsed.
+- **Issues & PRs**: Combines Orca-linked references with branch PRs discovered via shared GitHub GraphQL caching, ordered by creation time with open items expanded, closed/merged items folded (retaining the latest closed item when none are open), comment counters, unread badges, and semantic CI icons.
+- **Context**: Reads Orca's local session database to track the active conversation's token window, model and reasoning effort, auto-compact threshold marker, and expandable token breakdowns.
+- **AI Provider**: Displays active provider usage windows (`5H` / `7D`) and reset countdowns using native Orca provider icons, a `Remaining` / `Used` toggle, and a privacy-blurred account handle (click to reveal while hovered).
+- **Host**: Reports host name, chip summary, and live `CPU`, `GPU`, `Memory`, and `Disk` meters with expandable interactive 68 px trend charts (`10m` to `28d` across 3-tier persisted buckets and sleep-gap handling). On paired remote hosts, displays host name, CPU core count, 1-minute load average, and live memory usage.
+- **Status Bar**: Keeps the tightest remaining quota and waiting-reply count visible in Orca's bottom status bar, with one click to toggle the sidebar.
+
+---
+
+## Installation
+
+### From GitHub (Recommended)
 
 ```sh
+orca plugin install GilbertzzzZZ/orca-summary-card
+```
+
+Because Summary Card runs an out-of-process `trusted-worker` to read workspace state and local diagnostics, the first install exits with code `3` (`approval_required`) and prints the exact `--approve <fingerprint>` command after listing every requested permission. Re-run the printed command once you review the grants.
+
+### Updating & Uninstalling
+
+Orca registers GitHub plugins under the lowercase key `<owner>.<id>` (`gilbertzzzzz.summary-card`):
+
+```sh
+orca plugin update gilbertzzzzz.summary-card
+# or update all installed plugins:
+orca plugin update --all
+
+# remove the plugin and its private storage:
+orca plugin uninstall gilbertzzzzz.summary-card
+```
+
+Upgrades from the same repository that request no new capabilities keep their existing approval automatically.
+
+---
+
+## Permissions, Data Flow & Privacy
+
+Summary Card runs as a local Orca `trusted-worker` plugin with strict read-only data boundaries and **zero third-party telemetry**.
+
+### Declared Orca Capabilities
+
+| Capability | Why it is requested |
+| --- | --- |
+| `workspace:read` | Read active workspace metadata, repository list, and agent status changes. |
+| `workspace:write` | Focus open terminals, jump to Source Control, and toggle the Summary Card sidebar. |
+| `workspace:create` | Support the `Resume in New Worktree` action from the Thread Tree. |
+| `agent:read` | Subscribe to live agent status updates for Thread Tree and Status Bar badges. |
+| `agent:launch` | Support `Resume in New Terminal` and `Resume in New Worktree` actions. |
+| `storage:own` | Persist private plugin caches inside Orca's `plugins-data/` directory. |
+
+### Local Reads, Network Calls & Caches
+
+- **Local SQLite & Git**: Opens Orca's local databases (`profile-state.db`, `agent-session-domain.db`, `orchestration.db`) strictly with `readOnly: true`, bounded row/byte limits, and no WAL sidecar writes; local Git commands run with `GIT_OPTIONAL_LOCKS=0` and never perform network fetches.
+- **GitHub queries**: When local `gh` CLI is installed and authenticated, `Issues & PRs` and branch PR badges query GitHub via batched `gh api graphql` calls (with offline fallback when `gh` is unavailable or unauthenticated).
+- **Private plugin storage**: Caches branch PR metadata, Issue/PR unread read counts, additional-repo collapse preferences, and 3-tier host resource history (`10m`–`28d`) locally via Orca's plugin storage API.
+- **UI privacy**: Provider account labels are blurred by default and only revealed on explicit click while hovered; no external analytics, crash reporting, or remote servers outside Orca and GitHub are ever contacted.
+
+---
+
+## Architecture & Development
+
+Summary Card uses Orca's native **zero-build TypeScript** plugin architecture (`orca-plugin.json` points directly to `src/worker/index.ts` and `src/panel/index.ts`, requiring no build artifacts in Git):
+
+- `src/core/`: Context bus, per-block fault isolator (timeouts, backoff, payload caps), dual-frequency scheduler with `whenHidden: "close"` suspension, read-only SQLite/CLI helpers, paired remote workspace resolver, and shared GitHub cache.
+- `src/blocks/`: 7 isolated blocks (6 sidebar panel views + 1 native status bar controller), each with its own collector, contract types, view, and error boundary.
+- `src/panel/` & `src/worker/`: Lightweight native-DOM panel shell styled strictly from Orca `--orca-*` theme variables plus a single worker entry point.
+
+### Local Setup & Verification
+
+On a fresh clone, install dev dependencies and generate Orca's local type definitions before running typecheck:
+
+```sh
+npm ci
+npm run types
 npm run typecheck
 npm run validate
 npm test
 ```
 
-## 文档入口
+### Loading Locally in Orca
 
-- 仓库原则、架构与公开边界：[AGENTS.md](AGENTS.md)
-- 整体设计与 7 区块索引：[Summary Card 整体设计](docs/designs/summary-card.md)
-- 跨区块视觉规范与交互矩阵：[UI 呈现与整体交互设计](docs/designs/ui-and-interaction.md)
-- 现有插件与 Orca 能力调研：[调研记录](docs/references/orca-plugin-research.md)
-- 许可证：[MIT](LICENSE)
+```sh
+orca plugin dev load .
+# after code edits:
+orca plugin dev reload .
+```
+
+---
+
+## Documentation
+
+- Repository principles, architecture, and public boundary: [AGENTS.md](AGENTS.md)
+- Overall design and 7-block index: [Summary Card Design](docs/designs/summary-card.md)
+- Cross-block UI specification and interaction matrix: [UI & Interaction Design](docs/designs/ui-and-interaction.md)
+- Orca plugin capability research: [Plugin Research Notes](docs/references/orca-plugin-research.md)
+- License: [MIT](LICENSE)

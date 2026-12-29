@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # Orca Summary Card Publishing Readiness Plan (Icon, Screenshots, English README, Repo Hygiene)
 
-Design: [Summary Card 整体设计](../designs/summary-card.md)（现有 Design 仍准确描述产品功能与视觉规范；本次为对外上架前的仓库整备，仅同步 [AGENTS.md](../../AGENTS.md) 目录树与公开边界说明，不修改既有产品行为。）
+Design: [Summary Card 整体设计](../../designs/summary-card.md)（现有 Design 仍准确描述产品功能与视觉规范；本次为对外上架前的仓库整备，仅同步 [AGENTS.md](../../../AGENTS.md) 目录树与公开边界说明，不修改既有产品行为。）
 
 ## Global Constraints
 
