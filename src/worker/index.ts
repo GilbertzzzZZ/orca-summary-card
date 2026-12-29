@@ -20,11 +20,16 @@ import {
   updateReadStateMap,
   type IssueReadStateMap
 } from '../blocks/issues-and-prs/read-state.ts'
-import { createMachineCollector } from '../blocks/machine/collector.ts'
+import {
+  MACHINE_POLL_INTERVAL_MS,
+  RemoteHostHistoryRegistry,
+  createMachineCollector
+} from '../blocks/machine/collector.ts'
 import {
   HostHistoryStore,
   type HostHistoryStorageAdapter
 } from '../blocks/machine/history-store.ts'
+import type { MachineBlockData } from '../blocks/machine/types.ts'
 import { createQuotaCollector, type WorkspaceAgentEntry } from '../blocks/quota/collector.ts'
 import {
   createStatusBarController,
@@ -33,11 +38,16 @@ import {
   type StatusBarWorkspaceListResult
 } from '../blocks/status-bar/collector.ts'
 import { createTasksAndThreadsCollector } from '../blocks/tasks-and-threads/collector.ts'
+import { LiveStateTracker } from '../blocks/tasks-and-threads/live-state-tracker.ts'
 import { OrchestrationDbReader } from '../blocks/tasks-and-threads/orchestration-db.ts'
 import { SessionDbReader } from '../blocks/tasks-and-threads/session-db.ts'
 import type { SideChatsHostAdapter } from '../blocks/tasks-and-threads/side-chats-collector.ts'
 import { ForkReverseIndexCache } from '../blocks/tasks-and-threads/thread-tree-collector.ts'
-import type { AgentListEntry } from '../blocks/tasks-and-threads/types.ts'
+import type {
+  AgentListEntry,
+  TasksAndThreadsData,
+  ThreadTreeNode
+} from '../blocks/tasks-and-threads/types.ts'
 import { createWorkspaceReposCollector } from '../blocks/workspace-repos/collector.ts'
 import {
   ADDITIONAL_EXPANDED_STORAGE_KEY,
@@ -96,6 +106,11 @@ export interface WorkerRuntimeOptions {
   readonly schedulerOptions?: BlockSchedulerOptions
   readonly historyStore?: HostHistoryStore
   readonly historyStorage?: HostHistoryStorageAdapter
+  readonly remoteHistoryRegistry?: RemoteHostHistoryRegistry
+  readonly liveStateTracker?: LiveStateTracker
+  readonly resolveRemoteEnvironmentName?: (
+    envId: string
+  ) => Promise<string | ResolvedRemoteEnvironment | null>
 }
 
 export interface WorkerRuntime {
@@ -287,6 +302,28 @@ function deriveWorktreeNameFromTitle(title: string | undefined, sessionId: strin
   return base ? `resume-${base}-${suffix}` : `resume-${suffix}`
 }
 
+function treeContainsIdentity(
+  node: ThreadTreeNode | null | undefined,
+  sessionId: string | null,
+  terminalId: string | null
+): boolean {
+  if (!node) {
+    return false
+  }
+  if (
+    (sessionId && (node.sessionId === sessionId || node.resumeSessionId === sessionId)) ||
+    (terminalId && node.terminalId === terminalId)
+  ) {
+    return true
+  }
+  for (const child of node.children) {
+    if (treeContainsIdentity(child, sessionId, terminalId)) {
+      return true
+    }
+  }
+  return false
+}
+
 export async function createWorkerRuntime(
   orca: OrcaWorkerApi,
   options: WorkerRuntimeOptions = {}
@@ -295,16 +332,30 @@ export async function createWorkerRuntime(
   const bus = new ContextBus({
     localHostname: () => osHostname(),
     resolveRemoteEnvironmentName:
-      options.collectors === undefined ? createRemoteEnvironmentResolver() : undefined,
+      options.resolveRemoteEnvironmentName ??
+      (options.collectors === undefined ? createRemoteEnvironmentResolver() : undefined),
     resolveUnindexedWorkspaceHost:
       options.collectors === undefined ? resolveUnindexedRemoteHostId : undefined
   })
   const isolator = new FaultIsolator(bus, options.isolatorOptions)
+  const liveStateTracker = options.liveStateTracker ?? new LiveStateTracker()
+  const remoteHistoryRegistry = options.remoteHistoryRegistry ?? new RemoteHostHistoryRegistry()
+
+  // Register markRead BEFORE constructing BlockScheduler so same-workspace tab switches
+  // clear unreadDone before the scheduler triggers synchronous scope-change collection.
+  const unsubLiveMarkRead = bus.onScopeChange((scope) => {
+    if (scope.sessionId) {
+      liveStateTracker.markRead({ sessionId: scope.sessionId })
+    }
+  })
+  disposables.push({ dispose: unsubLiveMarkRead })
+
   const scheduler = new BlockScheduler(bus, isolator, options.schedulerOptions)
 
   let disposed = false
   let disposePromise: Promise<void> | null = null
   let sideChatsRefreshTimer: ReturnType<typeof setTimeout> | null = null
+  let contextEventRefreshTimer: ReturnType<typeof setTimeout> | null = null
   let profileStateWatcher: FSWatcher | null = null
   let profileStateDebounceTimer: ReturnType<typeof setTimeout> | null = null
   let sideChatsEventSeq = 0
@@ -332,7 +383,7 @@ export async function createWorkerRuntime(
     if (disposed || !scheduler.isPanelActive() || !isolator.getCollector('tasks-and-threads')) {
       return
     }
-    const targetSeq = ++sideChatsEventSeq
+    sideChatsEventSeq += 1
     if (sideChatsTrailingRunning) {
       return
     }
@@ -341,11 +392,17 @@ export async function createWorkerRuntime(
       try {
         let lastRunSeq = 0
         while (!disposed && scheduler.isPanelActive() && lastRunSeq < sideChatsEventSeq) {
-          // Await any already-in-flight run (e.g. from panel wake), then run one fresh collect
-          // if a new event arrived before or during that run.
           const beforeSeq = sideChatsEventSeq
+          const hadInFlight = isolator.hasInFlight('tasks-and-threads')
           await isolator.collect('tasks-and-threads')
-          if (lastRunSeq === 0 && targetSeq <= beforeSeq) {
+          // Run 1 trailing reconcile ONLY when the first call attached to an already-in-flight
+          // run (so it may predate this event) and no newer event already queued another loop pass.
+          if (
+            hadInFlight &&
+            !disposed &&
+            scheduler.isPanelActive() &&
+            sideChatsEventSeq === beforeSeq
+          ) {
             await isolator.collect('tasks-and-threads')
           }
           lastRunSeq = beforeSeq
@@ -569,7 +626,8 @@ export async function createWorkerRuntime(
             sessionDbReader,
             orchestrationDbReader,
             forkIndexCache,
-            readRemoteActiveSessionId
+            readRemoteActiveSessionId,
+            liveStateTracker
           }),
           createQuotaCollector({
             listWorkspaceAgents: async (workspaceId: string): Promise<readonly WorkspaceAgentEntry[]> => {
@@ -583,7 +641,21 @@ export async function createWorkerRuntime(
               triggerQuotaCacheCommit()
             }
           }),
-          createMachineCollector({ historyStore, historyStorage }),
+          createMachineCollector({
+            historyStore,
+            historyStorage,
+            isPanelActive: () => scheduler.isPanelActive(),
+            getCurrentPollIntervalMs: () =>
+              scheduler.getBlockPollInterval('machine') ?? MACHINE_POLL_INTERVAL_MS,
+            onBeaconLine: (line) => {
+              try {
+                orca.log(line)
+              } catch {
+                // Non-fatal beacon logging failure.
+              }
+            },
+            remoteHistoryRegistry
+          }),
           statusBarController.collector
         ]
       })()
@@ -624,20 +696,84 @@ export async function createWorkerRuntime(
   disposables.push(
     orca.events.on('agent.status.changed', (payload) => {
       scheduler.recordActivity()
-      if (!disposed && scheduler.isPanelActive() && isolator.getCollector('tasks-and-threads')) {
-        const activeWsId = bus.getScope().workspaceId
-        const eventWsId = payload?.workspaceListId || payload?.workspaceId || null
-        // Skip unrelated workspace churn; refresh when event matches active workspace or lacks workspaceId.
-        if (eventWsId && activeWsId && eventWsId !== activeWsId) {
-          return
+      if (disposed) {
+        return
+      }
+      const scope = bus.getScope()
+      const hasWorkspaceCandidate = Boolean(
+        (typeof payload?.workspaceListId === 'string' && payload.workspaceListId.trim().length > 0) ||
+          (typeof payload?.workspaceId === 'string' && payload.workspaceId.trim().length > 0)
+      )
+
+      let matchesWorkspace = false
+      if (hasWorkspaceCandidate) {
+        matchesWorkspace = bus.matchesActiveWorkspace({
+          workspaceId: payload?.workspaceId,
+          workspaceListId: payload?.workspaceListId
+        })
+      } else {
+        const latestTasks = isolator.getSnapshot('tasks-and-threads')?.data as
+          | TasksAndThreadsData
+          | null
+          | undefined
+        const tree = latestTasks?.threadTree
+        const sid = typeof payload?.sessionId === 'string' && payload.sessionId.trim() ? payload.sessionId.trim() : null
+        const tid = typeof payload?.terminalId === 'string' && payload.terminalId.trim() ? payload.terminalId.trim() : null
+        if (tree && (sid || tid)) {
+          matchesWorkspace =
+            treeContainsIdentity(tree.current, sid, tid) ||
+            Boolean(tree.roots?.some((root) => treeContainsIdentity(root, sid, tid)))
         }
+      }
+
+      liveStateTracker.recordEvent(
+        {
+          sessionId: payload?.sessionId,
+          terminalId: payload?.terminalId,
+          paneKey: payload?.paneKey,
+          state: payload?.state,
+          outcome: payload?.mainAgent?.outcome,
+          receivedAt: typeof payload?.receivedAt === 'number' ? payload.receivedAt : Date.now()
+        },
+        { sessionId: matchesWorkspace ? scope.sessionId : null }
+      )
+
+      if (!matchesWorkspace || !scheduler.isPanelActive()) {
+        return
+      }
+
+      if (isolator.getCollector('tasks-and-threads')) {
+        isolator.patchLatestSnapshot<TasksAndThreadsData>(
+          'tasks-and-threads',
+          scope.scopeKey,
+          scope.generation,
+          (prev) => liveStateTracker.applyToData(prev, scope.sessionId)
+        )
         if (sideChatsRefreshTimer !== null) {
           clearTimeout(sideChatsRefreshTimer)
         }
         sideChatsRefreshTimer = setTimeout(() => {
           sideChatsRefreshTimer = null
           triggerSideChatsRefresh()
-        }, 250)
+        }, 50)
+      }
+
+      if (
+        scope.hostConfirmedLocal &&
+        !scope.isRemote &&
+        (payload?.state === 'working' || payload?.state === 'done') &&
+        isolator.getCollector('context')
+      ) {
+        if (contextEventRefreshTimer !== null) {
+          clearTimeout(contextEventRefreshTimer)
+        }
+        contextEventRefreshTimer = setTimeout(() => {
+          contextEventRefreshTimer = null
+          if (!disposed && scheduler.isPanelActive()) {
+            void isolator.collect('context')
+          }
+        }, 150)
+        contextEventRefreshTimer.unref?.()
       }
     })
   )
@@ -756,6 +892,17 @@ export async function createWorkerRuntime(
       }
       const scope = bus.getScope()
       if (scope.isRemote || !scope.hostConfirmedLocal) {
+        const latestMachine = isolator.getSnapshot('machine')
+        const machineData = latestMachine?.data as MachineBlockData | null | undefined
+        const envId = scope.environmentId?.trim() ?? ''
+        const canServeRemoteHistory = Boolean(
+          envId &&
+            machineData?.supportsHistory === true &&
+            remoteHistoryRegistry.hasHistory(envId)
+        )
+        const remoteHistory = canServeRemoteHistory
+          ? remoteHistoryRegistry.query(envId, parsed.range)
+          : null
         const response: HostHistoryIpcResponse = {
           ok: true,
           runtimeId: bus.runtimeId,
@@ -763,7 +910,7 @@ export async function createWorkerRuntime(
           generation: scope.generation,
           hostLabel: scope.hostLabel,
           diskVolumeKey: null,
-          history: null
+          history: remoteHistory
         }
         return response as unknown as JsonValue
       }
@@ -835,6 +982,18 @@ export async function createWorkerRuntime(
           const res = (await orca.host.call('terminal.focus', {
             terminalId: parsed.terminalId
           })) as { focused?: boolean } | null
+          const liveScope = bus.getScope()
+          if (
+            liveStateTracker.markRead({ terminalId: parsed.terminalId }) &&
+            liveScope.workspaceId === parsed.targetWorkspaceId
+          ) {
+            isolator.patchLatestSnapshot<TasksAndThreadsData>(
+              'tasks-and-threads',
+              liveScope.scopeKey,
+              liveScope.generation,
+              (prev) => liveStateTracker.applyToData(prev, liveScope.sessionId)
+            )
+          }
           const out: ActionFocusTerminalResult = {
             ok: true,
             focused: Boolean(res?.focused)
@@ -1212,6 +1371,10 @@ export async function createWorkerRuntime(
         clearTimeout(sideChatsRefreshTimer)
         sideChatsRefreshTimer = null
       }
+      if (contextEventRefreshTimer !== null) {
+        clearTimeout(contextEventRefreshTimer)
+        contextEventRefreshTimer = null
+      }
       if (profileStateDebounceTimer !== null) {
         clearTimeout(profileStateDebounceTimer)
         profileStateDebounceTimer = null
@@ -1250,6 +1413,8 @@ export async function createWorkerRuntime(
         sessionDbReader?.invalidate()
         orchestrationDbReader?.invalidate()
         forkIndexCache?.invalidate()
+        remoteHistoryRegistry.clear()
+        liveStateTracker.clear()
         bus.dispose()
         while (disposables.length > 0) {
           try {
