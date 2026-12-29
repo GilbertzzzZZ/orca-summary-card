@@ -110,6 +110,8 @@ export interface ThreadTreeNode {
   readonly state: SideChatState | 'unknown'
   readonly isCurrent?: boolean
   readonly isOpen?: boolean
+  readonly isFork?: boolean
+  readonly forkedFromTitle?: string | null
   readonly lastActiveAt?: number | null
   readonly kind: 'session' | 'subagent'
   readonly terminalId?: string | null
@@ -123,6 +125,7 @@ export interface ThreadTreeData {
   readonly depth: number
   readonly ancestors: readonly ThreadTreeAncestor[]
   readonly current: ThreadTreeNode
+  readonly roots?: readonly ThreadTreeNode[]
   readonly truncated?: boolean
   readonly incompleteReason?: string
 }

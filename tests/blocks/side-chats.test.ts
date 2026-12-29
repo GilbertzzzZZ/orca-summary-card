@@ -374,7 +374,7 @@ describe('createTasksAndThreadsCollector', () => {
     assert.deepEqual(empty, { status: 'hidden', data: null })
   })
 
-  it('isolates sub-collector failures and keeps sibling sideChats intact as degraded', async () => {
+  it('isolates sub-collector failures and keeps sibling threadTree roots intact as degraded', async () => {
     const { adapter } = makeHost([
       {
         terminalId: 't-2',
@@ -399,9 +399,10 @@ describe('createTasksAndThreadsCollector', () => {
     assert.ok(result.degradedReason?.includes('Current Task'))
     assert.ok(result.data)
     assert.equal(result.data.currentTask, null)
-    assert.equal(result.data.threadTree, null)
-    assert.equal(result.data.sideChats?.items.length, 1)
-    assert.equal(result.data.sideChats?.items[0]?.state, 'waiting')
+    assert.equal(result.data.sideChats, null)
+    const peerNode = result.data.threadTree?.roots?.find((r) => r.sessionId === 'sess-peer')
+    assert.ok(peerNode)
+    assert.equal(peerNode?.state, 'waiting')
     assert.equal(result.data.subErrors?.currentTask, 'sqlite schema mismatch')
 
     // When all subsections fail with no data, return status: 'error' so FaultIsolator trips circuit breaker.
@@ -596,60 +597,77 @@ describe('createTasksAndThreadsCollector', () => {
 })
 
 describe('createTasksAndThreadsView', () => {
-  it('maps blocked/waiting to Waiting, working to Working, done to Done, and toggles >5 items', () => {
+  it('renders unified multi-root Thread Tree with states, Fork badge, and closed toggle (no Side chats)', () => {
     const { doc, createContainer } = createFakeDocument()
     const container = createContainer()
     const view = createTasksAndThreadsView(doc)
 
-    const items = [
-      { id: 'c1', title: 'blocked-chat', agent: 'claude', state: 'waiting' as const, stateStartedAt: 8, sessionId: 's1', terminalId: 't1' },
-      { id: 'c2', title: 'work-chat', agent: 'codex', state: 'working' as const, stateStartedAt: 7, sessionId: 's2', terminalId: 't2' },
-      { id: 'c3', title: 'done-chat', agent: 'gemini', state: 'done' as const, stateStartedAt: 6, sessionId: 's3', terminalId: 't3' },
-      { id: 'c4', title: 'extra-4', agent: 'codex', state: 'done' as const, stateStartedAt: 5, sessionId: 's4', terminalId: 't4' },
-      { id: 'c5', title: 'extra-5', agent: 'codex', state: 'done' as const, stateStartedAt: 4, sessionId: 's5', terminalId: 't5' },
-      { id: 'c6', title: 'extra-6', agent: 'codex', state: 'done' as const, stateStartedAt: 3, sessionId: 's6', terminalId: 't6' },
-      { id: 'c7', title: 'extra-7', agent: 'codex', state: 'done' as const, stateStartedAt: 2, sessionId: 's7', terminalId: 't7' },
-      { id: 'c8', title: 'extra-8', agent: 'codex', state: 'done' as const, stateStartedAt: 1, sessionId: 's8', terminalId: 't8' }
-    ]
+    const root1 = {
+      sessionId: 's1',
+      title: 'root-chat',
+      state: 'working' as const,
+      isCurrent: true,
+      isOpen: true,
+      kind: 'session' as const,
+      children: [
+        {
+          sessionId: 's2',
+          title: 'forked-child',
+          state: 'waiting' as const,
+          isOpen: true,
+          isFork: true,
+          forkedFromTitle: 'root-chat',
+          kind: 'session' as const,
+          children: []
+        },
+        {
+          sessionId: 's3',
+          title: 'closed-child',
+          state: 'done' as const,
+          isOpen: false,
+          kind: 'session' as const,
+          children: []
+        }
+      ]
+    }
+    const root2 = {
+      sessionId: 's4',
+      title: 'peer-root',
+      state: 'done' as const,
+      isOpen: true,
+      kind: 'session' as const,
+      children: []
+    }
 
     view.render(
       container as unknown as HTMLElement,
       makeSnapshot({
         currentTask: null,
-        sideChats: { items, totalCount: 8, truncated: true },
-        threadTree: null
+        sideChats: null,
+        threadTree: { depth: 1, ancestors: [], current: root1, roots: [root1, root2], truncated: true }
       }),
       dummyHelpers
     )
 
-    // No divider when only upper group is present.
+    // No Side chats section and no divider when only Thread Tree is present.
+    assert.equal(container.findOne((el) => el.getAttribute('data-section') === 'side-chats'), null)
     assert.equal(container.findOne((el) => el.tagName === 'HR'), null)
-    // Truncated badge present on header.
     assert.equal(container.findOne((el) => el.className.includes('sc-truncated-indicator'))?.textContent, '+')
 
-    const initialRows = container.findAll((el) => el.className === 'sc-side-chat-row')
-    assert.equal(initialRows.length, SIDE_CHATS_COLLAPSED_LIMIT)
-    assert.equal(initialRows[0]?.findOne((el) => el.className.includes('sc-dot-waiting')) !== null, true)
-    assert.equal(initialRows[0]?.findOne((el) => el.className === 'sc-side-chat-state')?.textContent, 'Waiting')
-    assert.equal(initialRows[1]?.findOne((el) => el.className.includes('sc-dot-working')) !== null, true)
-    assert.equal(initialRows[1]?.findOne((el) => el.className === 'sc-side-chat-state')?.textContent, 'Working')
-    assert.equal(initialRows[2]?.findOne((el) => el.className.includes('sc-dot-done')) !== null, true)
-    assert.equal(initialRows[2]?.findOne((el) => el.className === 'sc-side-chat-state')?.textContent, 'Done')
+    // Fork badge renders on forked node inside Thread Tree.
+    assert.ok(container.findOne((el) => el.className === 'sc-fork-badge'))
+    // Both roots + open child visible initially (closed child folded).
+    assert.equal(container.findAll((el) => el.className.includes('sc-tree-row')).length, 3)
+    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')
+    assert.equal(toggle?.textContent, 'Show 1 closed')
 
-    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')
-    assert.ok(toggle)
-    assert.equal(toggle.textContent, 'Show 3 more')
-
-    toggle.click()
-    assert.equal(container.findAll((el) => el.className === 'sc-side-chat-row').length, 8)
-    const collapseBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')
-    assert.equal(collapseBtn?.textContent, 'Show less')
-
-    collapseBtn?.click()
-    assert.equal(container.findAll((el) => el.className === 'sc-side-chat-row').length, SIDE_CHATS_COLLAPSED_LIMIT)
+    toggle?.click()
+    assert.equal(container.findAll((el) => el.className.includes('sc-tree-row')).length, 4)
+    const collapseBtn = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')
+    assert.equal(collapseBtn?.textContent, 'Hide closed')
   })
 
-  it('escapes HTML/script characters in titles via textContent and preserves sibling degraded banner on toggle', () => {
+  it('escapes HTML/script characters in Thread Tree titles via textContent and preserves sibling degraded banner on toggle', () => {
     const { doc, createContainer } = createFakeDocument()
     const container = createContainer()
     const banner = doc.createElement('div')
@@ -659,25 +677,31 @@ describe('createTasksAndThreadsView', () => {
 
     const xssTitle = '<script>alert("xss")</script> & <b>bold</b>'
     const view = createTasksAndThreadsView(doc)
+    const rootNode = {
+      sessionId: 's-0',
+      title: xssTitle,
+      state: 'working' as const,
+      isCurrent: true,
+      isOpen: true,
+      kind: 'session' as const,
+      children: [
+        {
+          sessionId: 's-closed',
+          title: 'closed-branch',
+          state: 'done' as const,
+          isOpen: false,
+          kind: 'session' as const,
+          children: []
+        }
+      ]
+    }
     view.render(
       container as unknown as HTMLElement,
       makeSnapshot(
         {
           currentTask: null,
-          sideChats: {
-            items: Array.from({ length: 6 }, (_, i) => ({
-              id: `c-${i}`,
-              title: i === 0 ? xssTitle : `chat-${i}`,
-              agent: 'codex',
-              state: 'working' as const,
-              stateStartedAt: 10 - i,
-              sessionId: `s-${i}`,
-              terminalId: `t-${i}`
-            })),
-            totalCount: 6,
-            truncated: false
-          },
-          threadTree: null
+          sideChats: null,
+          threadTree: { depth: 1, ancestors: [], current: rootNode, roots: [rootNode] }
         },
         { status: 'degraded', degradedReason: 'Current Task unavailable' }
       ),
@@ -686,11 +710,11 @@ describe('createTasksAndThreadsView', () => {
 
     assert.equal(container.findOne((el) => el.tagName === 'SCRIPT'), null)
     assert.equal(container.findOne((el) => el.tagName === 'B'), null)
-    const titleEl = container.findOne((el) => el.className === 'sc-side-chat-title')
+    const titleEl = container.findOne((el) => el.className === 'sc-tree-title')
     assert.equal(titleEl?.textContent, xssTitle)
     assert.equal(titleEl?.getAttribute('title'), xssTitle)
 
-    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')
+    const toggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')
     toggle?.click()
     assert.equal(container.findOne((el) => el.className === 'sc-block-degraded')?.textContent, 'Current Task unavailable')
   })

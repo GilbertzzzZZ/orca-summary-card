@@ -935,9 +935,10 @@ export function nodeSubtreeHasActive(node: ThreadTreeNode, remainingDepth = MAX_
 
 export function nodeSubtreeHasOpen(node: ThreadTreeNode, remainingDepth = MAX_LINEAGE_DEPTH): boolean {
   const selfOpen =
-    typeof node.isOpen === 'boolean'
+    node.isCurrent === true ||
+    (typeof node.isOpen === 'boolean'
       ? node.isOpen
-      : node.state === 'working' || node.state === 'waiting'
+      : node.state === 'working' || node.state === 'waiting')
   if (selfOpen) {
     return true
   }
@@ -1526,6 +1527,9 @@ export function collectLineageSessionIds(tree: ThreadTreeData | null): ReadonlyS
     }
   }
 
-  visit(tree.current)
+  const roots = tree.roots && tree.roots.length > 0 ? tree.roots : [tree.current]
+  for (const root of roots) {
+    visit(root)
+  }
   return ids
 }

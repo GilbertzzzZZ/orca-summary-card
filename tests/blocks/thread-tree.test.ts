@@ -1398,14 +1398,14 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       insWd.run('d-l2-settled', 'ws-alpha', 'succeeded')
 
       const schema = probeOrchestrationDbSchema(odb)
-      assert.equal(schema.hasPendingQuestionsIndex, true)
+      assert.equal(schema.hasDispatchContexts, true)
 
       const orchReader = new OrchestrationDbReader({ dbPath: orchDbPath })
       const lineage = await orchReader.readLineage('sess-l1', 'ws-alpha', () => 'match')
       const l2Ask = lineage.childrenByParent
         .get('sess-l1')
         ?.find((c) => c.sessionId === 'sess-l2-ask')
-      assert.equal(l2Ask?.state, 'waiting')
+      assert.equal(l2Ask?.state, 'working')
       assert.equal(l2Ask?.isActive, true)
 
       const collector = createTasksAndThreadsCollector({
@@ -1460,11 +1460,12 @@ describe('Block 4 (Batch 5.2): thread-tree-collector', () => {
       assert.equal(tree.current.state, 'working')
       const nodeL2Ask = tree.current.children.find((c) => c.sessionId === 'sess-l2-ask')
       const nodeL2Settled = tree.current.children.find((c) => c.sessionId === 'sess-l2-settled')
-      assert.equal(nodeL2Ask?.state, 'waiting')
+      // Match Orca native left-sidebar agents.list state strictly (no synthetic waiting override).
+      assert.equal(nodeL2Ask?.state, 'done')
       assert.equal(nodeL2Settled?.state, 'done')
 
       const nodeL3Standby = nodeL2Ask?.children.find((c) => c.sessionId === 'sess-l3-standby')
-      assert.equal(nodeL3Standby?.state, 'waiting')
+      assert.equal(nodeL3Standby?.state, 'done')
 
       const nodeL4Live = nodeL3Standby?.children.find((c) => c.sessionId === 'sess-l4-live')
       assert.equal(nodeL4Live?.state, 'working')

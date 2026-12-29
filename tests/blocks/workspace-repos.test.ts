@@ -1167,13 +1167,17 @@ describe('Block 2: workspace-repos collector & view', () => {
     assert.equal(aheadEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-up').length, 1)
     assert.equal(behindEl?.queryAll((el) => el.getAttribute('data-icon') === 'arrow-down').length, 1)
 
-    // Semantic green/red diff button splits +N and -M and opens Source Control on click.
-    const diffEl = container.findByClass('sc-wr-diff')
+    // Whole right-side git metrics cluster is a single unified Source Control button with crisp +N -M.
+    const metricsBtn = container.findByClass('sc-wr-metrics-btn')
+    assert.ok(metricsBtn)
+    assert.equal(metricsBtn.getAttribute('data-action'), 'open-source-control')
+    assert.ok(metricsBtn.className.split(/\s+/).includes('sc-inline-toggle'))
+    const diffEl = metricsBtn.findByClass('sc-wr-diff')
     assert.equal(diffEl?.textContent, '+148 -24')
     assert.equal(diffEl?.findByClass('sc-wr-add')?.textContent, '+148')
     assert.equal(diffEl?.findByClass('sc-wr-del')?.textContent, '-24')
-    assert.equal(diffEl?.getAttribute('title'), '4 files changed (vs origin/main) — open Source Control')
-    diffEl?.click()
+    assert.equal(diffEl?.getAttribute('title'), '4 files changed (vs origin/main)')
+    metricsBtn.click()
     assert.deepEqual(hostCommands, ['sidebar.sourceControl.toggle', 'sidebar.sourceControl.toggle'])
 
     // PR pill button invokes openExternal synchronously inside click handler and renders vector PR icon + PR #N.

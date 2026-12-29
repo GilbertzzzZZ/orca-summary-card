@@ -330,24 +330,25 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(res.data?.currentTask?.total, 2)
       assert.equal(res.data?.currentTask?.currentStepTitle, 'Wire Thread Tree & Side chats')
 
-      // Forked chats are NOT pulled into Thread Tree; they remain in Side chats with Fork metadata.
-      assert.equal(res.data?.threadTree, null)
+      // Option A unified workspace Thread Tree: forked chats sit under their parent inside Thread Tree
+      // (anchored at L1 root `sess-root`), independent sibling chats sit as sibling L1 roots, and sideChats is null.
+      assert.equal(res.data?.sideChats, null)
+      assert.ok(res.data?.threadTree)
+      assert.equal(res.data.threadTree.depth, 2)
+      assert.equal(res.data.threadTree.ancestors.length, 0)
+      assert.equal(res.data.threadTree.current.sessionId, 'sess-root')
+      const curNode = res.data.threadTree.current.children.find((c) => c.sessionId === 'sess-cur')
+      assert.ok(curNode)
+      assert.equal(curNode.isCurrent, true)
+      assert.equal(curNode.isFork, true)
+      const childNode = curNode.children.find((c) => c.sessionId === 'sess-child')
+      assert.ok(childNode)
+      assert.equal(childNode.isFork, true)
+      assert.equal(childNode.state, 'working')
+      const rootIds = (res.data.threadTree.roots ?? []).map((r) => r.sessionId).sort()
+      assert.deepEqual(rootIds, ['sess-root', 'sess-sibling'])
 
-      const sideItems = res.data?.sideChats?.items ?? []
-      assert.deepEqual(
-        sideItems.map((item) => item.sessionId).sort(),
-        ['sess-child', 'sess-root', 'sess-sibling']
-      )
-      const childItem = sideItems.find((item) => item.sessionId === 'sess-child')
-      assert.equal(childItem?.isFork, true)
-      assert.equal(childItem?.forkedFromTitle, 'Current Worker')
-      assert.equal(childItem?.state, 'working')
-      const rootItem = sideItems.find((item) => item.sessionId === 'sess-root')
-      assert.equal(rootItem?.isFork, undefined)
-      const siblingItem = sideItems.find((item) => item.sessionId === 'sess-sibling')
-      assert.equal(siblingItem?.isFork, undefined)
-
-      // Remote workspace skips local DB completely (no extra fingerprint check) and still shows Side chats.
+      // Remote workspace skips local DB completely (no extra fingerprint check) and surfaces remote chats as roots.
       fingerprintChecks = 0
       const remoteRes = await collector.collect(
         makeCtx(makeScope({ isRemote: true, hostConfirmedLocal: false, sessionId: 'sess-cur' }))
@@ -355,8 +356,8 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(fingerprintChecks, 0)
       assert.equal(remoteRes.status, 'ready')
       assert.equal(remoteRes.data?.currentTask, null)
-      assert.equal(remoteRes.data?.threadTree, null)
-      assert.ok((remoteRes.data?.sideChats?.items.length ?? 0) >= 1)
+      assert.equal(remoteRes.data?.sideChats, null)
+      assert.ok((remoteRes.data?.threadTree?.roots?.length ?? 0) >= 1)
 
       collector.dispose?.()
     } finally {
@@ -392,8 +393,9 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.equal(res.status, 'degraded')
     assert.equal(res.degradedReason, 'Current Task unavailable')
     assert.equal(res.data?.currentTask, null)
-    assert.equal(res.data?.sideChats?.items.length, 1)
+    assert.equal(res.data?.sideChats, null)
     assert.equal(res.data?.threadTree?.depth, 2)
+    assert.ok(res.data?.threadTree?.roots?.some((r) => r.sessionId === 'sess-sib'))
   })
 
   it('renders divider only when both groups exist, expands Current Task, folds L5 ancestors per Plan A, and preserves PanelShell banners', () => {
@@ -642,18 +644,25 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-cur' })))
       assert.equal(res.status, 'ready')
-      // Pure forkedFrom descendants remain in Side chats with Fork tags (NOT excluded into Thread Tree).
-      assert.equal(res.data?.threadTree, null)
-      const items = res.data?.sideChats?.items ?? []
-      assert.deepEqual(
-        items.map((i) => i.sessionId).sort(),
-        ['sess-depth-15', 'sess-old-child', 'sess-true-sibling']
+      // Unified workspace Thread Tree keeps sideChats null and surfaces out-of-window / sibling sessions as roots.
+      assert.equal(res.data?.sideChats, null)
+      const rootIds = (res.data?.threadTree?.roots ?? []).map((r) => r.sessionId).sort()
+      assert.ok(rootIds.includes('sess-cur'))
+      assert.ok(rootIds.includes('sess-true-sibling'))
+      assert.ok(rootIds.includes('sess-old-child'))
+      assert.ok(rootIds.includes('sess-depth-15'))
+      assert.equal(
+        res.data?.threadTree?.roots?.find((r) => r.sessionId === 'sess-old-child')?.isFork,
+        true
       )
-      assert.equal(items.find((i) => i.sessionId === 'sess-old-child')?.isFork, true)
-      assert.equal(items.find((i) => i.sessionId === 'sess-old-child')?.forkedFromTitle, 'Root Current')
-      assert.equal(items.find((i) => i.sessionId === 'sess-depth-15')?.isFork, true)
-      assert.equal(items.find((i) => i.sessionId === 'sess-depth-15')?.forkedFromTitle, 'Depth 14')
-      assert.equal(items.find((i) => i.sessionId === 'sess-true-sibling')?.isFork, undefined)
+      assert.equal(
+        res.data?.threadTree?.roots?.find((r) => r.sessionId === 'sess-depth-15')?.isFork,
+        true
+      )
+      assert.equal(
+        res.data?.threadTree?.roots?.find((r) => r.sessionId === 'sess-true-sibling')?.isFork,
+        undefined
+      )
       collector.dispose?.()
     } finally {
       writer.close()
@@ -850,25 +859,25 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-cur' })))
       assert.equal(res.status, 'ready')
-      // Current chat (native-cur-123) is excluded from Side chats, while forked child stays in Side chats with Fork tag!
-      assert.equal(res.data?.threadTree, null)
-      const sideItems = res.data?.sideChats?.items ?? []
-      assert.equal(sideItems.length, 2)
-      const forkedItem = sideItems.find((i) => i.sessionId === 'native-child-456')
-      assert.ok(forkedItem)
-      assert.equal(forkedItem.title, 'Forked Child Chat')
-      assert.equal(forkedItem.isFork, true)
-      assert.equal(forkedItem.forkedFromTitle, 'Current Active Chat')
-      assert.equal(forkedItem.resumeSessionId, 'native-child-456')
-      assert.equal(forkedItem.canResume, true)
-      assert.equal(forkedItem.state, 'waiting')
+      // Forked child hangs under current node inside unified Thread Tree; sibling sits as a second L1 root.
+      assert.equal(res.data?.sideChats, null)
+      assert.ok(res.data?.threadTree)
+      assert.equal(res.data.threadTree.current.sessionId, 'orca-cur')
+      assert.equal(res.data.threadTree.current.state, 'working')
+      const forkedNode = res.data.threadTree.current.children.find((c) => c.sessionId === 'orca-child')
+      assert.ok(forkedNode)
+      assert.equal(forkedNode.title, 'Forked Child Chat')
+      assert.equal(forkedNode.isFork, true)
+      assert.equal(forkedNode.resumeSessionId, 'native-child-456')
+      assert.equal(forkedNode.canResume, true)
+      assert.equal(forkedNode.state, 'waiting')
 
-      const siblingItem = sideItems.find((i) => i.sessionId === 'native-sibling-789')
-      assert.ok(siblingItem)
-      assert.equal(siblingItem.title, 'Real Sibling Chat')
-      assert.equal(siblingItem.isFork, undefined)
-      assert.equal(siblingItem.resumeSessionId, 'native-sibling-789')
-      assert.equal(siblingItem.canResume, true)
+      const siblingRoot = res.data.threadTree.roots?.find((r) => r.sessionId === 'orca-sibling')
+      assert.ok(siblingRoot)
+      assert.equal(siblingRoot.title, 'Real Sibling Chat')
+      assert.equal(siblingRoot.isFork, undefined)
+      assert.equal(siblingRoot.resumeSessionId, 'native-sibling-789')
+      assert.equal(siblingRoot.canResume, true)
 
       // Single-chat workspace with ONLY the active chat returns status: 'hidden' (no bogus Side chat row).
       const soloCollector = createTasksAndThreadsCollector({
@@ -1044,9 +1053,13 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
 
       const res = await collector.collect(makeCtx(makeScope({ sessionId: 'orca-root' })))
       assert.equal(res.status, 'ready')
-      // Pure forked child is NOT pulled into Thread Tree; both entries remain in Side chats.
-      assert.equal(res.data?.threadTree, null)
-      assert.equal(res.data?.sideChats?.items.length, 2)
+      // Forked child hangs cleanly under orca-root inside unified Thread Tree; duplicate/rotated handles never duplicate it.
+      assert.equal(res.data?.sideChats, null)
+      assert.ok(res.data?.threadTree)
+      assert.equal(
+        res.data.threadTree.current.children.some((c) => c.sessionId === 'orca-forked-child' && c.isFork === true),
+        true
+      )
       collector.dispose?.()
     } finally {
       dbDup.close()
@@ -1167,11 +1180,12 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         orchestrationDbReader: orchReader
       })
 
-      // First collect: sess-wal-child is NOT yet dispatched -> appears in Side chats!
-      // sess-done-1 IS beyond the 40-node cap -> MUST STILL be excluded from Side chats!
+      // First collect: sess-wal-child is NOT yet dispatched -> appears as sibling root in Thread Tree!
+      // sess-done-1 IS beyond the 40-node cap -> MUST NOT duplicate as a sibling root!
       // sess-conflict MUST NOT appear in Thread Tree!
       const r1 = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-lead' })))
       assert.equal(r1.status, 'ready')
+      assert.equal(r1.data?.sideChats, null)
       assert.equal(r1.data?.threadTree?.truncated, true)
       assert.equal((r1.data?.threadTree?.current.children.length ?? 0) <= 39, true)
       assert.equal(
@@ -1179,7 +1193,10 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         false
       )
       assert.deepEqual(
-        r1.data?.sideChats?.items.map((i) => i.sessionId).sort(),
+        (r1.data?.threadTree?.roots ?? [])
+          .filter((r) => r.sessionId !== 'sess-lead')
+          .map((r) => r.sessionId)
+          .sort(),
         ['sess-sibling', 'sess-wal-child']
       )
 
@@ -1199,9 +1216,11 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       // Active child appears at TOP of Thread Tree immediately (zero 30s stale lag)!
       assert.equal(r2.data?.threadTree?.current.children[0]?.sessionId, 'sess-wal-child')
       assert.equal(r2.data?.threadTree?.current.children[0]?.state, 'working')
-      // AND Side chats IMMEDIATELY excludes sess-wal-child!
+      // AND sibling roots immediately exclude sess-wal-child!
       assert.deepEqual(
-        r2.data?.sideChats?.items.map((i) => i.sessionId),
+        (r2.data?.threadTree?.roots ?? [])
+          .filter((r) => r.sessionId !== 'sess-lead')
+          .map((r) => r.sessionId),
         ['sess-sibling']
       )
 
@@ -1211,7 +1230,7 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         makeCtx(makeScope({ sessionId: 'sess-lead', isRemote: true, hostConfirmedLocal: false }))
       )
       assert.equal(orchFpChecks, checksBeforeRemote)
-      assert.equal(rRemote.data?.threadTree, null)
+      assert.equal(rRemote.data?.sideChats, null)
 
       collector.dispose?.()
     } finally {
@@ -1556,23 +1575,29 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(waiting1.state, 'waiting')
       assert.equal(waiting1.title, 'Hist 1 Oldest')
 
-      // Dispatched child sess-disp-a IS in Thread Tree, but pure forkedFrom descendants stay in Side chats!
+      // Mixed dispatch -> fork and fork -> dispatch chains are traversed inside unified Thread Tree!
       const dispA = topChildren1.find((c) => c.sessionId === 'sess-disp-a')
       assert.ok(dispA)
-      assert.equal(dispA.children.some((c) => c.sessionId === 'sess-disp-fork-grand'), false)
-      assert.equal(topChildren1.some((c) => c.sessionId === 'sess-fork-b'), false)
-
-      // Side chats retains true sibling + pure forked grandchild (with Fork tag & parent title!) + unreachable fork->disp grandchild.
-      const side1 = r1.data.sideChats?.items ?? []
-      assert.deepEqual(
-        side1.map((i) => i.sessionId).sort(),
-        ['sess-disp-fork-grand', 'sess-fork-disp-grand', 'sess-true-sib']
+      assert.equal(
+        dispA.children.some((c) => c.sessionId === 'sess-disp-fork-grand' && c.isFork === true),
+        true
       )
-      const dispForkGrand = side1.find((i) => i.sessionId === 'sess-disp-fork-grand')
-      assert.equal(dispForkGrand?.isFork, true)
-      assert.equal(dispForkGrand?.forkedFromTitle, 'Disp A')
-      const forkDispGrand = side1.find((i) => i.sessionId === 'sess-fork-disp-grand')
-      assert.equal(forkDispGrand?.isFork, undefined)
+      const forkB = topChildren1.find((c) => c.sessionId === 'sess-fork-b')
+      assert.ok(forkB)
+      assert.equal(forkB.isFork, true)
+      assert.equal(
+        forkB.children.some((c) => c.sessionId === 'sess-fork-disp-grand'),
+        true
+      )
+
+      // True sibling appears as an independent L1 root in threadTree.roots; sideChats is null.
+      assert.equal(r1.data.sideChats, null)
+      assert.deepEqual(
+        (r1.data.threadTree.roots ?? [])
+          .filter((r) => r.sessionId !== 'sess-lead')
+          .map((r) => r.sessionId),
+        ['sess-true-sib']
+      )
 
       // Initially sess-flip-conflict is accepted (no session-DB conflict yet).
       assert.equal(
@@ -1799,9 +1824,13 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
         cursor = cursor?.children.find((c) => c.sessionId === `lvl-${level}`)
         assert.ok(cursor, `expected level ${level} node to be present in Thread Tree`)
       }
-      // Both conflicting multi-round sessions remain untouched in Side chats regardless of row order!
+      // Both conflicting multi-round sessions remain independent roots (never merged into root-10 tree) regardless of row order!
+      assert.equal(depth10Res.data?.sideChats, null)
       assert.deepEqual(
-        depth10Res.data?.sideChats?.items.map((i) => i.sessionId).sort(),
+        (depth10Res.data?.threadTree?.roots ?? [])
+          .filter((r) => r.sessionId !== 'root-10')
+          .map((r) => r.sessionId)
+          .sort(),
         ['sess-conflict-ab', 'sess-conflict-ba']
       )
       depth10Collector.dispose?.()
@@ -1972,17 +2001,21 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       assert.equal(res.status, 'ready')
       assert.ok(res.data?.threadTree)
 
-      // Ancestor enrichment
-      const ancestor = res.data.threadTree.ancestors[0]
-      assert.equal(ancestor?.sessionId, 'orca-parent')
-      assert.equal(ancestor?.resumeSessionId, 'native-parent-001')
-      assert.equal(ancestor?.terminalId, 'term-parent')
-      assert.equal(ancestor?.agent, 'claude')
-      assert.equal(ancestor?.canResume, true)
+      // L1 root (orca-parent) enrichment in full root-anchored tree
+      assert.equal(res.data.threadTree.depth, 2)
+      assert.equal(res.data.threadTree.ancestors.length, 0)
+      const rootNode = res.data.threadTree.current
+      assert.equal(rootNode.sessionId, 'orca-parent')
+      assert.equal(rootNode.resumeSessionId, 'native-parent-001')
+      assert.equal(rootNode.terminalId, 'term-parent')
+      assert.equal(rootNode.agent, 'claude')
+      assert.equal(rootNode.canResume, true)
 
-      // Current node enrichment
-      const cur = res.data.threadTree.current
+      // Current node (L2 child) enrichment with isCurrent=true
+      const cur = rootNode.children.find((c) => c.sessionId === 'orca-cur')
+      assert.ok(cur)
       assert.equal(cur.sessionId, 'orca-cur')
+      assert.equal(cur.isCurrent, true)
       assert.equal(cur.resumeSessionId, 'native-cur-002')
       assert.equal(cur.terminalId, 'term-cur')
       assert.equal(cur.agent, 'codex')
@@ -2145,6 +2178,8 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
                 sessionId: 'orca-child-live',
                 title: 'Live Child',
                 state: 'waiting',
+                isFork: true,
+                forkedFromTitle: 'Main Leader',
                 kind: 'session',
                 terminalId: 'term-child-live',
                 agent: 'codex',
@@ -2189,12 +2224,11 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.deepEqual(expandedStepIcons, ['check', 'play', 'circle', 'minus', 'alert'])
     assert.deepEqual(commands, [])
 
-    // Current page thread uses triangle-right arrow instead of dot; Resume tooltips match Orca native labels.
-    assert.ok(container.findOne((el) => el.className === 'sc-tree-current-arrow'))
-    assert.equal(
-      container.findOne((el) => el.className === 'sc-tree-current-arrow')?.children[0]?.getAttribute('data-icon'),
-      'triangle-right'
-    )
+    // Current page thread uses state-colored chevron-right arrow; Resume tooltips match Orca native labels.
+    const currentArrow = container.findOne((el) => el.className.includes('sc-tree-current-arrow'))
+    assert.ok(currentArrow)
+    assert.ok(currentArrow.className.includes('sc-state-working'))
+    assert.equal(currentArrow.children[0]?.getAttribute('data-icon'), 'chevron-right')
     assert.equal(
       container.findOne((el) => el.getAttribute('data-action') === 'resume-thread')?.getAttribute('title'),
       'Resume in New Terminal'
@@ -2204,44 +2238,15 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       'Resume in New Worktree'
     )
 
-    // Side chat Fork badge displays git-fork SVG + Fork label + source tooltip.
+    // Forked thread node displays git-fork SVG + Fork label + source tooltip inside Thread Tree.
     const forkBadge = container.findOne((el) => el.className === 'sc-fork-badge')
     assert.ok(forkBadge)
     assert.equal(forkBadge.getAttribute('title'), 'Forked from Main Leader')
     assert.equal(forkBadge.children[0]?.getAttribute('data-icon'), 'git-fork')
     assert.equal(forkBadge.textContent, 'Fork')
 
-    // Side chat active row click focuses its terminal.
-    const focusChatBtn = container.findOne((el) => el.getAttribute('data-action') === 'focus-chat')
-    assert.ok(focusChatBtn)
-    focusChatBtn.click()
-    assert.deepEqual(focused, ['term-sc-live'])
-
-    // Side chat closed row Resume button passes native resumeSessionId and guards double-click.
-    let releaseSideResume: (() => void) | undefined
-    const origResume = helpers.resumeSession
-    helpers.resumeSession = async (params) => {
-      resumed.push(params)
-      if (params.resumeSessionId === 'native-closed-chat') {
-        await new Promise<void>((resolve) => {
-          releaseSideResume = resolve
-        })
-      }
-      return { ok: true, terminalId: 't-new', started: true }
-    }
-    const resumeChatBtn = container.findOne((el) => el.getAttribute('data-action') === 'resume-chat')
-    assert.ok(resumeChatBtn)
-    assert.equal(resumeChatBtn.children[0]?.getAttribute('data-icon'), 'play')
-    resumeChatBtn.click()
-    // Second rapid click while in flight is ignored.
-    resumeChatBtn.click()
-    assert.equal(resumed.length, 1)
-    assert.deepEqual(resumed[0], { agent: 'claude', resumeSessionId: 'native-closed-chat' })
-    const doneSideResume = releaseSideResume as (() => void) | undefined
-    assert.ok(doneSideResume)
-    doneSideResume()
-    await new Promise((r) => setTimeout(r, 10))
-    helpers.resumeSession = origResume
+    // Side chats section is removed.
+    assert.equal(container.findOne((el) => el.getAttribute('data-section') === 'side-chats'), null)
 
     // Thread Tree branch connector classes: active child + completed toggle => last gets sc-tree-branch-last.
     const branches = container.findAll((el) => el.className.includes('sc-tree-branch'))
@@ -2254,9 +2259,9 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.equal(focusThreadBtns.length, 2)
     focusThreadBtns[0]?.click()
     focusThreadBtns[1]?.click()
-    assert.deepEqual(focused, ['term-sc-live', 'term-parent', 'term-child-live'])
+    assert.deepEqual(focused, ['term-parent', 'term-child-live'])
 
-    // Thread node Resume & Resume in new worktree pass native resumeSessionId (NOT internal sessionId).
+    // Thread node Resume & Resume in new worktree pass native resumeSessionId (NOT internal sessionId) and guard double-click.
     const childNode = container.findOne((el) => el.getAttribute('data-session-id') === 'orca-child-live')
     assert.ok(childNode)
     const resumeThreadBtn = childNode.findOne((el) => el.getAttribute('data-action') === 'resume-thread')
@@ -2266,8 +2271,10 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
     assert.equal(resumeWorktreeBtn.children[0]?.getAttribute('data-icon'), 'plus-square')
 
     resumeThreadBtn.click()
+    resumeThreadBtn.click()
     await new Promise((r) => setTimeout(r, 10))
-    assert.deepEqual(resumed[1], { agent: 'codex', resumeSessionId: 'native-child-live' })
+    assert.equal(resumed.length, 1)
+    assert.deepEqual(resumed[0], { agent: 'codex', resumeSessionId: 'native-child-live' })
 
     resumeWorktreeBtn.click()
     await new Promise((r) => setTimeout(r, 10))
@@ -2427,17 +2434,122 @@ describe('Block 4 (Batch 5.3): Tasks & Threads integration, view & 7-block fault
       helpers
     )
 
-    const sideToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-side-chats')!
     const ancestorsToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-ancestors')!
     const completedToggle = container.findOne((el) => el.getAttribute('data-action') === 'toggle-completed-children')!
-    assert.ok(sideToggle.className.includes('sc-inline-toggle'))
     assert.ok(ancestorsToggle.className.includes('sc-inline-toggle'))
     assert.ok(completedToggle.className.includes('sc-inline-toggle'))
 
+    completedToggle.click()
     const rowActionBtns = container.findAll((el) => el.className.includes('sc-row-action-btn'))
     assert.ok(rowActionBtns.length > 0)
     for (const btn of rowActionBtns) {
       assert.ok(btn.className.includes('sc-icon-btn'))
+    }
+  })
+
+  it('keeps full L1->L4 tree structure intact when viewing an L3 leaf page with siblings and cousins (zero Side chats)', async () => {
+    const dir = makeTempDir('tt-l3-full-tree-')
+    const sessionDbPath = path.join(dir, 'agent-session-domain.db')
+    const orchDbPath = path.join(dir, 'orchestration.db')
+
+    const sdb = createFullSessionDb(sessionDbPath)
+    const odb = new DatabaseSync(orchDbPath)
+    try {
+      odb.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE dispatch_contexts (
+          id TEXT PRIMARY KEY,
+          task_id TEXT,
+          creator_orca_session_id TEXT,
+          assignee_orca_session_id TEXT,
+          status TEXT NOT NULL
+        );
+        CREATE INDEX idx_dispatch_creator_orca_session_id
+          ON dispatch_contexts(creator_orca_session_id);
+        CREATE INDEX idx_dispatch_assignee_orca_session_id
+          ON dispatch_contexts(assignee_orca_session_id);
+        CREATE TABLE worker_dispatches (
+          dispatch_id TEXT PRIMARY KEY,
+          worktree_id TEXT,
+          state TEXT
+        );
+        CREATE TABLE tasks (
+          id TEXT PRIMARY KEY,
+          task_title TEXT,
+          display_name TEXT
+        );
+      `)
+      const wsId = 'ws-tree-demo'
+      const insChat = sdb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+      const insRec = sdb.prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+      const insTask = odb.prepare('INSERT INTO tasks VALUES (?, ?, ?)')
+      const insDc = odb.prepare('INSERT INTO dispatch_contexts VALUES (?, ?, ?, ?, ?)')
+      const insWd = odb.prepare('INSERT INTO worker_dispatches VALUES (?, ?, ?)')
+
+      for (const [sid, title] of [
+        ['sess-l1', 'Team Leader'],
+        ['sess-l2-a', 'Subthread L2-A'],
+        ['sess-l2-b', 'Subthread L2-B'],
+        ['sess-l3-a1', 'Subthread L3-A1'],
+        ['sess-l3-a2', 'Subthread L3-A2'],
+        ['sess-l4-a1a', 'Subthread L4-A1a']
+      ] as const) {
+        insChat.run(sid, wsId, 'ep-1', 1, 0)
+        insRec.run(sid, JSON.stringify({ conversationName: title, location: { workspaceId: wsId } }))
+      }
+
+      const edges = [
+        ['d-2a', 'sess-l1', 'sess-l2-a', 'Subthread L2-A'],
+        ['d-2b', 'sess-l1', 'sess-l2-b', 'Subthread L2-B'],
+        ['d-3a1', 'sess-l2-a', 'sess-l3-a1', 'Subthread L3-A1'],
+        ['d-3a2', 'sess-l2-a', 'sess-l3-a2', 'Subthread L3-A2'],
+        ['d-4a1a', 'sess-l3-a1', 'sess-l4-a1a', 'Subthread L4-A1a']
+      ] as const
+      for (const [did, parent, child, title] of edges) {
+        insTask.run(`t-${did}`, title, title)
+        insDc.run(did, `t-${did}`, parent, child, 'dispatched')
+        insWd.run(did, wsId, 'ready')
+      }
+
+      const collector = createTasksAndThreadsCollector({
+        sideChatsHost: {
+          listAgents: async () => [
+            { terminalId: null, title: 'Subthread L2-B', agent: 'antigravity', state: 'done', stateStartedAt: 10, sessionId: 'sess-l2-b' },
+            { terminalId: null, title: 'Subthread L3-A1', agent: 'antigravity', state: 'done', stateStartedAt: 20, sessionId: 'sess-l3-a1' },
+            { terminalId: null, title: 'Subthread L4-A1a', agent: 'antigravity', state: 'done', stateStartedAt: 30, sessionId: 'sess-l4-a1a' }
+          ]
+        },
+        sessionDbReader: new SessionDbReader({ dbPath: sessionDbPath }),
+        orchestrationDbReader: new OrchestrationDbReader({ dbPath: orchDbPath })
+      })
+
+      // Viewing the L3 leaf page `sess-l3-a2` MUST still anchor the tree at L1 `sess-l1`
+      // with L2-A, L2-B, L3-A1, L3-A2 (isCurrent=true), and L4-A1a intact and sideChats=null!
+      const res = await collector.collect(makeCtx(makeScope({ sessionId: 'sess-l3-a2', sessionTitle: 'Subthread L3-A2' })))
+      assert.equal(res.status, 'ready')
+      assert.equal(res.data?.sideChats, null)
+      const tree = res.data?.threadTree
+      assert.ok(tree)
+      assert.equal(tree.depth, 3)
+      assert.equal(tree.ancestors.length, 0)
+      assert.equal(tree.roots?.length, 1)
+      assert.equal(tree.current.sessionId, 'sess-l1')
+      assert.equal(tree.current.isCurrent, undefined)
+
+      const l2a = tree.current.children.find((c) => c.sessionId === 'sess-l2-a')
+      const l2b = tree.current.children.find((c) => c.sessionId === 'sess-l2-b')
+      assert.ok(l2a)
+      assert.ok(l2b)
+      const l3a1 = l2a.children.find((c) => c.sessionId === 'sess-l3-a1')
+      const l3a2 = l2a.children.find((c) => c.sessionId === 'sess-l3-a2')
+      assert.ok(l3a1)
+      assert.ok(l3a2)
+      assert.equal(l3a2.isCurrent, true)
+      assert.ok(l3a1.children.find((c) => c.sessionId === 'sess-l4-a1a'))
+      collector.dispose?.()
+    } finally {
+      sdb.close()
+      odb.close()
     }
   })
 })

@@ -521,7 +521,7 @@ export function buildBatchGraphQlQuery(
       varDecls.push(`$${branchVar}: String!`)
       cliArgs.push('-f', `${branchVar}=${branch}`)
       fieldLines.push(
-        `${alias}: pullRequests(headRefName: $${branchVar}, first: 3, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number url state isDraft headRefName updatedAt } }`
+        `${alias}: pullRequests(headRefName: $${branchVar}, first: 3, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { number title url state isDraft headRefName createdAt updatedAt comments { totalCount } commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } }`
       )
     }
 
@@ -546,12 +546,17 @@ export function buildBatchGraphQlQuery(
   }
 }
 
+interface ParsedBranchPr {
+  readonly pr: CachedBranchPr
+  readonly meta: Omit<GitHubPrMetadata, 'owner' | 'repo'>
+}
+
 function pickBestBranchPr(
   nodes: readonly unknown[],
   headRefName: string,
   fetchedAt: number
-): CachedBranchPr | null {
-  const candidates: CachedBranchPr[] = []
+): ParsedBranchPr | null {
+  const candidates: ParsedBranchPr[] = []
   for (const raw of nodes) {
     if (!raw || typeof raw !== 'object') {
       continue
@@ -562,12 +567,43 @@ function pickBestBranchPr(
     if (number === null || url === null) {
       continue
     }
+    const state = normalizePrState(rec.state, rec.isDraft)
+    const resolvedHead = typeof rec.headRefName === 'string' ? rec.headRefName : headRefName
+    const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title : `#${number}`
+    const commitsObj = rec.commits as {
+      nodes?: ReadonlyArray<{
+        commit?: { statusCheckRollup?: { state?: unknown } | null } | null
+      }>
+    } | null | undefined
+    const rollupState = commitsObj?.nodes?.[0]?.commit?.statusCheckRollup?.state
+    const commentsObj = rec.comments as { totalCount?: unknown } | null | undefined
+    const commentCount =
+      typeof commentsObj?.totalCount === 'number' &&
+      Number.isFinite(commentsObj.totalCount) &&
+      commentsObj.totalCount >= 0
+        ? Math.floor(commentsObj.totalCount)
+        : null
     candidates.push({
-      number,
-      url,
-      state: normalizePrState(rec.state, rec.isDraft),
-      headRefName: typeof rec.headRefName === 'string' ? rec.headRefName : headRefName,
-      fetchedAt
+      pr: {
+        number,
+        url,
+        state,
+        headRefName: resolvedHead,
+        fetchedAt
+      },
+      meta: {
+        kind: 'pr',
+        number,
+        title,
+        state,
+        url,
+        createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : null,
+        updatedAt: typeof rec.updatedAt === 'string' ? rec.updatedAt : null,
+        headRefName: resolvedHead,
+        ciStatus: normalizeCiStatus(rollupState),
+        commentCount,
+        fetchedAt
+      }
     })
   }
   if (candidates.length === 0) {
@@ -579,7 +615,7 @@ function pickBestBranchPr(
     if (state === 'MERGED') return 2
     return 3
   }
-  candidates.sort((a, b) => rank(a.state) - rank(b.state))
+  candidates.sort((a, b) => rank(a.pr.state) - rank(b.pr.state))
   return candidates[0] ?? null
 }
 
@@ -744,6 +780,55 @@ export class GitHubCache {
     }
     matches.sort((a, b) => rank(a.state) - rank(b.state))
     return matches[0] ?? null
+  }
+
+  /**
+   * Lists cached branch PRs discovered for the workspace's registered Git repositories
+   * so Block 3 (Issues & PRs) automatically surfaces active repo branch PRs (including
+   * additional repos in multi-repo task folders) even when Orca's worktree reference
+   * list has not linked them yet.
+   */
+  listWorkspaceBranchPrs(
+    workspaceId: string | null
+  ): ReadonlyArray<{
+    readonly owner: string
+    readonly repo: string
+    readonly pr: CachedBranchPr
+    readonly title: string | null
+  }> {
+    if (!workspaceId) {
+      return []
+    }
+    const targets = this.branchTargetsByWorkspace.get(workspaceId)
+    if (!targets || targets.length === 0) {
+      return []
+    }
+    const out: Array<{
+      readonly owner: string
+      readonly repo: string
+      readonly pr: CachedBranchPr
+      readonly title: string | null
+    }> = []
+    const seen = new Set<string>()
+    for (const target of targets) {
+      const pr = this.lookupBranchPrBySlug(target.owner, target.repo, target.headRefName, workspaceId)
+      if (!pr) {
+        continue
+      }
+      const itemKey = makeGitHubItemKey(target.owner, target.repo, 'pr', pr.number)
+      if (seen.has(itemKey)) {
+        continue
+      }
+      seen.add(itemKey)
+      const cachedMeta = this.items.get(itemKey)
+      out.push({
+        owner: target.owner,
+        repo: target.repo,
+        pr,
+        title: cachedMeta && cachedMeta.kind === 'pr' ? cachedMeta.title : null
+      })
+    }
+    return out
   }
 
   /**
@@ -1056,8 +1141,26 @@ export class GitHubCache {
           const conn = repoData[branchSpec.alias] as { nodes?: unknown } | null | undefined
           const nodes = Array.isArray(conn?.nodes) ? conn.nodes : []
           const best = pickBestBranchPr(nodes, branchSpec.headRefName, fetchedAt)
-          touchLru(this.branchPrs, bKey, { pr: best, fetchedAt }, MAX_CACHED_BRANCHES)
+          touchLru(this.branchPrs, bKey, { pr: best?.pr ?? null, fetchedAt }, MAX_CACHED_BRANCHES)
           this.branchWriteSeq.set(bKey, fetchSeq)
+          if (best) {
+            const prItemKey = makeGitHubItemKey(repoSpec.owner, repoSpec.repo, 'pr', best.pr.number)
+            // Never clobber an explicit pullRequest(number) item written in the same or newer fetchSeq.
+            if ((this.itemWriteSeq.get(prItemKey) ?? 0) < fetchSeq) {
+              touchLru(
+                this.items,
+                prItemKey,
+                {
+                  ...best.meta,
+                  owner: repoSpec.owner,
+                  repo: repoSpec.repo
+                },
+                MAX_CACHED_ITEMS
+              )
+              this.itemWriteSeq.set(prItemKey, fetchSeq)
+              updatedCount += 1
+            }
+          }
         }
       }
 

@@ -8,7 +8,6 @@ import type {
   CurrentTaskData,
   CurrentTaskStep,
   SideChatState,
-  SideChatsData,
   TasksAndThreadsData,
   ThreadTreeAncestor,
   ThreadTreeData,
@@ -352,149 +351,10 @@ function renderCurrentTaskSection(
   return section
 }
 
-function renderSideChatsSection(
-  doc: Document,
-  data: SideChatsData,
-  runtime: RenderRuntime
-): HTMLElement {
-  const { state, rerender } = runtime
-  const section = doc.createElement('div')
-  section.className = 'sc-side-chats'
-  section.setAttribute('data-section', 'side-chats')
-
-  const header = doc.createElement('div')
-  header.className = 'sc-side-chats-header'
-
-  const heading = doc.createElement('span')
-  heading.className = 'sc-tt-subheading'
-  heading.textContent = 'Side chats'
-  header.appendChild(heading)
-
-  if (data.truncated) {
-    header.appendChild(
-      renderTruncatedIndicator(doc, 'Additional chats exist beyond the display cap')
-    )
-  }
-
-  if (data.scopeNote) {
-    header.setAttribute('title', data.scopeNote)
-  }
-
-  section.appendChild(header)
-
-  const list = doc.createElement('div')
-  list.className = 'sc-side-chats-list'
-
-  const canToggle = data.items.length > SIDE_CHATS_COLLAPSED_LIMIT
-  const visibleItems =
-    canToggle && !state.sideChatsExpanded
-      ? data.items.slice(0, SIDE_CHATS_COLLAPSED_LIMIT)
-      : data.items
-
-  for (const item of visibleItems) {
-    const actionKey = `chat:${item.id}`
-    const feedback = state.feedbackByKey.get(actionKey)
-    const row = doc.createElement('div')
-    row.className = 'sc-side-chat-row'
-    row.setAttribute('data-state', item.state)
-    row.setAttribute('data-chat-id', item.id)
-    if (feedback) {
-      row.setAttribute('data-feedback', feedback.status)
-    }
-
-    const mainEl = doc.createElement(item.terminalId ? 'button' : 'div')
-    mainEl.className = 'sc-side-chat-main'
-    if (item.terminalId) {
-      const terminalId = item.terminalId
-      mainEl.setAttribute('type', 'button')
-      mainEl.setAttribute('data-action', 'focus-chat')
-      mainEl.setAttribute('title', item.title)
-      mainEl.addEventListener('click', () => {
-        void runtime.helpers?.focusTerminal?.(terminalId)
-      })
-    }
-
-    mainEl.appendChild(renderStatusDot(doc, item.state))
-
-    const titleEl = doc.createElement('span')
-    titleEl.className = 'sc-side-chat-title'
-    titleEl.textContent = item.title
-    titleEl.setAttribute('title', item.title)
-    mainEl.appendChild(titleEl)
-
-    if (item.isFork) {
-      const forkBadge = doc.createElement('span')
-      forkBadge.className = 'sc-fork-badge'
-      const forkTooltip = item.forkedFromTitle
-        ? `Forked from ${item.forkedFromTitle}`
-        : 'Forked chat'
-      forkBadge.setAttribute('title', forkTooltip)
-      forkBadge.setAttribute('aria-label', forkTooltip)
-      forkBadge.appendChild(createUiIcon(doc, 'git-fork', 10) as unknown as HTMLElement)
-      const forkLabel = doc.createElement('span')
-      forkLabel.textContent = 'Fork'
-      forkBadge.appendChild(forkLabel)
-      mainEl.appendChild(forkBadge)
-    }
-
-    row.appendChild(mainEl)
-
-    const stateEl = doc.createElement('span')
-    stateEl.className = 'sc-side-chat-state'
-    stateEl.textContent = STATE_LABELS[item.state]
-    row.appendChild(stateEl)
-
-    if (!item.terminalId && item.canResume && item.agent && item.resumeSessionId) {
-      row.appendChild(
-        renderResumeActions(
-          doc,
-          actionKey,
-          {
-            agent: item.agent,
-            resumeSessionId: item.resumeSessionId,
-            title: item.title
-          },
-          runtime,
-          { includeWorktree: false }
-        )
-      )
-    }
-
-    list.appendChild(row)
-
-    if (feedback) {
-      list.appendChild(renderFeedbackBadge(doc, feedback))
-    }
-  }
-
-  section.appendChild(list)
-
-  if (canToggle) {
-    const hiddenCount = data.items.length - SIDE_CHATS_COLLAPSED_LIMIT
-    const toggleBtn = doc.createElement('button')
-    toggleBtn.className = 'sc-inline-toggle sc-side-chats-toggle'
-    toggleBtn.setAttribute('type', 'button')
-    toggleBtn.setAttribute('data-action', 'toggle-side-chats')
-    toggleBtn.setAttribute('aria-expanded', state.sideChatsExpanded ? 'true' : 'false')
-    toggleBtn.textContent = state.sideChatsExpanded ? 'Show less' : `Show ${hiddenCount} more`
-    toggleBtn.addEventListener('click', () => {
-      state.sideChatsExpanded = !state.sideChatsExpanded
-      rerender()
-    })
-    section.appendChild(toggleBtn)
-  }
-
-  if (state.sideChatsExpanded && data.truncated && data.totalCount > data.items.length) {
-    const capNote = doc.createElement('div')
-    capNote.className = 'sc-muted sc-side-chats-cap-note'
-    capNote.textContent = `Showing ${data.items.length} of ${data.totalCount}+`
-    section.appendChild(capNote)
-  }
-
-  return section
-}
-
 function isNodeOpen(node: ThreadTreeNode): boolean {
+  if (node.isCurrent === true) {
+    return true
+  }
   if (typeof node.isOpen === 'boolean') {
     return node.isOpen
   }
@@ -569,19 +429,38 @@ function renderTreeNode(
     row.setAttribute('data-feedback', feedback.status)
   }
 
+  const markerSlot = doc.createElement('span')
+  markerSlot.className = 'sc-tree-marker-slot'
+  markerSlot.setAttribute('aria-hidden', 'true')
   if (node.isCurrent) {
     const currentMarker = doc.createElement('span')
-    currentMarker.className = 'sc-tree-current-arrow'
-    currentMarker.setAttribute('aria-hidden', 'true')
+    currentMarker.className = `sc-tree-current-arrow sc-state-${node.state}`
+    currentMarker.setAttribute('data-state', node.state)
     currentMarker.appendChild(
-      createUiIcon(doc, 'triangle-right', 11) as unknown as HTMLElement
+      createUiIcon(doc, 'chevron-right', 13) as unknown as HTMLElement
     )
-    row.appendChild(currentMarker)
+    markerSlot.appendChild(currentMarker)
   } else {
-    row.appendChild(renderStatusDot(doc, node.state))
+    markerSlot.appendChild(renderStatusDot(doc, node.state))
   }
+  row.appendChild(markerSlot)
 
   appendTreeTitle(doc, row, node, runtime)
+
+  if (node.isFork) {
+    const forkBadge = doc.createElement('span')
+    forkBadge.className = 'sc-fork-badge'
+    const forkTooltip = node.forkedFromTitle
+      ? `Forked from ${node.forkedFromTitle}`
+      : 'Forked chat'
+    forkBadge.setAttribute('title', forkTooltip)
+    forkBadge.setAttribute('aria-label', forkTooltip)
+    forkBadge.appendChild(createUiIcon(doc, 'git-fork', 10) as unknown as HTMLElement)
+    const forkLabel = doc.createElement('span')
+    forkLabel.textContent = 'Fork'
+    forkBadge.appendChild(forkLabel)
+    row.appendChild(forkBadge)
+  }
 
   const badgeEl = doc.createElement('span')
   badgeEl.className = 'sc-tree-state'
@@ -780,7 +659,10 @@ function renderThreadTreeSection(
     section.appendChild(ancestorsWrap)
   }
 
-  section.appendChild(renderTreeNode(doc, data.current, 0, runtime))
+  const roots = data.roots && data.roots.length > 0 ? data.roots : [data.current]
+  for (const rootNode of roots) {
+    section.appendChild(renderTreeNode(doc, rootNode, 0, runtime))
+  }
   return section
 }
 
@@ -860,39 +742,30 @@ export function createTasksAndThreadsView(
           rerender: draw
         }
 
+        const hasThreadTree = data.threadTree !== null
         const hasCurrentTask = data.currentTask !== null
-        const hasSideChats = data.sideChats !== null && data.sideChats.items.length > 0
-        const hasUpper = hasCurrentTask || hasSideChats
-        const hasLower = data.threadTree !== null
 
-        if (!hasUpper && !hasLower) {
+        if (!hasThreadTree && !hasCurrentTask) {
           return
         }
 
-        if (hasUpper) {
+        if (hasThreadTree && data.threadTree !== null) {
           const upper = doc.createElement('div')
           upper.className = 'sc-tt-upper'
-
-          if (data.currentTask !== null) {
-            upper.appendChild(renderCurrentTaskSection(doc, data.currentTask, runtime))
-          }
-          if (hasSideChats && data.sideChats !== null) {
-            upper.appendChild(renderSideChatsSection(doc, data.sideChats, runtime))
-          }
-
+          upper.appendChild(renderThreadTreeSection(doc, data.threadTree, runtime))
           root.appendChild(upper)
         }
 
-        if (hasUpper && hasLower) {
+        if (hasThreadTree && hasCurrentTask) {
           const divider = doc.createElement('hr')
           divider.className = 'sc-divider'
           root.appendChild(divider)
         }
 
-        if (hasLower && data.threadTree !== null) {
+        if (hasCurrentTask && data.currentTask !== null) {
           const lower = doc.createElement('div')
           lower.className = 'sc-tt-lower'
-          lower.appendChild(renderThreadTreeSection(doc, data.threadTree, runtime))
+          lower.appendChild(renderCurrentTaskSection(doc, data.currentTask, runtime))
           root.appendChild(lower)
         }
       }

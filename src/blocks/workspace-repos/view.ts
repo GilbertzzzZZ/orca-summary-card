@@ -353,8 +353,29 @@ function renderRepoEntry(
   }
 
   if (hasSyncSegment || hasWorkingTree || hasDiffSegment) {
-    const metricsEl = doc.createElement('span')
-    metricsEl.className = 'sc-wr-metrics'
+    // Whole right-side git status & diff block is ONE unified interactive button matching .sc-inline-toggle hover.
+    const metricsBtn = doc.createElement('button')
+    metricsBtn.className = 'sc-inline-toggle sc-wr-metrics sc-wr-metrics-btn'
+    metricsBtn.setAttribute('type', 'button')
+    metricsBtn.setAttribute('data-action', 'open-source-control')
+
+    const tipParts: string[] = []
+    if (hasSyncValues && (hasAhead || hasBehind) && repo.baseRef) {
+      tipParts.push(`vs ${repo.baseRef}`)
+    }
+    if (hasWorkingTree && wtInfo.tooltip) {
+      tipParts.push(wtInfo.tooltip)
+    }
+    if (hasDiffValues) {
+      const fileCount = repo.changedFiles ?? 0
+      const baseline = repo.diffBaselineLabel ?? 'uncommitted'
+      tipParts.push(`${fileCount} files changed (${baseline})`)
+    }
+    tipParts.push('open Source Control')
+    metricsBtn.setAttribute('title', tipParts.join(' · '))
+    metricsBtn.addEventListener('click', () => {
+      void helpers.runHostCommand?.('sidebar.sourceControl.toggle')
+    })
 
     if (hasSyncSegment) {
       const syncEl = doc.createElement('span')
@@ -394,7 +415,7 @@ function renderRepoEntry(
         syncEl.textContent = fallbackLabel
         syncEl.setAttribute('title', fallbackLabel)
       }
-      metricsEl.appendChild(syncEl)
+      metricsBtn.appendChild(syncEl)
     }
 
     if (hasWorkingTree) {
@@ -407,18 +428,13 @@ function renderRepoEntry(
         span.textContent = tok.text
         wtEl.appendChild(span)
       }
-      metricsEl.appendChild(wtEl)
+      metricsBtn.appendChild(wtEl)
     }
 
     if (hasDiffSegment) {
+      const diffEl = doc.createElement('span')
       if (hasDiffValues) {
-        const diffBtn = doc.createElement('button')
-        diffBtn.className =
-          repo.additions === 0 && repo.deletions === 0
-            ? 'sc-wr-diff sc-wr-diff-btn sc-wr-diff-zero'
-            : 'sc-wr-diff sc-wr-diff-btn'
-        diffBtn.setAttribute('type', 'button')
-        diffBtn.setAttribute('data-action', 'open-source-control')
+        diffEl.className = 'sc-wr-diff'
 
         const addEl = doc.createElement('span')
         addEl.className = 'sc-wr-add'
@@ -433,27 +449,22 @@ function renderRepoEntry(
         delEl.className = 'sc-wr-del'
         delEl.textContent = `-${repo.deletions}`
 
-        diffBtn.appendChild(addEl)
-        diffBtn.appendChild(sepEl)
-        diffBtn.appendChild(delEl)
+        diffEl.appendChild(addEl)
+        diffEl.appendChild(sepEl)
+        diffEl.appendChild(delEl)
 
         const fileCount = repo.changedFiles ?? 0
         const baseline = repo.diffBaselineLabel ?? 'uncommitted'
-        diffBtn.setAttribute('title', `${fileCount} files changed (${baseline}) — open Source Control`)
-        diffBtn.addEventListener('click', () => {
-          void helpers.runHostCommand?.('sidebar.sourceControl.toggle')
-        })
-        metricsEl.appendChild(diffBtn)
+        diffEl.setAttribute('title', `${fileCount} files changed (${baseline})`)
       } else if (hasDiffError && repo.errorMessage) {
-        const diffEl = doc.createElement('span')
         diffEl.className = 'sc-wr-diff sc-wr-error'
         diffEl.textContent = repo.errorMessage
         diffEl.setAttribute('title', repo.errorMessage)
-        metricsEl.appendChild(diffEl)
       }
+      metricsBtn.appendChild(diffEl)
     }
 
-    bottomRow.appendChild(metricsEl)
+    bottomRow.appendChild(metricsBtn)
   }
 
   item.appendChild(bottomRow)

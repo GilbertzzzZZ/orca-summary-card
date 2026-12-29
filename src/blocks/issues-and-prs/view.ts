@@ -479,9 +479,10 @@ export function createIssuesAndPrsView(
         toolbar.className = 'sc-ip-toolbar'
 
         const refreshBtn = doc.createElement('button')
-        refreshBtn.className = data.refreshing
-          ? 'sc-icon-btn sc-ip-refresh sc-spinning'
-          : 'sc-icon-btn sc-ip-refresh'
+        refreshBtn.className = 'sc-icon-btn sc-ip-refresh'
+        if (data.refreshing) {
+          refreshBtn.setAttribute('data-refreshing', 'true')
+        }
         refreshBtn.setAttribute('type', 'button')
         refreshBtn.setAttribute('data-action', 'refresh')
         refreshBtn.setAttribute('title', 'Refresh Issues & PRs')

@@ -511,6 +511,27 @@ export async function createWorkerRuntime(
           }),
           createIssuesAndPrsCollector({
             githubCache: sharedGitHubCache,
+            getBranchPrReferences: (workspaceId: string) =>
+              sharedGitHubCache.listWorkspaceBranchPrs(workspaceId).map((entry) => {
+                const canonicalKey = `gh:${entry.owner.toLowerCase()}/${entry.repo.toLowerCase()}#pr:${entry.pr.number}`
+                return {
+                  id: canonicalKey,
+                  canonicalKey,
+                  kind: 'pr' as const,
+                  provider: 'github',
+                  number: entry.pr.number,
+                  label: `#${entry.pr.number}`,
+                  title: entry.title ?? `#${entry.pr.number}`,
+                  url: entry.pr.url,
+                  githubRef: {
+                    owner: entry.owner,
+                    repo: entry.repo,
+                    kind: 'pr' as const,
+                    number: entry.pr.number
+                  },
+                  inCurrentThread: true
+                }
+              }),
             getReadCount: (readKey: string) => issueReadStateMap[readKey]
           }),
           createTasksAndThreadsCollector({

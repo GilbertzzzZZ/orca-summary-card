@@ -1156,7 +1156,7 @@ describe('issues-and-prs view', () => {
     assert.equal(pr2?.findByClass('sc-ip-comment-count')?.textContent, '1')
     assert.equal(pr2?.findByClass('sc-ip-ci')?.textContent, 'OK')
 
-    // Refreshing state adds .sc-spinning class on refresh icon/button.
+    // Refreshing state spins only the refresh SVG icon (not the button border box).
     const refreshingContainer = new FakeElement('div')
     createIssuesAndPrsView({ documentRef: doc }).render(
       refreshingContainer as unknown as HTMLElement,
@@ -1164,7 +1164,8 @@ describe('issues-and-prs view', () => {
       helpers
     )
     const spinningBtn = refreshingContainer.findByAttr('data-action', 'refresh')
-    assert.ok(spinningBtn?.className.split(/\s+/).includes('sc-spinning'))
+    assert.equal(spinningBtn?.getAttribute('data-refreshing'), 'true')
+    assert.ok(!spinningBtn?.className.split(/\s+/).includes('sc-spinning'))
     assert.ok(spinningBtn?.children[0]?.getAttribute('class')?.split(/\s+/).includes('sc-ip-refresh-icon'))
     assert.ok(spinningBtn?.children[0]?.getAttribute('class')?.split(/\s+/).includes('sc-spinning'))
 
@@ -1797,5 +1798,105 @@ describe('issues-and-prs view', () => {
     assert.equal(loadingContainer.findByClass('sc-ip-loading')?.textContent, 'Loading Issues & PRs…')
     assert.equal(loadingContainer.findAllByClass('sc-ip-issue').length, 0)
     assert.equal(loadingContainer.findAllByClass('sc-ip-pr').length, 0)
+  })
+
+  it('merges workspace repo branch PRs (including additional repos) into Issues & PRs without duplicates', async () => {
+    const scope = makeScope()
+    const collector = createIssuesAndPrsCollector({
+      readReferences: async () => [
+        {
+          id: 'gh:acme/plugin#pr:6',
+          canonicalKey: 'gh:acme/plugin#pr:6',
+          kind: 'pr',
+          provider: 'github',
+          number: 6,
+          label: '#6',
+          title: 'Old PR 6',
+          url: 'https://github.com/acme/plugin/pull/6',
+          githubRef: { owner: 'acme', repo: 'plugin', kind: 'pr', number: 6 },
+          inCurrentThread: false
+        }
+      ],
+      getBranchPrReferences: (workspaceId) =>
+        workspaceId === scope.workspaceId
+          ? [
+              {
+                id: 'gh:acme/plugin#pr:12',
+                canonicalKey: 'gh:acme/plugin#pr:12',
+                kind: 'pr',
+                provider: 'github',
+                number: 12,
+                label: '#12',
+                title: 'feat: Summary Card V2',
+                url: 'https://github.com/acme/plugin/pull/12',
+                githubRef: { owner: 'acme', repo: 'plugin', kind: 'pr', number: 12 },
+                inCurrentThread: true
+              },
+              {
+                id: 'gh:acme/plugin#pr:6',
+                canonicalKey: 'gh:acme/plugin#pr:6',
+                kind: 'pr',
+                provider: 'github',
+                number: 6,
+                label: '#6',
+                title: 'Duplicate PR 6',
+                url: 'https://github.com/acme/plugin/pull/6',
+                githubRef: { owner: 'acme', repo: 'plugin', kind: 'pr', number: 6 },
+                inCurrentThread: true
+              }
+            ]
+          : [],
+      githubCache: {
+        async readBatch(req) {
+          const items = new Map<string, GitHubItemMetadata>()
+          for (const ref of req.refs) {
+            if (ref.number === 12) {
+              items.set('acme/plugin#pr:12', {
+                kind: 'pr',
+                owner: 'acme',
+                repo: 'plugin',
+                number: 12,
+                title: 'feat: Summary Card V2',
+                state: 'OPEN',
+                url: 'https://github.com/acme/plugin/pull/12',
+                createdAt: '2026-12-29T05:00:00Z',
+                updatedAt: '2026-12-29T05:10:00Z',
+                headRefName: 'feat/v2',
+                ciStatus: 'OK',
+                commentCount: 2,
+                fetchedAt: 1000
+              })
+            } else if (ref.number === 6) {
+              items.set('acme/plugin#pr:6', {
+                kind: 'pr',
+                owner: 'acme',
+                repo: 'plugin',
+                number: 6,
+                title: 'Old PR 6',
+                state: 'MERGED',
+                url: 'https://github.com/acme/plugin/pull/6',
+                createdAt: '2026-12-20T05:00:00Z',
+                updatedAt: '2026-12-20T05:10:00Z',
+                headRefName: 'old-branch',
+                ciStatus: null,
+                commentCount: 0,
+                fetchedAt: 1000
+              })
+            }
+          }
+          return { items, offline: false, offlineReason: null, refreshing: false, lastFetchedAt: 1000 }
+        }
+      }
+    })
+
+    const res = await collector.collect(makeCollectContext(makeScope()))
+    assert.equal(res.status, 'ready')
+    assert.deepEqual(
+      res.data?.prs.map((p) => ({ number: p.number, state: p.state, title: p.title })),
+      [
+        { number: 12, state: 'OPEN', title: 'feat: Summary Card V2' },
+        { number: 6, state: 'MERGED', title: 'Old PR 6' }
+      ]
+    )
   })
 })

@@ -1186,15 +1186,9 @@ describe('Block 1: Context', () => {
     const updatedRows = fakeContainer.findAll((el) => el.className.includes('sc-ctx-detail-row'))
     assert.equal(updatedRows[0]?.textContent, 'Free space18%')
 
-    // /compact button is now visible with unified .sc-ctrl-btn class and copies '/compact' via helpers.copyText.
-    const compactBtn = fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact')[0]
-    assert.ok(compactBtn)
-    assert.ok(compactBtn.className.split(/\s+/).includes('sc-ctrl-btn'))
-    assert.ok(compactBtn.className.split(/\s+/).includes('sc-ctx-compact-btn'))
-    assert.equal(compactBtn.children[0]?.getAttribute('data-icon'), 'copy')
-    compactBtn.click()
-    await Promise.resolve()
-    assert.deepEqual(copiedTexts, ['/compact'])
+    // /compact button has been removed and does not render even at >=80% usage.
+    assert.equal(fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact').length, 0)
+    assert.deepEqual(copiedTexts, [])
 
     // patch() returns false on scopeKey change; render() resets expanded state.
     assert.equal(
@@ -1278,7 +1272,7 @@ describe('Block 1: Context', () => {
       ['input', 'cache-read', 'cache-write', 'output', 'free-space']
     )
 
-    // Near auto-compact threshold (92% of autoCompactAtTokens) shows /compact even if overall percent < 80%.
+    // Near auto-compact threshold also stays clean with no /compact button.
     const nearCompactData: ContextBlockData = {
       ...claudeData,
       usage: {
@@ -1290,7 +1284,7 @@ describe('Block 1: Context', () => {
       }
     }
     view.render(container, { ...makeSnapshot(nearCompactData), scopeKey: 'local::ws::near', version: 6 }, helpers)
-    assert.equal(fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact').length, 1)
+    assert.equal(fakeContainer.findAll((el) => el.getAttribute('data-action') === 'copy-compact').length, 0)
   })
 
   it('clears stale bus thread identity on unmatched DB and resolves alias beyond 500 historical rows', async () => {

@@ -46,6 +46,7 @@ export interface IssuesAndPrsCollectorOptions {
     scope: ActiveScope,
     options?: { readonly signal?: AbortSignal }
   ) => Promise<readonly NormalizedReference[]>
+  readonly getBranchPrReferences?: (workspaceId: string) => readonly NormalizedReference[]
   readonly getReadCount?: (readKey: string) => number | undefined
   readonly pollIntervalMs?: number
   readonly timeoutMs?: number
@@ -244,7 +245,39 @@ export function createIssuesAndPrsCollector(
         }
       }
 
-      const references = await readRefs(scope, { signal })
+      const nativeReferences = await readRefs(scope, { signal })
+      const branchPrReferences = options.getBranchPrReferences
+        ? options.getBranchPrReferences(scope.workspaceId)
+        : []
+      const seenPrKeys = new Set<string>()
+      for (const ref of nativeReferences) {
+        if (ref.kind === 'pr' && ref.githubRef) {
+          seenPrKeys.add(
+            makeGitHubItemKey(
+              ref.githubRef.owner,
+              ref.githubRef.repo,
+              'pr',
+              ref.githubRef.number
+            )
+          )
+        }
+      }
+      const references: NormalizedReference[] = [...nativeReferences]
+      for (const branchRef of branchPrReferences) {
+        if (branchRef.kind !== 'pr' || !branchRef.githubRef) {
+          continue
+        }
+        const key = makeGitHubItemKey(
+          branchRef.githubRef.owner,
+          branchRef.githubRef.repo,
+          'pr',
+          branchRef.githubRef.number
+        )
+        if (!seenPrKeys.has(key)) {
+          seenPrKeys.add(key)
+          references.push(branchRef)
+        }
+      }
       const issueRefs = references.filter((ref) => ref.kind === 'issue')
       const prRefs = references.filter((ref) => ref.kind === 'pr')
 

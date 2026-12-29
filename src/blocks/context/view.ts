@@ -1,7 +1,7 @@
 /**
  * Native-DOM view for Block 1 (Context): displays active thread context window
- * usage, auto-compact threshold marker, expandable breakdown, and high-usage
- * `/compact` quick copy. Strictly browser-safe (uses DOM APIs and textContent only).
+ * usage, auto-compact threshold marker, and expandable breakdown.
+ * Strictly browser-safe (uses DOM APIs and textContent only).
  */
 
 import type {
@@ -22,19 +22,14 @@ import type {
   ContextWindowUsage
 } from './types.ts'
 
-const COMPACT_PERCENT_THRESHOLD = 80
 const WARNING_PERCENT_THRESHOLD = 75
 const DANGER_PERCENT_THRESHOLD = 88
 const AUTO_COMPACT_PROXIMITY_RATIO = 0.92
-const COPIED_RESET_MS = 1_500
 
 interface ContextViewState {
   scopeKey: string | null
   expanded: boolean
-  copied: boolean
-  copiedTimer: ReturnType<typeof setTimeout> | null
   activeData: ContextBlockData | null
-  activeHelpers: BlockViewHelpers | null
 }
 
 interface MountedContextDom {
@@ -47,7 +42,6 @@ interface MountedContextDom {
   meterRow: HTMLElement
   readonly summaryRow: HTMLElement
   readonly summaryTextEl: HTMLElement
-  compactBtn: HTMLElement | null
   breakdownEl: HTMLElement | null
 }
 
@@ -150,10 +144,6 @@ function isNearAutoCompact(usage: ContextWindowUsage): boolean {
     usage.usedTokens !== null &&
     usage.usedTokens >= usage.autoCompactAtTokens * AUTO_COMPACT_PROXIMITY_RATIO
   )
-}
-
-function shouldShowCompactButton(usage: ContextWindowUsage): boolean {
-  return computeUsagePercent(usage) >= COMPACT_PERCENT_THRESHOLD || isNearAutoCompact(usage)
 }
 
 function computeMeterTone(usage: ContextWindowUsage, percent: number): MeterTone {
@@ -380,58 +370,13 @@ function renderChevron(doc: Document, chevronEl: HTMLElement, expanded: boolean)
   )
 }
 
-function renderCompactButton(
-  doc: Document,
-  copied: boolean,
-  onCopy: () => void
-): HTMLElement {
-  const btn = doc.createElement('button')
-  btn.className = 'sc-ctrl-btn sc-ctx-compact-btn'
-  btn.setAttribute('type', 'button')
-  btn.setAttribute('data-action', 'copy-compact')
-  btn.setAttribute('title', 'Copy /compact command')
-  btn.setAttribute('aria-label', 'Copy /compact command')
-  if (copied) {
-    btn.setAttribute('data-copied', 'true')
-  }
-  btn.appendChild(createUiIcon(doc, copied ? 'check' : 'copy', 11) as unknown as HTMLElement)
-  const label = doc.createElement('span')
-  label.textContent = copied ? 'Copied' : '/compact'
-  btn.appendChild(label)
-  btn.addEventListener('click', onCopy)
-  return btn
-}
-
-function updateCompactButton(doc: Document, btn: HTMLElement, copied: boolean): void {
-  if (copied) {
-    btn.setAttribute('data-copied', 'true')
-  } else if (typeof btn.removeAttribute === 'function') {
-    btn.removeAttribute('data-copied')
-  }
-  clearElement(btn)
-  btn.appendChild(createUiIcon(doc, copied ? 'check' : 'copy', 11) as unknown as HTMLElement)
-  const label = doc.createElement('span')
-  label.textContent = copied ? 'Copied' : '/compact'
-  btn.appendChild(label)
-}
-
 export function createContextView(documentRef?: Document): BlockView<ContextBlockData> {
   const state: ContextViewState = {
     scopeKey: null,
     expanded: false,
-    copied: false,
-    copiedTimer: null,
-    activeData: null,
-    activeHelpers: null
+    activeData: null
   }
   let mounted: MountedContextDom | null = null
-
-  const clearCopiedTimer = (): void => {
-    if (state.copiedTimer !== null) {
-      clearTimeout(state.copiedTimer)
-      state.copiedTimer = null
-    }
-  }
 
   const syncDomFromState = (doc: Document): void => {
     const dom = mounted
@@ -459,19 +404,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
 
     dom.summaryTextEl.textContent = formatSummaryText(usage)
 
-    const showCompact = shouldShowCompactButton(usage)
-    if (showCompact && !dom.compactBtn) {
-      dom.compactBtn = renderCompactButton(doc, state.copied, handleCopyCompact)
-      dom.summaryRow.appendChild(dom.compactBtn)
-    } else if (showCompact && dom.compactBtn) {
-      updateCompactButton(doc, dom.compactBtn, state.copied)
-    } else if (!showCompact && dom.compactBtn) {
-      if (typeof dom.summaryRow.removeChild === 'function') {
-        dom.summaryRow.removeChild(dom.compactBtn)
-      }
-      dom.compactBtn = null
-    }
-
     if (state.expanded) {
       if (!dom.breakdownEl) {
         dom.breakdownEl = doc.createElement('div')
@@ -494,36 +426,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
     syncDomFromState(doc)
   }
 
-  const handleCopyCompact = (): void => {
-    const helpers = state.activeHelpers
-    const doc = documentRef ?? globalThis.document
-    const triggerScope = state.scopeKey
-    const copyFn = helpers?.copyText
-    if (typeof copyFn !== 'function') {
-      return
-    }
-    void Promise.resolve(copyFn('/compact')).then((ok) => {
-      if (!ok || state.scopeKey !== triggerScope) {
-        return
-      }
-      state.copied = true
-      clearCopiedTimer()
-      if (mounted?.compactBtn) {
-        updateCompactButton(doc, mounted.compactBtn, true)
-      }
-      state.copiedTimer = setTimeout(() => {
-        state.copiedTimer = null
-        if (state.scopeKey !== triggerScope) {
-          return
-        }
-        state.copied = false
-        if (mounted?.compactBtn) {
-          updateCompactButton(doc, mounted.compactBtn, false)
-        }
-      }, COPIED_RESET_MS)
-    })
-  }
-
   return {
     id: 'context',
     title: 'Context',
@@ -531,7 +433,7 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
     render(
       container: HTMLElement,
       snapshot: BlockSnapshot<ContextBlockData>,
-      helpers: BlockViewHelpers
+      _helpers: BlockViewHelpers
     ): void {
       const doc = documentRef ?? globalThis.document
 
@@ -550,15 +452,12 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
       }
 
       if (state.scopeKey !== snapshot.scopeKey) {
-        clearCopiedTimer()
         state.scopeKey = snapshot.scopeKey
         state.expanded = false
-        state.copied = false
       }
 
       const data = snapshot.data
       state.activeData = data
-      state.activeHelpers = helpers
 
       const root = doc.createElement('div')
       root.className = 'sc-ctx-root'
@@ -622,12 +521,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
       summaryTextEl.className = 'sc-ctx-summary-text'
       summaryTextEl.textContent = formatSummaryText(usage)
       summaryRow.appendChild(summaryTextEl)
-
-      let compactBtn: HTMLElement | null = null
-      if (shouldShowCompactButton(usage)) {
-        compactBtn = renderCompactButton(doc, state.copied, handleCopyCompact)
-        summaryRow.appendChild(compactBtn)
-      }
       root.appendChild(summaryRow)
 
       let breakdownEl: HTMLElement | null = null
@@ -649,7 +542,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
         meterRow,
         summaryRow,
         summaryTextEl,
-        compactBtn,
         breakdownEl
       }
     },
@@ -657,7 +549,7 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
     patch(
       container: HTMLElement,
       snapshot: BlockSnapshot<ContextBlockData>,
-      helpers: BlockViewHelpers
+      _helpers: BlockViewHelpers
     ): boolean {
       const data = snapshot.data
       const usage = data?.usage ?? null
@@ -674,7 +566,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
 
       const doc = documentRef ?? globalThis.document
       state.activeData = data
-      state.activeHelpers = helpers
 
       const percent = computeUsagePercent(usage)
       mounted.headBtn.setAttribute('aria-expanded', state.expanded ? 'true' : 'false')
@@ -690,19 +581,6 @@ export function createContextView(documentRef?: Document): BlockView<ContextBloc
       }
 
       mounted.summaryTextEl.textContent = formatSummaryText(usage)
-
-      const showCompact = shouldShowCompactButton(usage)
-      if (showCompact && !mounted.compactBtn) {
-        mounted.compactBtn = renderCompactButton(doc, state.copied, handleCopyCompact)
-        mounted.summaryRow.appendChild(mounted.compactBtn)
-      } else if (showCompact && mounted.compactBtn) {
-        updateCompactButton(doc, mounted.compactBtn, state.copied)
-      } else if (!showCompact && mounted.compactBtn) {
-        if (typeof mounted.summaryRow.removeChild === 'function') {
-          mounted.summaryRow.removeChild(mounted.compactBtn)
-        }
-        mounted.compactBtn = null
-      }
 
       if (state.expanded) {
         if (!mounted.breakdownEl) {

@@ -14,13 +14,14 @@ status: active
 
 - **空态隐藏**：当前作用域下既无关联 Issue 也无关联 PR 时，整个区块自动隐藏；仅有一类时只显示有数据的那一类，且仅在同时存在 Issue 组与 PR 组时才渲染组间分隔线。
 - **单行结构（Issue 与 PR 统一，2026-12-29 调整）**：
-  - **最左（状态图标 + 语义色标签）**：展示带内置 SVG 图标与高对比语义配色的紧凑状态标签（Issue：`Open` 绿、`Closed` 灰/紫；PR：`Open` 绿、`Draft` 灰、`Merged` 紫、`Closed` 红；离线无元信息时回退为 `Issue` / `PR`），兼容深浅双主题。
+  - **最左（定宽状态图标 + 语义色标签）**：展示带内置 SVG 图标与高对比语义配色的定宽（`4.25rem`）状态标签（Issue：`Open` 绿、`Closed` 灰/紫；PR：`Open` 绿、`Draft` 灰、`Merged` 紫、`Closed` 红；离线无元信息时回退为 `Issue` / `PR`），兼容深浅双主题并保证多行 `#N` 与标题左边缘垂直对齐。
   - **紧随其后（标题前固定宽度编号 `#N`）**：编号固定放在标题 **前面**，使用等宽字体与固定宽度列（`flex-shrink: 0`），使多行标题左边缘垂直对齐且编号永远不会被长标题挤走。
   - **中间（弹性标题）**：标题占满中间弹性空间，超长时单行省略截断，悬停显示完整标题。
   - **最右（矢量评论图标 + 数量，PR 同时保留 CI 状态）**：右对齐使用现成轻量线性 SVG 评论图标（禁用 emoji）加评论数量（有未读增量时高亮 `+K*`）；PR 行在评论数旁同时保留精简 CI 汇总状态图标或短标签（`OK` / `FAIL` / `PEND`）。
 - **排序与折叠策略（Issue 与 PR 统一）**：
   - **创建时间倒序**：默认按 `createdAt` 降序排列（最新创建的在最上面；缺少 `createdAt` 时回退 `updatedAt` 降序，再回退编号降序）。
-  - **未关闭常驻展开、全关闭至少展示最新 1 条**：所有未关闭项（Issue 的 `OPEN` 及离线未知态；PR 的 `OPEN` / `DRAFT` 及离线未知态）默认全部展开显示；当某一组（Issue 或 PR）不存在任何未关闭项时，默认展示该组最新创建的 1 条已关闭/已合并项，其余项收起在每组底部的纯文字折叠按钮中（如 `Show N more closed issues` / `Show N closed issues` / `Hide closed issues`，不使用箭头字符），点击原地展开或收起。
+  - **未关闭常驻展开、全关闭至少展示最新 1 条、折叠按钮右对齐**：所有未关闭项（Issue 的 `OPEN` 及离线未知态；PR 的 `OPEN` / `DRAFT` 及离线未知态）默认全部展开显示；当某一组（Issue 或 PR）不存在任何未关闭项时，默认展示该组最新创建的 1 条已关闭/已合并项，其余项收起在每组底部右对齐的纯文字折叠按钮中（如 `Show N more closed issues` / `Show N closed issues` / `Hide closed issues`，不使用箭头字符），点击原地展开或收起。
+- **工作区仓库分支 PR 自动汇入**：除 `orca reference list` 登记的事项外，自动并入 `Workspace Repos` 通过共享 `github-cache.ts` 查得的各仓库活跃分支 PR（含多仓工作区的附加仓库，如附加仓上的开放 PR），按 `owner/repo#pr:number` 去重且零新增独立网络请求。
 - **顶部操作对齐**：手动刷新按钮 `↻` 与区块标题 `Issues & PRs` 齐平右对齐，不额外占用空白工具行。
 - **交互设计**：
   - 外部链接点击一律在 Panel 的用户 `click` 事件同步链路内直接调用 `window.orca.shell.openExternal(url)`（绝不经 Worker 转发，满足 Orca transient user activation 与 surface 权限限制）。
