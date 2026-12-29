@@ -66,6 +66,11 @@ describe('Core: GitHubCache', () => {
     assert.ok(built.args.includes('r0b0=feat/card'))
     assert.equal(built.query.includes('feat/card'), false)
     assert.equal(built.query.includes('other-repo'), false)
+    // Both issue and pullRequest queries request createdAt in the same batch call.
+    const issueQueryPart = built.query.slice(built.query.indexOf('issue(number: 11)'))
+    const prQueryPart = built.query.slice(built.query.indexOf('pullRequest(number: 12)'))
+    assert.ok(issueQueryPart.includes('createdAt'))
+    assert.ok(prQueryPart.includes('createdAt'))
   })
 
   it('enforces TTL hits, single-flight dedup, branch PR lookup, partial GraphQL error tolerance, and offline backoff', async () => {
@@ -103,6 +108,7 @@ describe('Core: GitHubCache', () => {
                   title: 'Fix sidebar spacing',
                   state: 'OPEN',
                   url: 'https://github.com/acme/app/issues/11',
+                  createdAt: '2026-12-27T08:00:00Z',
                   updatedAt: '2026-12-28T10:00:00Z',
                   comments: { totalCount: 8 },
                   assignees: { nodes: [{ login: 'alice' }] }
@@ -113,6 +119,7 @@ describe('Core: GitHubCache', () => {
                   state: 'OPEN',
                   isDraft: false,
                   url: 'https://github.com/acme/app/pull/12',
+                  createdAt: '2026-12-27T09:30:00Z',
                   updatedAt: '2026-12-28T11:00:00Z',
                   headRefName: 'feat/issues',
                   commits: { nodes: [{ commit: { statusCheckRollup: { state: 'FAILURE' } } }] }
@@ -190,9 +197,12 @@ describe('Core: GitHubCache', () => {
     })
     assert.equal(ghCalls, 1)
     assert.equal(cached.offline, false)
-    assert.equal(cached.items.get(makeGitHubItemKey('acme', 'app', 'issue', 11))?.title, 'Fix sidebar spacing')
+    const issueMeta = cached.items.get(makeGitHubItemKey('acme', 'app', 'issue', 11))
+    assert.equal(issueMeta?.title, 'Fix sidebar spacing')
+    assert.equal(issueMeta?.createdAt, '2026-12-27T08:00:00Z')
     const prMeta = cached.items.get(makeGitHubItemKey('acme', 'app', 'pr', 12))
     assert.equal(prMeta?.kind, 'pr')
+    assert.equal(prMeta?.createdAt, '2026-12-27T09:30:00Z')
     assert.equal(prMeta?.kind === 'pr' ? prMeta.ciStatus : null, 'FAIL')
     // Branch PR lookup works synchronously from shared cache while fresh.
     const branchPr = cache.lookupBranchPr('/tmp/acme-app', 'feat/issues', 'ws-1')
@@ -327,6 +337,7 @@ describe('Core: GitHubCache', () => {
     assert.equal(second.items.has(makeGitHubItemKey('acme', 'app', 'issue', 11)), false)
     const pr12 = second.items.get(makeGitHubItemKey('acme', 'app', 'pr', 12))
     assert.equal(pr12?.title, 'Still valid PR')
+    assert.equal(pr12?.createdAt, null)
     assert.equal(pr12?.kind === 'pr' ? pr12.ciStatus : null, 'OK')
 
     // Subsequent poll within TTL uses negative cache for 404 issue #11 without re-running gh.

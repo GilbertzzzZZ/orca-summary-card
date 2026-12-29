@@ -1,12 +1,16 @@
 /**
  * Native-DOM view for Block 3 (Issues & PRs).
- * Strictly uses `document.createElement` and `textContent` (no raw HTML injection).
+ * Strictly uses `document.createElement`, `document.createElementNS`, and `textContent`
+ * (no raw HTML injection).
  * Imports ONLY browser-safe modules (zero Node built-ins).
  *
  * Layout & UX guarantees:
  * - Preserves PanelShell banners by removing only `[data-issues-and-prs-root="true"]`.
  * - Fixed vertical order: Issues group on top, PRs group on bottom (omits empty groups).
- * - Default shows 1 top Issue + `v Show N more` toggle, and 1 top PR + `v Show N more` toggle.
+ * - Single-row 3-column layout per item: left SVG icon + state badge, middle truncated
+ *   title + pinned `#N`, right comment/unread or CI metadata (omitted when empty).
+ * - Always displays all open/draft/offline items; folds only closed/merged items behind
+ *   a clean `Show N closed` / `Hide closed` toggle per scopeKey.
  * - Calls `helpers.openExternal(url)` synchronously inside the user `click` handler.
  * - Updates Issue read-state storage and clears `+K*` ONLY after `{ opened: true }`.
  */
@@ -18,16 +22,23 @@ import {
   MAX_READ_STATE_ENTRIES,
   updateReadStateMap
 } from './read-state.ts'
-import type {
-  IssueItemViewModel,
-  IssuesAndPrsBlockData,
-  PrItemViewModel
+import {
+  isOpenIssue,
+  isOpenPr,
+  type IssueItemViewModel,
+  type IssuesAndPrsBlockData,
+  type IssueState,
+  type PrItemViewModel,
+  type PrState,
+  type ReferenceKind
 } from './types.ts'
 
 export interface IssuesAndPrsViewOptions {
   readonly documentRef?: Document
   readonly onIssueRead?: (readKey: string, commentCount: number) => Promise<void> | void
 }
+
+const SVG_NS = 'http://www.w3.org/2000/svg'
 
 function isSafeExternalUrl(url: string | null): url is string {
   if (!url) {
@@ -74,23 +85,29 @@ function formatPlatformTag(provider: string): string {
   return lower.toUpperCase().slice(0, 8)
 }
 
-function formatAssigneeInitials(login: string): string {
-  const cleaned = login.trim()
-  if (!cleaned) {
-    return ''
+function buildTooltip(item: {
+  readonly title: string | null
+  readonly label: string
+  readonly provider: string
+  readonly createdAt: string | null
+  readonly updatedAt: string | null
+  readonly assignees?: readonly string[]
+}): string {
+  const lines: string[] = []
+  const headline =
+    item.title && item.title !== item.label ? `${item.title} (${item.label})` : item.label
+  lines.push(headline)
+  lines.push(`Platform: ${formatPlatformTag(item.provider)}`)
+  if (item.createdAt) {
+    lines.push(`Created: ${item.createdAt}`)
   }
-  const parts = cleaned.split(/[-_.\s]+/).filter((p) => p.length > 0)
-  if (parts.length >= 2) {
-    const first = parts[0]?.[0] ?? ''
-    const second = parts[1]?.[0] ?? ''
-    return `${first}${second}`.toUpperCase()
+  if (item.updatedAt) {
+    lines.push(`Updated: ${item.updatedAt}`)
   }
-  return cleaned.slice(0, 2).toUpperCase()
-}
-
-function buildTooltip(title: string | null, label: string, updatedAt: string | null): string {
-  const base = title ?? label
-  return updatedAt ? `${base} (${updatedAt})` : base
+  if (item.assignees && item.assignees.length > 0) {
+    lines.push(`Assignees: ${item.assignees.join(', ')}`)
+  }
+  return lines.join('\n')
 }
 
 function formatIssueBadge(issue: IssueItemViewModel): string {
@@ -117,6 +134,218 @@ function formatPrBadge(pr: PrItemViewModel): string {
     return 'Closed'
   }
   return 'PR'
+}
+
+function getFallbackSymbol(kind: ReferenceKind, state: IssueState | PrState | null): string {
+  if (kind === 'issue') {
+    if (state === 'OPEN') return '⊙'
+    if (state === 'CLOSED') return '✓'
+    return '•'
+  }
+  if (state === 'OPEN' || state === 'DRAFT') return '⎇'
+  if (state === 'MERGED') return '⑂'
+  if (state === 'CLOSED') return '✕'
+  return '•'
+}
+
+function setSvgAttrs(el: Element, attrs: Record<string, string>): void {
+  for (const [key, value] of Object.entries(attrs)) {
+    el.setAttribute(key, value)
+  }
+}
+
+function createStatusIcon(
+  doc: Document,
+  kind: ReferenceKind,
+  state: IssueState | PrState | null
+): Element {
+  if (typeof doc.createElementNS !== 'function') {
+    const fallback = doc.createElement('span')
+    fallback.className = 'sc-ip-icon'
+    fallback.setAttribute('aria-hidden', 'true')
+    fallback.textContent = getFallbackSymbol(kind, state)
+    return fallback
+  }
+
+  const svg = doc.createElementNS(SVG_NS, 'svg')
+  setSvgAttrs(svg, {
+    class: 'sc-ip-icon',
+    width: '12',
+    height: '12',
+    viewBox: '0 0 16 16',
+    fill: 'none',
+    'aria-hidden': 'true'
+  })
+
+  if (kind === 'issue') {
+    if (state === 'OPEN') {
+      const circle = doc.createElementNS(SVG_NS, 'circle')
+      setSvgAttrs(circle, {
+        cx: '8',
+        cy: '8',
+        r: '6',
+        stroke: 'currentColor',
+        'stroke-width': '1.6'
+      })
+      const dot = doc.createElementNS(SVG_NS, 'circle')
+      setSvgAttrs(dot, { cx: '8', cy: '8', r: '2', fill: 'currentColor' })
+      svg.appendChild(circle)
+      svg.appendChild(dot)
+      return svg
+    }
+    if (state === 'CLOSED') {
+      const circle = doc.createElementNS(SVG_NS, 'circle')
+      setSvgAttrs(circle, {
+        cx: '8',
+        cy: '8',
+        r: '6',
+        stroke: 'currentColor',
+        'stroke-width': '1.6'
+      })
+      const check = doc.createElementNS(SVG_NS, 'path')
+      setSvgAttrs(check, {
+        d: 'M5.3 8.2L7.2 10.1L10.8 6.1',
+        stroke: 'currentColor',
+        'stroke-width': '1.6',
+        'stroke-linecap': 'round',
+        'stroke-linejoin': 'round'
+      })
+      svg.appendChild(circle)
+      svg.appendChild(check)
+      return svg
+    }
+    const unknownCircle = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(unknownCircle, {
+      cx: '8',
+      cy: '8',
+      r: '5.5',
+      stroke: 'currentColor',
+      'stroke-width': '1.5',
+      'stroke-dasharray': '2 2'
+    })
+    svg.appendChild(unknownCircle)
+    return svg
+  }
+
+  // PR icons
+  if (state === 'MERGED') {
+    const stem = doc.createElementNS(SVG_NS, 'path')
+    setSvgAttrs(stem, {
+      d: 'M4.8 5.4v5.2M4.8 5.4c0 2.5 2.4 4.1 4.9 4.1',
+      stroke: 'currentColor',
+      'stroke-width': '1.6',
+      'stroke-linecap': 'round'
+    })
+    const topDot = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(topDot, {
+      cx: '4.8',
+      cy: '3.6',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    const bottomDot = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(bottomDot, {
+      cx: '4.8',
+      cy: '12.4',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    const rightDot = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(rightDot, {
+      cx: '11.4',
+      cy: '9.5',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    svg.appendChild(stem)
+    svg.appendChild(topDot)
+    svg.appendChild(bottomDot)
+    svg.appendChild(rightDot)
+    return svg
+  }
+
+  if (state === 'CLOSED') {
+    const lines = doc.createElementNS(SVG_NS, 'path')
+    setSvgAttrs(lines, {
+      d: 'M4.8 6.4v4.2M11.4 6.2v4.4M3.3 2.3l3 3M6.3 2.3l-3 3',
+      stroke: 'currentColor',
+      'stroke-width': '1.6',
+      'stroke-linecap': 'round'
+    })
+    const leftDot = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(leftDot, {
+      cx: '4.8',
+      cy: '12.4',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    const rightDot = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(rightDot, {
+      cx: '11.4',
+      cy: '12.4',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    svg.appendChild(lines)
+    svg.appendChild(leftDot)
+    svg.appendChild(rightDot)
+    return svg
+  }
+
+  if (state === 'OPEN' || state === 'DRAFT') {
+    const lines = doc.createElementNS(SVG_NS, 'path')
+    setSvgAttrs(lines, {
+      d: 'M4.8 5.4v5.2M8.4 3.6h1.2a1.8 1.8 0 0 1 1.8 1.8v5.2',
+      stroke: 'currentColor',
+      'stroke-width': '1.6',
+      'stroke-linecap': 'round'
+    })
+    const topLeft = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(topLeft, {
+      cx: '4.8',
+      cy: '3.6',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    const bottomLeft = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(bottomLeft, {
+      cx: '4.8',
+      cy: '12.4',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    const bottomRight = doc.createElementNS(SVG_NS, 'circle')
+    setSvgAttrs(bottomRight, {
+      cx: '11.4',
+      cy: '12.4',
+      r: '1.7',
+      stroke: 'currentColor',
+      'stroke-width': '1.5'
+    })
+    svg.appendChild(lines)
+    svg.appendChild(topLeft)
+    svg.appendChild(bottomLeft)
+    svg.appendChild(bottomRight)
+    return svg
+  }
+
+  const unknownDot = doc.createElementNS(SVG_NS, 'circle')
+  setSvgAttrs(unknownDot, {
+    cx: '8',
+    cy: '8',
+    r: '4',
+    stroke: 'currentColor',
+    'stroke-width': '1.5'
+  })
+  svg.appendChild(unknownDot)
+  return svg
 }
 
 function touchBoundedMap<V>(map: Map<string, V>, key: string, value: V, cap: number): void {
@@ -208,79 +437,92 @@ export function createIssuesAndPrsView(
     return el
   }
 
+  function appendBadge(
+    doc: Document,
+    parent: HTMLElement,
+    kind: ReferenceKind,
+    state: IssueState | PrState | null,
+    badgeClass: string,
+    labelText: string
+  ): void {
+    const badge = doc.createElement('span')
+    badge.className = `sc-ip-badge ${badgeClass}`
+    badge.appendChild(createStatusIcon(doc, kind, state))
+    const textEl = doc.createElement('span')
+    textEl.className = 'sc-ip-badge-text'
+    textEl.textContent = labelText
+    badge.appendChild(textEl)
+    parent.appendChild(badge)
+  }
+
+  function appendMain(
+    doc: Document,
+    parent: HTMLElement,
+    title: string | null,
+    label: string
+  ): void {
+    const main = doc.createElement('span')
+    main.className = 'sc-ip-main'
+
+    const titleEl = doc.createElement('span')
+    titleEl.className = 'sc-ip-title'
+    titleEl.textContent = title ?? label
+    main.appendChild(titleEl)
+
+    if (title && title !== label) {
+      const numEl = doc.createElement('span')
+      numEl.className = 'sc-ip-num'
+      numEl.textContent = label
+      main.appendChild(numEl)
+    }
+
+    parent.appendChild(main)
+  }
+
   function renderIssueRow(
     doc: Document,
     issue: IssueItemViewModel,
     helpers: BlockViewHelpers
   ): HTMLElement {
     const safeUrl = isSafeExternalUrl(issue.url) ? issue.url : null
-    const tooltip = buildTooltip(issue.title, issue.label, issue.updatedAt)
+    const tooltip = buildTooltip(issue)
     const item = createItemShell(doc, 'sc-ip-item sc-ip-issue', safeUrl, tooltip)
     item.setAttribute('data-issue-id', issue.id)
     if (issue.readKey) {
       item.setAttribute('data-read-key', issue.readKey)
     }
 
-    const row1 = doc.createElement('div')
-    row1.className = 'sc-ip-row sc-ip-row-top'
-
-    const badge = doc.createElement('span')
     const stateSlug = issue.state ? issue.state.toLowerCase() : 'offline'
-    badge.className = `sc-ip-badge sc-ip-issue-${stateSlug}`
-    badge.textContent = formatIssueBadge(issue)
-    row1.appendChild(badge)
+    appendBadge(
+      doc,
+      item,
+      'issue',
+      issue.state,
+      `sc-ip-issue-${stateSlug}`,
+      formatIssueBadge(issue)
+    )
+    appendMain(doc, item, issue.title, issue.label)
 
-    const titleEl = doc.createElement('span')
-    titleEl.className = 'sc-ip-title'
-    titleEl.textContent = issue.title ?? issue.label
-    row1.appendChild(titleEl)
-
-    item.appendChild(row1)
-
-    const row2 = doc.createElement('div')
-    row2.className = 'sc-ip-row sc-ip-row-bottom'
-
-    const labelEl = doc.createElement('span')
-    labelEl.className = 'sc-ip-label'
-    labelEl.textContent = issue.label
-    row2.appendChild(labelEl)
-
-    const platformEl = doc.createElement('span')
-    platformEl.className = 'sc-ip-platform'
-    platformEl.textContent = formatPlatformTag(issue.provider)
-    row2.appendChild(platformEl)
-
-    if (issue.assignees.length > 0) {
-      const initials = issue.assignees
-        .map((a) => formatAssigneeInitials(a))
-        .filter((s) => s.length > 0)
-        .join(',')
-      if (initials) {
-        const assigneeEl = doc.createElement('span')
-        assigneeEl.className = 'sc-ip-assignees'
-        assigneeEl.textContent = initials
-        assigneeEl.setAttribute('title', issue.assignees.join(', '))
-        row2.appendChild(assigneeEl)
-      }
-    }
-
-    // Completely omit comment counter when commentCount is null or 0.
+    // Right column: omit entirely when commentCount is null or 0.
     if (issue.commentCount !== null && issue.commentCount > 0) {
-      const commentWrap = doc.createElement('span')
-      commentWrap.className = 'sc-ip-comments'
-      commentWrap.textContent = `Msg ${issue.commentCount}`
-      row2.appendChild(commentWrap)
+      const meta = doc.createElement('span')
+      meta.className = 'sc-ip-meta'
+
+      const commentEl = doc.createElement('span')
+      commentEl.className = 'sc-ip-comments'
+      commentEl.textContent = String(issue.commentCount)
+      meta.appendChild(commentEl)
 
       const unread = getEffectiveUnread(issue)
       if (unread > 0) {
         const unreadEl = doc.createElement('span')
         unreadEl.className = 'sc-ip-unread'
         unreadEl.textContent = `+${unread}*`
-        row2.appendChild(unreadEl)
+        meta.appendChild(unreadEl)
       }
-    }
 
-    item.appendChild(row2)
+      item.appendChild(meta)
+    }
 
     if (safeUrl) {
       item.addEventListener('click', () => {
@@ -321,42 +563,27 @@ export function createIssuesAndPrsView(
     helpers: BlockViewHelpers
   ): HTMLElement {
     const safeUrl = isSafeExternalUrl(pr.url) ? pr.url : null
-    const tooltip = buildTooltip(pr.title, pr.label, pr.updatedAt)
+    const tooltip = buildTooltip(pr)
     const item = createItemShell(doc, 'sc-ip-item sc-ip-pr', safeUrl, tooltip)
     item.setAttribute('data-pr-id', pr.id)
 
-    const row1 = doc.createElement('div')
-    row1.className = 'sc-ip-row sc-ip-row-top'
-
-    const badge = doc.createElement('span')
     const stateSlug = pr.state ? pr.state.toLowerCase() : 'offline'
-    badge.className = `sc-ip-badge sc-ip-pr-${stateSlug}`
-    badge.textContent = formatPrBadge(pr)
-    row1.appendChild(badge)
+    appendBadge(doc, item, 'pr', pr.state, `sc-ip-pr-${stateSlug}`, formatPrBadge(pr))
+    appendMain(doc, item, pr.title, pr.label)
 
-    const titleEl = doc.createElement('span')
-    titleEl.className = 'sc-ip-title'
-    titleEl.textContent = pr.title ?? pr.label
-    row1.appendChild(titleEl)
-
-    item.appendChild(row1)
-
-    const row2 = doc.createElement('div')
-    row2.className = 'sc-ip-row sc-ip-row-bottom'
-
-    const labelEl = doc.createElement('span')
-    labelEl.className = 'sc-ip-label'
-    labelEl.textContent = pr.label
-    row2.appendChild(labelEl)
-
+    // Right column: omit entirely when ciStatus is null.
     if (pr.ciStatus) {
+      const meta = doc.createElement('span')
+      meta.className = 'sc-ip-meta'
+
       const ciEl = doc.createElement('span')
       ciEl.className = `sc-ip-ci sc-ip-ci-${pr.ciStatus.toLowerCase()}`
+      ciEl.setAttribute('data-ci', pr.ciStatus)
       ciEl.textContent = `CI:${pr.ciStatus}`
-      row2.appendChild(ciEl)
-    }
+      meta.appendChild(ciEl)
 
-    item.appendChild(row2)
+      item.appendChild(meta)
+    }
 
     if (safeUrl) {
       item.addEventListener('click', () => {
@@ -445,20 +672,28 @@ export function createIssuesAndPrsView(
           issuesGroup.className = 'sc-ip-group sc-ip-group-issues'
           issuesGroup.setAttribute('data-group', 'issues')
 
+          const openIssues = data.issues.filter(isOpenIssue)
+          const closedIssues = data.issues.filter((issue) => !isOpenIssue(issue))
           const expanded = issuesExpandedByScope.get(scopeKey) ?? false
-          const visibleIssues = expanded ? data.issues : data.issues.slice(0, 1)
-          for (const issue of visibleIssues) {
+
+          for (const issue of openIssues) {
             issuesGroup.appendChild(renderIssueRow(doc, issue, helpers))
           }
+          if (expanded) {
+            for (const issue of closedIssues) {
+              issuesGroup.appendChild(renderIssueRow(doc, issue, helpers))
+            }
+          }
 
-          if (data.issues.length > 1) {
-            const hiddenCount = data.issues.length - 1
+          if (closedIssues.length > 0) {
             const toggleBtn = doc.createElement('button')
             toggleBtn.className = 'sc-ip-toggle'
             toggleBtn.setAttribute('type', 'button')
             toggleBtn.setAttribute('data-action', 'toggle-issues')
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
-            toggleBtn.textContent = expanded ? '^ Show less' : `v Show ${hiddenCount} more`
+            toggleBtn.textContent = expanded
+              ? 'Hide closed issues'
+              : `Show ${closedIssues.length} closed ${closedIssues.length === 1 ? 'issue' : 'issues'}`
             toggleBtn.addEventListener('click', () => {
               touchBoundedMap(issuesExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()
@@ -475,20 +710,28 @@ export function createIssuesAndPrsView(
           prsGroup.className = 'sc-ip-group sc-ip-group-prs'
           prsGroup.setAttribute('data-group', 'prs')
 
+          const openPrs = data.prs.filter(isOpenPr)
+          const closedPrs = data.prs.filter((pr) => !isOpenPr(pr))
           const expanded = prsExpandedByScope.get(scopeKey) ?? false
-          const visiblePrs = expanded ? data.prs : data.prs.slice(0, 1)
-          for (const pr of visiblePrs) {
+
+          for (const pr of openPrs) {
             prsGroup.appendChild(renderPrRow(doc, pr, helpers))
           }
+          if (expanded) {
+            for (const pr of closedPrs) {
+              prsGroup.appendChild(renderPrRow(doc, pr, helpers))
+            }
+          }
 
-          if (data.prs.length > 1) {
-            const hiddenCount = data.prs.length - 1
+          if (closedPrs.length > 0) {
             const toggleBtn = doc.createElement('button')
             toggleBtn.className = 'sc-ip-toggle'
             toggleBtn.setAttribute('type', 'button')
             toggleBtn.setAttribute('data-action', 'toggle-prs')
             toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
-            toggleBtn.textContent = expanded ? '^ Show less' : `v Show ${hiddenCount} more`
+            toggleBtn.textContent = expanded
+              ? 'Hide closed PRs'
+              : `Show ${closedPrs.length} closed ${closedPrs.length === 1 ? 'PR' : 'PRs'}`
             toggleBtn.addEventListener('click', () => {
               touchBoundedMap(prsExpandedByScope, scopeKey, !expanded, MAX_EXPANDED_SCOPES)
               draw()

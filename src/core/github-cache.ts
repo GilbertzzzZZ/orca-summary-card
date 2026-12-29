@@ -54,6 +54,7 @@ export interface GitHubIssueMetadata {
   readonly title: string
   readonly state: 'OPEN' | 'CLOSED'
   readonly url: string
+  readonly createdAt: string | null
   readonly updatedAt: string | null
   readonly commentCount: number
   readonly assignees: readonly string[]
@@ -68,6 +69,7 @@ export interface GitHubPrMetadata {
   readonly title: string
   readonly state: 'OPEN' | 'DRAFT' | 'MERGED' | 'CLOSED'
   readonly url: string
+  readonly createdAt: string | null
   readonly updatedAt: string | null
   readonly headRefName: string | null
   readonly ciStatus: GitHubCiStatus | null
@@ -495,7 +497,7 @@ export function buildBatchGraphQlQuery(
       iIdx += 1
       issueMeta.push({ alias, number: num })
       fieldLines.push(
-        `${alias}: issue(number: ${num}) { number title state url updatedAt comments { totalCount } assignees(first: 3) { nodes { login } } }`
+        `${alias}: issue(number: ${num}) { number title state url createdAt updatedAt comments { totalCount } assignees(first: 3) { nodes { login } } }`
       )
     }
 
@@ -505,7 +507,7 @@ export function buildBatchGraphQlQuery(
       pIdx += 1
       prMeta.push({ alias, number: num })
       fieldLines.push(
-        `${alias}: pullRequest(number: ${num}) { number title state isDraft url updatedAt headRefName commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }`
+        `${alias}: pullRequest(number: ${num}) { number title state isDraft url createdAt updatedAt headRefName commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }`
       )
     }
 
@@ -983,6 +985,7 @@ export class GitHubCache {
             title,
             state: normalizeIssueState(node.state),
             url,
+            createdAt: typeof node.createdAt === 'string' ? node.createdAt : null,
             updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : null,
             commentCount,
             assignees,
@@ -1031,6 +1034,7 @@ export class GitHubCache {
             title,
             state: normalizePrState(node.state, node.isDraft),
             url,
+            createdAt: typeof node.createdAt === 'string' ? node.createdAt : null,
             updatedAt: typeof node.updatedAt === 'string' ? node.updatedAt : null,
             headRefName,
             ciStatus: normalizeCiStatus(rollupState),
