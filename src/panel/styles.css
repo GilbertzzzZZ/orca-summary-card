@@ -370,7 +370,6 @@ select:focus-visible {
   border: none;
   border-radius: 0;
   min-width: 0;
-  transition: opacity 140ms ease-out;
 }
 
 .sc-block[hidden] {
@@ -382,8 +381,11 @@ select:focus-visible {
 }
 
 .sc-block[data-stale="true"] {
-  opacity: 0.58;
   pointer-events: none;
+}
+
+.sc-block[data-stale="true"] > .sc-block-body {
+  opacity: 0.58;
 }
 
 .sc-block-header {
@@ -420,6 +422,7 @@ select:focus-visible {
   flex-direction: column;
   gap: var(--sc-space-item);
   min-width: 0;
+  transition: opacity 140ms ease-out;
 }
 
 .sc-block-error,

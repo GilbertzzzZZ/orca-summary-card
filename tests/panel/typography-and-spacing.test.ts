@@ -20,11 +20,18 @@ const STYLES_PATH = new URL('../../src/panel/styles.css', import.meta.url)
  * (splitting comma-grouped selectors cleanly and applying cascade order while ignoring
  * nested `@media` / `@keyframes` blocks).
  */
-function parseTopLevelCssRules(cssText: string): Map<string, Map<string, string>> {
+interface ParsedCssRules {
+  readonly props: Map<string, Map<string, string>>
+  readonly lastOrder: Map<string, number>
+}
+
+function parseTopLevelCssRules(cssText: string): ParsedCssRules {
   const withoutComments = cssText.replace(/\/\*[\s\S]*?\*\//g, '')
-  const rules = new Map<string, Map<string, string>>()
+  const props = new Map<string, Map<string, string>>()
+  const lastOrder = new Map<string, number>()
 
   let i = 0
+  let ruleSeq = 0
   const len = withoutComments.length
   while (i < len) {
     while (i < len && /\s/.test(withoutComments[i]!)) {
@@ -67,29 +74,31 @@ function parseTopLevelCssRules(cssText: string): Map<string, Map<string, string>
       decls.push([prop, val])
     }
 
+    ruleSeq += 1
     for (const rawSelector of header.split(',')) {
       const selector = rawSelector.trim().replace(/\s+/g, ' ')
       if (!selector) continue
-      let map = rules.get(selector)
+      let map = props.get(selector)
       if (!map) {
         map = new Map<string, string>()
-        rules.set(selector, map)
+        props.set(selector, map)
       }
       for (const [prop, val] of decls) {
         map.set(prop, val)
       }
+      lastOrder.set(selector, ruleSeq)
     }
   }
 
-  return rules
+  return { props, lastOrder }
 }
 
 function getProp(
-  rules: Map<string, Map<string, string>>,
+  parsed: ParsedCssRules,
   selector: string,
   prop: string
 ): string | undefined {
-  return rules.get(selector)?.get(prop.toLowerCase())
+  return parsed.props.get(selector)?.get(prop.toLowerCase())
 }
 
 class FakeEl {
@@ -215,15 +224,19 @@ describe('Orca left-sidebar aligned typography, spacing, and CSS geometry', () =
     assert.equal(getProp(rules, ':root', '--sc-space-block-y'), '0.4375rem')
     assert.equal(getProp(rules, ':root', '--sc-space-block-x'), '0.625rem')
 
-    // html stays at native 16px root; body uses 12px / 1.33 (16px line box)
+    // html and :root stay at native 16px root; body uses 12px / 1.33 (16px line box)
     assert.equal(getProp(rules, 'html', 'font-size'), undefined)
+    assert.equal(getProp(rules, ':root', 'font-size'), undefined)
     assert.equal(getProp(rules, 'body', 'font-size'), 'var(--sc-font-body)')
     assert.equal(getProp(rules, 'body', 'line-height'), '1.33')
 
-    // Block header & muted section title
+    // Block header, muted section title, and body-only stale dimming (keeps muted titles readable)
     assert.equal(getProp(rules, '.sc-block-header', 'min-height'), '1rem')
     assert.equal(getProp(rules, '.sc-block-title', 'font-size'), 'var(--sc-font-section)')
     assert.equal(getProp(rules, '.sc-block-title', 'color'), 'var(--sc-section-title-fg)')
+    assert.equal(getProp(rules, '.sc-block[data-stale="true"]', 'opacity'), undefined)
+    assert.equal(getProp(rules, '.sc-block[data-stale="true"]', 'pointer-events'), 'none')
+    assert.equal(getProp(rules, '.sc-block[data-stale="true"] > .sc-block-body', 'opacity'), '0.58')
   })
 
   it('pins pixel-locked 24px Thread Tree connector geometry, 13px provider icon flex-basis, and Current Task centering', () => {
@@ -239,6 +252,11 @@ describe('Orca left-sidebar aligned typography, spacing, and CSS geometry', () =
     assert.equal(getProp(rules, '.sc-tree-provider-icon', 'width'), '0.8125rem')
     assert.equal(getProp(rules, '.sc-tree-provider-icon', 'height'), '0.8125rem')
     assert.equal(getProp(rules, '.sc-tree-provider-icon', 'flex'), '0 0 0.8125rem')
+    assert.ok(
+      (rules.lastOrder.get('.sc-tree-provider-icon') ?? -1) >
+        (rules.lastOrder.get('.sc-provider-icon') ?? Number.POSITIVE_INFINITY),
+      '.sc-tree-provider-icon must appear after .sc-provider-icon to win equal-specificity cascade'
+    )
 
     // Exact connector math: indent 19px (1.1875rem), marker center 7px (0.4375rem) => trunk -12px (-0.75rem)
     assert.equal(getProp(rules, '.sc-tree-children', 'padding-left'), '1.1875rem')
