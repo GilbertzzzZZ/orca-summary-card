@@ -224,11 +224,47 @@ describe('Orca left-sidebar aligned typography, spacing, and CSS geometry', () =
     assert.equal(getProp(rules, ':root', '--sc-space-block-y'), '0.4375rem')
     assert.equal(getProp(rules, ':root', '--sc-space-block-x'), '0.625rem')
 
-    // html and :root stay at native 16px root; body uses 12px / 1.33 (16px line box)
+    // html and :root stay at native 16px root; body uses Orca app font at 12px / 1.33 (16px line box)
     assert.equal(getProp(rules, 'html', 'font-size'), undefined)
     assert.equal(getProp(rules, ':root', 'font-size'), undefined)
+    assert.equal(getProp(rules, 'body', 'font-family'), 'var(--sc-font-sans)')
     assert.equal(getProp(rules, 'body', 'font-size'), 'var(--sc-font-body)')
     assert.equal(getProp(rules, 'body', 'line-height'), '1.33')
+
+    // All UI elements inherit Orca's --orca-font-sans App Font (no --sc-font-mono / --orca-font-mono overrides)
+    assert.equal(getProp(rules, ':root', '--sc-font-mono'), undefined)
+    for (const [selector, decls] of rules.props.entries()) {
+      const ff = decls.get('font-family')
+      if (ff !== undefined) {
+        assert.ok(
+          !ff.includes('font-mono') && !ff.includes('monospace'),
+          `Selector ${selector} must inherit Orca app font rather than overriding monospace (${ff})`
+        )
+      }
+    }
+    // <pre> fallback explicitly inherits app font rather than browser UA monospace
+    assert.equal(getProp(rules, '.sc-placeholder-pre', 'font-family'), 'inherit')
+    // Numeric/metric selectors keep tabular-nums alignment
+    for (const sel of [
+      '.sc-wr-row-bottom',
+      '.sc-wr-sync',
+      '.sc-wr-wt',
+      '.sc-wr-pr-btn',
+      '.sc-ip-num',
+      '.sc-ip-meta',
+      '.sc-ctx-usage-text',
+      '.sc-ctx-detail-val',
+      '.sc-meter-value',
+      '.sc-trend-peak',
+      '.sc-trend-tooltip',
+      '.sc-trend-axis'
+    ]) {
+      assert.equal(
+        getProp(rules, sel, 'font-variant-numeric'),
+        'tabular-nums',
+        `${sel} must keep tabular-nums`
+      )
+    }
 
     // Block header, muted section title, and body-only stale dimming (keeps muted titles readable)
     assert.equal(getProp(rules, '.sc-block-header', 'min-height'), '1rem')
