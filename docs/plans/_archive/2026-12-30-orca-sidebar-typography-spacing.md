@@ -1,10 +1,10 @@
 ---
-status: active
+status: completed
 ---
 
 # Plan: Align Summary Card Typography and Spacing with Orca Native Left Sidebar
 
-Design: [UI 呈现与整体交互设计](../designs/ui-and-interaction.md), [Summary Card 整体设计](../designs/summary-card.md), [Tasks & Threads](../designs/blocks/tasks-and-threads.md), [Issues & PRs](../designs/blocks/issues-and-prs.md), [Workspace Repos](../designs/blocks/workspace-repos.md)
+Design: [UI 呈现与整体交互设计](../../designs/ui-and-interaction.md), [Summary Card 整体设计](../../designs/summary-card.md), [Tasks & Threads](../../designs/blocks/tasks-and-threads.md), [Issues & PRs](../../designs/blocks/issues-and-prs.md), [Workspace Repos](../../designs/blocks/workspace-repos.md)
 
 ## Goal
 
@@ -45,7 +45,7 @@ Align Summary Card's typography hierarchy, vertical/horizontal spacing rhythm, t
 **Interfaces:**
 - Reads `src/panel/styles.css` directly in Node test runner using a comment-stripping CSS rule parser that handles comma-grouped selectors cleanly, validates token declarations, Dark/Light overrides, geometric invariants, and verifies rendered SVG icon sizes from `src/blocks/tasks-and-threads/view.ts`, `src/blocks/issues-and-prs/view.ts`, `src/blocks/machine/view.ts`, `src/blocks/context/view.ts`, and `src/blocks/quota/view.ts`.
 
-- [ ] **Step 1: Write failing regression tests in `tests/panel/typography-and-spacing.test.ts` and update `tests/blocks/issues-and-prs.test.ts`**
+- [x] **Step 1: Write failing regression tests in `tests/panel/typography-and-spacing.test.ts` and update `tests/blocks/issues-and-prs.test.ts`**
 
 Pin these exact assertions:
 - Update `tests/blocks/issues-and-prs.test.ts:1094` from `width === '12'` to `width === '11'` and also assert `height === '11'` for the compact 18 px status badge SVG.
@@ -62,7 +62,7 @@ Pin these exact assertions:
 - `.sc-wr-pr-btn` and `.sc-ip-badge` both use `height: 1.125rem` and `font-size: var(--sc-font-micro)`; `.sc-fork-badge` uses `height: 1rem` and `font-size: var(--sc-font-micro)`; `.sc-meter-track` uses `height: 0.3125rem`; `.sc-icon-btn` and `.sc-ctrl-btn` and `.sc-row-action-btn` use `height: 1.25rem`.
 - View-level SVG icon sizing: `tasks-and-threads` renders `13` px `sc-tree-provider-icon`, `12` px `sc-row-action-btn` icons, and `11` px step/chevron icons; `issues-and-prs` renders `11` px status badge & CI icons; `machine` renders `13` px `bar-chart` icon; `context` renders `11` px chevron icon; `quota` keeps `16` px provider icon.
 
-- [ ] **Step 2: Run the new test file to verify it fails before implementation**
+- [x] **Step 2: Run the new test file to verify it fails before implementation**
 
 Run: `node --test tests/panel/typography-and-spacing.test.ts`
 Expected: FAIL on old typography/spacing tokens and icon sizes.
@@ -78,7 +78,7 @@ Expected: FAIL on old typography/spacing tokens and icon sizes.
 - Consumes: `:root` / `html.light` `--orca-*` tokens injected by Orca host.
 - Produces: Central CSS custom properties `--sc-font-section`, `--sc-font-entity`, `--sc-font-body`, `--sc-font-meta`, `--sc-font-micro`, `--sc-section-title-fg`, `--sc-space-divider`, and updated spacing/layout rules across all 6 panel blocks.
 
-- [ ] **Step 1: Update `:root`, `html.light`, `body`, and control families in `src/panel/styles.css`**
+- [x] **Step 1: Update `:root`, `html.light`, `body`, and control families in `src/panel/styles.css`**
 
 Apply these exact values:
 - Update file header comment to reflect Orca-aligned 5-tier typography (`12px` muted section / `13px` entity / `12px` body / `11px` meta / `10px` micro) and compact spacing.
@@ -107,7 +107,7 @@ Apply these exact values:
 - `.sc-block-title`: `font-size: var(--sc-font-section); font-weight: 600; line-height: 1.33; color: var(--sc-section-title-fg);`
 - `.sc-block-error`, `.sc-block-degraded`, `.sc-panel-notice`, `.sc-placeholder-meta`, `.sc-muted`, `.sc-placeholder-pre`: `font-size: var(--sc-font-meta);` (with `.sc-panel-notice { margin: 0.375rem var(--sc-space-block-x); }`)
 
-- [ ] **Step 2: Update MeterBar, Trend Chart, Workspace Repos, Issues & PRs, Tasks & Threads, Context, AI Provider, and Host rules in `src/panel/styles.css`**
+- [x] **Step 2: Update MeterBar, Trend Chart, Workspace Repos, Issues & PRs, Tasks & Threads, Context, AI Provider, and Host rules in `src/panel/styles.css`**
 
 Apply these exact values:
 - **MeterBar & Sparkline / Trend Chart**:
@@ -194,7 +194,7 @@ Apply these exact values:
 - Consumes: `createProviderIcon` and `createUiIcon` from `src/panel/components/icons.ts` (signatures unchanged).
 - Produces: Proportional SVG `width`/`height` attributes matching the 24 px thread row, 20 px icon button, and 18 px badge geometry; manifest `version: "2026.1230.1"`.
 
-- [ ] **Step 1: Update icon dimensions in the 4 view files**
+- [x] **Step 1: Update icon dimensions in the 4 view files**
 
   - `src/blocks/tasks-and-threads/view.ts`:
     - `createProviderIcon(doc, agent, 13, 'sc-tree-provider-icon')` (was `15`)
@@ -210,11 +210,11 @@ Apply these exact values:
     - `createUiIcon(doc, expanded ? 'chevron-down' : 'chevron-right', 11)` (was `12`)
   - Keep `src/blocks/quota/view.ts` `createProviderIcon(doc, provider.providerKey, 16)` unchanged (`13px` entity header).
 
-- [ ] **Step 2: Bump `orca-plugin.json` version**
+- [x] **Step 2: Bump `orca-plugin.json` version**
 
   - Set `"version": "2026.1230.1"` in `orca-plugin.json`.
 
-- [ ] **Step 3: Run full verification suite and headless Chromium visual verification**
+- [x] **Step 3: Run full verification suite and headless Chromium visual verification**
 
   - Run:
     - `npm run typecheck`
@@ -224,7 +224,7 @@ Apply these exact values:
     - Public-boundary scan across `git diff origin/main..HEAD`
   - Render Dark and Light real-panel visual previews (via headless Chrome in the session scratch directory, zero temporary files left in repo) at both `280px` and `320px` sidebar widths, assert real DOM geometry (`scrollWidth <= clientWidth` with zero clipping/overflow on `.sc-ip-badge`, `.sc-quota .sc-meter-row`, `.sc-host .sc-meter-row`, `13×13` `.sc-tree-provider-icon`, dead-centered `.sc-ip-toolbar`, and symmetric `Current Task` centering), and visually inspect the rendered PNG screenshots in both themes.
 
-- [ ] **Step 4: Archive completed plan and verify commit metadata before code review and PR**
+- [x] **Step 4: Archive completed plan and verify commit metadata before code review and PR**
 
   - Move `docs/plans/2026-12-30-orca-sidebar-typography-spacing.md` to `docs/plans/_archive/2026-12-30-orca-sidebar-typography-spacing.md`, set `status: completed`, update its relative `Design:` links to `../../designs/...`, re-run `<docs-manager-skill>/scripts/check_docs.py --structure docs`, commit cleanly, and verify `orca plugin release-entry . --json` on the frozen `HEAD` commit (`version: "2026.1230.1"`).
 
