@@ -175,7 +175,7 @@ function renderTreeMarker(
   )
 
   markerSlot.appendChild(
-    createProviderIcon(doc, agent, 15, 'sc-tree-provider-icon') as unknown as HTMLElement
+    createProviderIcon(doc, agent, 13, 'sc-tree-provider-icon') as unknown as HTMLElement
   )
   if (node.state) {
     markerSlot.appendChild(
@@ -281,7 +281,7 @@ function renderResumeActions(
   if (isBusy) {
     resumeBtn.setAttribute('disabled', 'true')
   }
-  resumeBtn.appendChild(createUiIcon(doc, 'play', 13) as unknown as HTMLElement)
+  resumeBtn.appendChild(createUiIcon(doc, 'play', 12) as unknown as HTMLElement)
   resumeBtn.addEventListener('click', () => {
     runGuardedAction(runtime, key, async () => {
       const fn = runtime.helpers?.resumeSession
@@ -313,7 +313,7 @@ function renderResumeActions(
     if (isBusy) {
       worktreeBtn.setAttribute('disabled', 'true')
     }
-    worktreeBtn.appendChild(createUiIcon(doc, 'plus-square', 13) as unknown as HTMLElement)
+    worktreeBtn.appendChild(createUiIcon(doc, 'plus-square', 12) as unknown as HTMLElement)
     worktreeBtn.addEventListener('click', () => {
       runGuardedAction(runtime, key, async () => {
         const fn = runtime.helpers?.resumeInNewWorktree
@@ -396,7 +396,7 @@ function renderCurrentTaskSection(
     createUiIcon(
       doc,
       state.currentTaskExpanded ? 'chevron-down' : 'chevron-right',
-      12
+      11
     ) as unknown as HTMLElement
   )
   headerBtn.appendChild(arrowEl)
@@ -442,7 +442,7 @@ function renderCurrentTaskSection(
     marker.className = 'sc-step-marker'
     marker.setAttribute('aria-hidden', 'true')
     marker.appendChild(
-      createUiIcon(doc, STEP_STATUS_ICONS[step.status], 12) as unknown as HTMLElement
+      createUiIcon(doc, STEP_STATUS_ICONS[step.status], 11) as unknown as HTMLElement
     )
 
     const label = doc.createElement('span')

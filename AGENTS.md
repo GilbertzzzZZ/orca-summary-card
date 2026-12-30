@@ -128,7 +128,8 @@ orca-summary-card/
     ├── panel/
     │   ├── error-boundary.test.ts
     │   ├── icons-and-shell.test.ts
-    │   └── trend-chart.test.ts
+    │   ├── trend-chart.test.ts
+    │   └── typography-and-spacing.test.ts
     └── blocks/
         ├── context.test.ts
         ├── side-chats.test.ts
