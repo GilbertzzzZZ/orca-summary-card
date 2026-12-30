@@ -22,7 +22,7 @@ status: active
   - 同工作区内彼此独立的根对话直接并列展示为 L1 根节点，按打开状态与 `journal_chat_state.last_activity_at`（`last active`）倒序排列。
 - **严格限定当前工作区内（不混入工作区层级）**：仅展示当前工作区内线程之间的派发（`orchestration.db`）、分叉（`forkedFrom`）与会话内子代理关系；跨工作区边界即停止向上或向下延伸。
 - **单一职责的视觉语言（融合角标）与 Orca 原生状态语义对齐**：
-  - **15 px 当前服务商图标 + 右下角原生状态角标**：每个可识别服务商的节点在 16×16 标记槽内复用 Orca 原生服务商图标，并在右下角叠加与 Orca 原生 `AgentStateDot` / `AgentWorkingSpinner` / `StatusIndicator` 一致的状态标记（缺少服务商信息时退回纯状态标记；会话内子代理沿用所属会话的服务商图标）：
+  - **13 px 当前服务商图标 + 右下角原生状态角标**：每个可识别服务商的节点在 14×14 标记槽内复用 Orca 原生服务商图标，并在右下角叠加与 Orca 原生 `AgentStateDot` / `AgentWorkingSpinner` / `StatusIndicator` 一致的状态标记（缺少服务商信息时退回纯状态标记；会话内子代理沿用所属会话的服务商图标）：
     - `Working`（工作中）：黄色顺时针旋转缺口圆环（深色 `#facc15`、浅色 `#b45309`，纯 CSS `transform` 合成层动画，`prefers-reduced-motion` 下退回静态实环）。
     - `Waiting`（等待确认/回答，含原生 `waiting` / `blocked`）：橙色圆点配柔和呼吸光晕（深色 `#f97316`、浅色 `#ea580c`，`prefers-reduced-motion` 下关闭脉冲）。
     - `Done` 未读（刚完成待查看）：翡翠绿实心圆点（`#10b981`，悬停提示 `Done · Unread`）；当插件运行期间观察到线程由 `working` / `waiting` 跃迁为 `done` 且非当前聚焦页时标为未读，用户切入该线程或点击聚焦跳转后立即清除未读转为已读；存量历史已完成对话默认已读，避免满屏绿点。
@@ -32,9 +32,9 @@ status: active
   - **事件优先低延迟同步**：本机监听 `agent.status.changed` 时同步兼容 `workspaceListId` 与 `workspaceId`（仅确认本机作用域时启用规范化 `::path` 精确匹配），并以别名组关联 `{ orcaSessionId, resumeSessionId, terminalId, paneKey }`；收到匹配事件后立即在内存叠加状态并 0 ms 推送界面，随后 50 ms 防抖执行单次对账（若撞上事件前启动的在途采集或运行中又有新事件才补跑一次尾随采集，且旧轮询按采样起始时间不覆盖更新的实时事件）；本机定时兜底轮询放宽至 **5 秒**（减少无效唤醒），远程配对工作区因无本机事件推送保持 **3 秒** 轮询并通过高优先级子进程队列避免被慢速 Git 阻塞。
   - **悬停补全模型与最近切换来源**：悬停节点标题或图标槽时，在提示中展示当前服务商与模型名（`Provider · Model`），存在 `providerSwitchDivider` 切换记录时追加最近一次切换来源（`Switched from ...`）。
   - **整行高亮 + 左侧 `2px` 竖条表示当前页**：当前聚焦页用整行柔和圆角底色、`2px` 左侧主色竖条与加粗标题明确标识，右侧仅保留悬停显现的恢复操作图标，大幅释放标题可读宽度。
-  - **全宽内部分割线与垂直居中**：`Thread Tree` 与 `Current Task` 之间采用全宽淡化内部分割线（两端无缝贯通，无 12 px 断裂），`Current Task` 收起态在上下两条横线之间严格垂直居中（上下留白均为 10 px）。
+  - **全宽内部分割线与垂直居中**：`Thread Tree` 与 `Current Task` 之间采用全宽淡化内部分割线（两端无缝贯通，无 10 px 断裂），`Current Task` 收起态在上下两条横线之间严格垂直居中（上下留白均为 7 px）。
   - 状态词严格直通 Orca 原生 `agents.list`，不做人造 `Waiting` 覆写。
-  - **像素居中树线**：竖向主干按半线宽精准居中于父节点 16 px 标记槽正下方并向上收紧间距，横向分支臂无拐角叠色、垂直居中衔接 28 px 固定单行高度（可点击长标题强制单行省略防撑高换行）。
+  - **像素居中树线**：竖向主干按半线宽精准居中于父节点 14 px 标记槽正下方并向上收紧间距，横向分支臂无拐角叠色、垂直居中衔接 24 px 固定单行高度（可点击长标题强制单行省略防撑高换行）。
   - **点击跳转与行尾功能按钮**：节点存在活跃 `terminalId` 时点击直接调用 `terminal.focus({ terminalId })` 聚焦跳转；行尾图标按钮与 Orca 原生命名一致，分别为 `Resume in New Terminal`（调用 `agent.resume` 在当前工作区新终端恢复）与 `Resume in New Worktree`（前置检查运行状态后调用 `workspace.create` + `agent.resume` 在新 worktree 终端中恢复）。
   - **子项折叠与排序规则**：以页面是否仍打开（`agent_session_tabs` 索引、活动终端 `terminalId` 或 `isCurrent` 当前页）决定默认显隐；仍打开的线程及其祖先路径默认展开，已关闭且无打开后代的节点归入底部 `Show N closed` / `Hide closed` 折叠区；同级按 `last_activity_at` 倒序排列。
 - 既无多根对话、无父子关系也无会话内子代理时，上组自动隐藏。
