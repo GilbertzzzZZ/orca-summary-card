@@ -21,7 +21,7 @@ status: active
 - **已确定规则**：
   - **画布、三级分隔线与对称垂直居中**：浅色主题底色使用 `var(--orca-secondary)`、深色主题使用 `color-mix(in srgb, var(--orca-secondary) 95.5%, var(--orca-foreground))`，与 Orca 原生右侧栏顶栏零色差融合；取消 6 个区块外层圆角边框盒子与四周外留白，改为通栏平铺布局；采用清晰的三级分隔线体系（主区块间 `1px solid var(--sc-section-divider)` 全宽分隔线、区块内子区间 `1px solid var(--sc-inner-divider)` 全宽淡化无缝分隔线、多仓库列表项间 `1px solid var(--sc-repo-divider)` 弱分隔线），所有区块统一 `7px`（`0.4375rem`）上下内边距与 `10px`（`0.625rem`）左右内边距、区块头与正文间距 `5px`（`0.3125rem`）、子区间距 `6px`（`0.375rem`）、条目间距 `4px`（`0.25rem`），并通过负外边距抵消悬停热区留白，使 `Current Task` 等单行子区在上下横线间严格垂直居中（上下留白均为 `7px`）、`AI Provider` 与 `Host` 进度条行间距完全一致。
   - **字体与对齐 Orca 原生左栏的 5 档字号阶梯**：正文字体一律使用 `var(--orca-font-sans, system-ui, sans-serif)`，数字与等宽字段一律使用 `var(--orca-font-mono, ui-monospace, monospace)`；`html` 保持默认 `16px` 根基准防止 `rem` 双重缩放，`body` 默认行高比采用 `1.33`（`12px` 正文对应 `16px` 行盒，对齐 Orca 左栏 `leading-4`），建立与 Orca 原生左栏上下层级一一对应的 5 档语义阶梯：
-    - **区域标题**（`--sc-font-section`）：`12px`（`0.75rem`）半粗体正常大小写，采用柔和次要前景色 `--sc-section-title-fg`（深色 `color-mix(in srgb, var(--sc-muted-fg) 85%, transparent)`、浅色 `color-mix(in srgb, var(--sc-muted-fg) 88%, transparent)`），对齐 Orca 左栏 `Bots` / `Workspaces` 区域标题。
+    - **区域标题**（`--sc-font-section`）：`12px`（`0.75rem`）半粗体正常大小写，采用柔和次要前景色 `--sc-section-title-fg`（深浅双主题统一映射 `var(--sc-muted-fg)`，在保持柔和层级的同时满足 ≥ 4.5:1 可读对比度），对齐 Orca 左栏 `Bots` / `Workspaces` 区域标题。
     - **主实体名**（`--sc-font-entity`）：`13px`（`0.8125rem`）主前景色（仓库名、上下文模型名、Provider 名称、宿主机名），对齐 Orca 左栏项目与工作区实体行。
     - **线程与列表正文**（`--sc-font-body`）：`12px`（`0.75rem`）主前景色（线程树节点、`Current Task` 标题与步骤、`Issues & PRs` 标题、进度条标签、Context 展开明细），对齐 Orca 左栏线程行。
     - **辅助信息、数值与控件**（`--sc-font-meta`）：`11px`（`0.6875rem`）（`Workspace`/`Chat`、`Thread Tree (L1)` 子标题、分支/diff 指标、进度条数值、纯文字折叠开关、边框控件、模糊账号、提示横幅），对齐 Orca `text-2xs`。
