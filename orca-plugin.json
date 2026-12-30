@@ -5,7 +5,7 @@
   "pluginApi": 1,
   "id": "summary-card",
   "name": "Summary Card",
-  "version": "2026.1229.6",
+  "version": "2026.1230.1",
   "description": "Compact Orca sidebar card and status bar aggregating workspace repos, thread tree and tasks, linked issues and PRs, context window, AI provider quotas, and host vitals.",
   "license": "MIT",
   "icon": "icon.png",

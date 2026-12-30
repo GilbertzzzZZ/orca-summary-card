@@ -810,7 +810,7 @@ export function createMachineView(options: MachineViewOptions = {}): BlockView<M
         )
         trendsAllBtn.setAttribute('aria-label', 'Toggle all trend charts')
         trendsAllBtn.setAttribute('title', 'Toggle all trend charts')
-        trendsAllBtn.appendChild(createUiIcon(doc, 'bar-chart', 14) as unknown as HTMLElement)
+        trendsAllBtn.appendChild(createUiIcon(doc, 'bar-chart', 13) as unknown as HTMLElement)
         trendsAllBtn.addEventListener('click', toggleAllTrends)
         controls.appendChild(trendsAllBtn)
         refs.trendsAllBtn = trendsAllBtn

@@ -333,7 +333,7 @@ function renderChevron(doc: Document, chevronEl: HTMLElement, expanded: boolean)
   clearElement(chevronEl)
   chevronEl.setAttribute('data-expanded', expanded ? 'true' : 'false')
   chevronEl.appendChild(
-    createUiIcon(doc, expanded ? 'chevron-down' : 'chevron-right', 12) as unknown as HTMLElement
+    createUiIcon(doc, expanded ? 'chevron-down' : 'chevron-right', 11) as unknown as HTMLElement
   )
 }
 

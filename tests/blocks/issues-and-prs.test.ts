@@ -1091,7 +1091,8 @@ describe('issues-and-prs view', () => {
     const svgIcon = issue1.findByClass('sc-ip-badge')?.children[0]
     assert.equal(svgIcon?.tagName, 'SVG')
     assert.equal(svgIcon?.getAttribute('data-icon'), 'issue-open')
-    assert.equal(svgIcon?.getAttribute('width'), '12')
+    assert.equal(svgIcon?.getAttribute('width'), '11')
+    assert.equal(svgIcon?.getAttribute('height'), '11')
     assert.equal(issue1.findByClass('sc-ip-num')?.textContent, '#11')
     assert.equal(issue1.findByClass('sc-ip-title')?.textContent, '<img src=x onerror=alert(1)>')
     const issue1Comments = issue1.findByClass('sc-ip-meta')?.findByClass('sc-ip-comments')

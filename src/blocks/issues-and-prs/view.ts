@@ -267,7 +267,7 @@ export function createIssuesAndPrsView(
     const badge = doc.createElement('span')
     badge.className = `sc-ip-badge ${badgeClass}`
     const iconName = resolveStatusIconName(kind, state)
-    badge.appendChild(createUiIcon(doc, iconName, 12, 'sc-ip-icon') as unknown as HTMLElement)
+    badge.appendChild(createUiIcon(doc, iconName, 11, 'sc-ip-icon') as unknown as HTMLElement)
     const textEl = doc.createElement('span')
     textEl.className = 'sc-ip-badge-text'
     textEl.textContent = labelText
@@ -401,7 +401,7 @@ export function createIssuesAndPrsView(
         ciEl.setAttribute('title', ciInfo.label)
         ciEl.setAttribute('aria-label', ciInfo.label)
         ciEl.appendChild(
-          createUiIcon(doc, ciInfo.icon, 12, 'sc-ip-ci-icon') as unknown as HTMLElement
+          createUiIcon(doc, ciInfo.icon, 11, 'sc-ip-ci-icon') as unknown as HTMLElement
         )
         meta.appendChild(ciEl)
       }
